@@ -1,0 +1,24 @@
+schema: spec-driven
+
+context: |
+  Product: codespaces-for-orca. An Orca plugin that lets a person run their Orca work in
+  GitHub Codespaces: it makes, looks after and removes Codespaces, connects them to Orca
+  over SSH, and brings a devcontainer template.
+  The first version is for one person on a Mac. Its licence is MIT.
+  Built new from the maintainer's ideas. No code from hydrangeas/orca-codespaces (no licence).
+  Rules of the maintainer: forwarded ports are always private; nothing needs the servers of the
+  Orca company; no bot kit is assumed; a person mostly talks to an agent, with a small panel.
+  Tech stack: Node.js, ESM, no third-party runtime packages. GitHub through the gh command.
+
+rules:
+  specs:
+    - Write requirements as behaviour that a person or an agent can observe.
+    - Put mechanisms in design.md unless the mechanism is itself the promise.
+    - Say "managing bot" and "paired bot", never the name of one person's bot.
+  design:
+    - Give the source and date of every outside fact; mark what was tested and what was only read.
+    - Name what was dropped and why.
+  tasks:
+    - One numbered group is one GitHub issue, small enough for one developer and one review.
+    - Tests come first and come from another author than the code.
+    - What needs a real Codespace is run on a real one, with the maintainer's yes, and removed after.

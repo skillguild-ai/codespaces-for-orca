@@ -1,0 +1,682 @@
+// Issue 7, task 7.2: what the worker does for the panel, the status bar and the command that shows the panel
+// (spec agent-tools, "A small panel", "Clear errors"). Seams: `startPanel({ core, orca, log, everyMs })` of
+// core/panel.js with a made-up core and a made-up Orca; the worker itself once; and what the manifest and the
+// files of the panel say. What the calls of the core do has its own tests, and so has the panel (test-orca).
+import { after, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { inspect } from 'node:util';
+import { PluginError } from '../core/errors.js';
+import { shortName } from '../core/foreign-text.js';
+import { openRecords } from '../core/records.js';
+import { realPause, stopTimers } from './helpers/clock.js';
+import { assertNoToken, atEnd, madeUpToken, until } from './helpers/world.js';
+
+const test = (name, work) => it(name, { timeout: 60_000 }, work);
+// Only the tests fail when the module cannot be loaded, each with the reason.
+const { startPanel } = await import('../core/panel.js').catch((error) => ({ startPanel() { throw error; } }));
+const REQUESTS = ['act', 'bots', 'dismiss', 'overview', 'password', 'tools', 'yeses'];
+const PASSWORD = 'q7RtZ2mK';
+const [ONE, TWO] = ['one-x5v7wq9r', 'two-x5v7wq9r'];
+const ADDRESS = 'http://127.0.0.1:46080/vnc.html';
+const refused = (code = 'made-up', more = {}) =>
+  new PluginError(code, { what: 'Made up: it was refused.', state: 'Nothing was changed.', next: 'Try it again later.', ...more });
+const THREE_PARTS = { what: 'Made up: it was refused.', state: 'Nothing was changed.', next: 'Try it again later.' };
+
+/** Orca as a worker sees it: what it was told is in `posts`, `bar` and `shown`. `call(method)` can fail. */
+function makeOrca(call = () => {}) {
+  const [handlers, commands] = [new Map(), new Map()];
+  const seen = { handlers, commands, posts: [], bar: [], shown: [], log: [] };
+  // Orca sends all of it as JSON to another process.
+  const asJson = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+  seen.write = (text) => void seen.log.push(String(text));
+  seen.orca = {
+    log: seen.write,
+    panels: {
+      handle: (name, handler) => { handlers.set(name, handler); return { dispose: () => handlers.delete(name) }; },
+      post: (event, payload) => void seen.posts.push([event, asJson(payload)]),
+    },
+    commands: { register: (id, handler) => { commands.set(id, handler); return { dispose: () => commands.delete(id) }; } },
+    host: {
+      async call(method, params) {
+        await new Promise((resolve) => setImmediate(resolve));
+        if (method === 'statusBar.update') seen.bar.push(asJson(params));
+        if (method === 'notifications.show') seen.shown.push(`${params.title}\n${params.body ?? ''}`);
+        await call(method, params);
+        return { 'notifications.show': { delivered: true }, 'storage.get': { value: null } }[method] ?? { ok: true };
+      },
+    },
+  };
+  seen.request = async (name, input) => {
+    assert.ok(handlers.has(name), `the worker answers "${name}"`);
+    return asJson(await handlers.get(name)(asJson(input), { panel: { contributionId: 'codespaces' }, signal: new AbortController().signal }));
+  };
+  seen.acted = (count = 1) => until(() => seen.posts.length >= count && seen.posts.map(([event, payload]) => { assert.equal(event, 'acted'); return payload; }), 'the end of the act');
+  return seen;
+}
+
+/** The worker's part with a made-up core. `calls` are those of the core that could change something or cost time. */
+function begin(t, { core: made = {}, call, everyMs = 3_600_000 } = {}) {
+  const seen = makeOrca(call);
+  const calls = [];
+  const usual = {
+    overview: async () => ({ at: '2026-12-23T12:00:00.000Z', pricesReadOn: '2026-12-22', others: [], codespaces: [] }),
+    startWithEntry: async () => ({ status: 'on', notices: [] }),
+    stop: async () => ({ status: 'stopped', notices: [] }),
+    openProject: async () => ({ shown: true }),
+    openDesktop: async (name) => ({ name, address: ADDRESS }),
+    closeDesktops: async () => {},
+    showPassword: async (name) => ({ name, password: PASSWORD }),
+    yeses: async () => [],
+    bots: async () => [],
+    botTools: async () => ({ hasTools: false, isOwn: false }),
+    giveTools: async () => ({ hasTools: true, isOwn: true }),
+    takeTools: async () => ({ hasTools: false, isOwn: false }),
+    countOn: async () => 0,
+    showPanel: async () => {},
+  };
+  const core = Object.fromEntries(Object.entries({ ...usual, ...made }).map(([name, work]) => [name, async (...args) => {
+    if (!['overview', 'countOn'].includes(name)) calls.push([name, ...args]);
+    return work(...args);
+  }]));
+  core.onDesktopEnd = (listener) => { seen.desktopEnds = (name) => listener({ name }); };
+  const wrong = [];
+  const onUnhandled = (reason) => wrong.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const end = startPanel({ core, orca: seen.orca, log: seen.write, everyMs });
+  assert.equal(typeof end, 'function', 'startPanel gives the function that ends it');
+  atEnd(t, async () => {
+    await end();
+    await pause(20);
+    process.off('unhandledRejection', onUnhandled);
+    assert.deepEqual(wrong, [], 'an unhandled rejection ends the worker');
+  });
+  return Object.assign(seen, { calls, end });
+}
+
+function isThreeParts(error, where) {
+  assert.deepEqual(Object.keys(error ?? {}).sort(), ['next', 'state', 'what'], where);
+  for (const part of Object.values(error)) assert.match(part, /\w+ \w+/, where);
+  assertNoToken(JSON.stringify(error), where);
+}
+
+describe('the requests of the panel', () => {
+  test('overview: that of the core, and what is under way for which Codespace', async (t) => {
+    const waiting = Promise.withResolvers();
+    const answer = { at: '2026-12-23T12:00:00.000Z', pricesReadOn: '2026-12-22', others: [{ name: 'other', state: 'on' }], codespaces: [{ name: ONE, state: 'on' }] };
+    const worker = begin(t, { core: { overview: async () => answer, stop: () => waiting.promise } });
+    assert.deepEqual([...worker.handlers.keys()].sort(), REQUESTS);
+    assert.deepEqual(await worker.request('overview', {}), { ...answer, busy: {} });
+    await worker.request('act', { name: ONE, what: 'stop' });
+    assert.deepEqual(await worker.request('overview', {}), { ...answer, busy: { [ONE]: 'stop' } });
+    waiting.resolve({ notices: [] });
+    await worker.acted();
+    assert.deepEqual(await worker.request('overview', {}), { ...answer, busy: {} });
+  });
+
+  test('act: it is begun at once, once for each Codespace, does the right thing, and its end is posted', async (t) => {
+    for (const [what, input, call, answer, posted] of [
+      ['start', {}, ['startWithEntry', ONE], { status: 'on', notices: [{ code: 'keeper-not-told', text: 'Made up: a notice.' }] }, { notices: ['Made up: a notice.'] }],
+      ['stop', {}, ['stop', ONE, { by: 'person', despite: [] }], { status: 'stopped', notices: [] }, { notices: [] }],
+      ['stop', { despite: ['orca_session_id:1', 'codex two'] }, ['stop', ONE, { by: 'person', despite: ['orca_session_id:1', 'codex two'] }], { status: 'stopped', notices: [] }, { notices: [] }],
+      ['open', {}, ['openProject', ONE], { shown: true }, { notices: [] }],
+      ['desktop', {}, ['openDesktop', ONE], { name: ONE, address: ADDRESS }, { notices: [], address: ADDRESS }],
+    ]) {
+      const waiting = Promise.withResolvers();
+      const worker = begin(t, { core: { [call[0]]: () => waiting.promise } });
+      const act = (name, how = what) => worker.request('act', { name, what: how, ...input });
+      assert.deepEqual(await Promise.all([act(ONE), act(ONE), act(TWO)]), [{ begun: true }, { begun: false }, { begun: true }]);
+      assert.deepEqual(await act(ONE, 'start'), { begun: false }, 'nor another thing');
+      assert.deepEqual(worker.posts, []);
+      const [[method, name, options], ...others] = worker.calls;
+      // `despite` may be left out when there is none: that is the same for the core.
+      assert.deepEqual([method, name, ...(options ? [{ despite: [], ...JSON.parse(JSON.stringify(options)) }] : [])], call);
+      assert.deepEqual(others.map(([, whose]) => whose), [TWO]);
+
+      waiting.resolve(answer);
+      const posts = await worker.acted(2);
+      assert.deepEqual(posts.find((post) => post.name === ONE), { name: ONE, what, ...posted });
+      assert.deepEqual(await act(ONE), { begun: true }, 'and then again');
+      await worker.acted(3);
+    }
+  });
+
+  test('an act that fails: the three parts are posted, without a token, and the next one can begin', async (t) => {
+    const token = madeUpToken('gho_');
+    for (const error of [refused(), new TypeError(`made up: a fault with ${token}`), 'no error at all']) {
+      const worker = begin(t, { core: { startWithEntry: async () => { throw error; } } });
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: true });
+      const [{ error: said, ...post }] = await worker.acted();
+      assert.deepEqual(post, { name: ONE, what: 'start', notices: [] });
+      isThreeParts(said, inspect(error));
+      if (error instanceof PluginError) assert.deepEqual(said, THREE_PARTS);
+      assertNoToken(worker.log.join('\n'), 'the log');
+      assert.deepEqual((await worker.request('overview', {})).busy, {});
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: true });
+      await worker.acted(2);
+    }
+  });
+
+  test('a stop while agents are at work is no error: the agents are posted, each with its key as it is and a name to read', async (t) => {
+    const nothing = '\u202e\n\u0007';
+    const long = `Mend\nthe login ${madeUpToken('gho_')} ${'and more '.repeat(20)}`;
+    const table = [
+      // [key, name, tool, what is shown]
+      ['orca_session_id:1', 'Mend the login', 'claude', 'Mend the login'],
+      ['key \u202e\n of https://made-up.example/1 ', long, 'claude', shortName(long)],
+      ['3', null, 'codex', 'codex'], ['4', nothing, 'made\nup', 'made up'], ['5', '', nothing, 'an agent'], ['the-key-6', null, null, 'an agent'],
+    ];
+    const agents = table.map(([key, name, tool]) => ({ key, name, tool, since: null }));
+    const worker = begin(t, { core: { stop: async () => { throw refused('agents-at-work', { agents }); } } });
+    await worker.request('act', { name: ONE, what: 'stop' });
+    const [{ agents: posted, ...post }] = await worker.acted();
+    assert.deepEqual(post, { name: ONE, what: 'stop', notices: [] });
+    assert.deepEqual(posted, table.map(([key, , , name]) => ({ key, name })));
+  });
+
+  test('the end of a way to the desktop is posted, with the name of its Codespace', async (t) => {
+    const worker = begin(t);
+    assert.deepEqual(worker.posts, []);
+    worker.desktopEnds(TWO);
+    await until(() => worker.posts.length > 0, 'the post');
+    assert.deepEqual(worker.posts, [['desktop-ended', { name: TWO }]]);
+  });
+
+  test('password: it is given to who asks, and goes nowhere else', async (t) => {
+    const worker = begin(t);
+    assert.deepEqual(await worker.request('password', { name: ONE }), { password: PASSWORD });
+    assert.deepEqual(worker.calls, [['showPassword', ONE]]);
+    assert.ok(!JSON.stringify([worker.log, worker.posts, worker.bar, worker.shown]).includes(PASSWORD));
+  });
+
+  test('yeses, bots and tools: those of the core, and of the bots only those of this computer', async (t) => {
+    const yeses = [{ what: 'made', name: ONE, words: 'yes, make it', at: '2026-12-20T19:02:00.000Z' }];
+    const bots = [{ id: 'bot-1', name: 'Ranger', paused: false, server: null }, { id: 'bot-2', name: 'Far', paused: false, server: 'cs-one' },
+      { id: 'bot-3', name: 'Two\nlines', paused: false, server: null }, { id: 'bot-4', name: '\u202e\n', paused: false, server: null }];
+    const worker = begin(t, { core: { yeses: async () => yeses, bots: async () => bots } });
+    assert.deepEqual(await worker.request('yeses', {}), { yeses });
+    assert.deepEqual(await worker.request('bots', {}), { bots: [{ id: 'bot-1', name: 'Ranger' }, { id: 'bot-3', name: 'Two lines' }, { id: 'bot-4', name: 'bot-4' }] });
+    worker.calls.length = 0;
+    const answers = [];
+    for (const what of ['look', 'give', 'take']) answers.push(await worker.request('tools', { bot: 'bot-1', what }));
+    assert.deepEqual(worker.calls, [['botTools', 'bot-1'], ['giveTools', 'bot-1'], ['takeTools', 'bot-1']]);
+    assert.deepEqual(answers, [{ hasTools: false, isOwn: false }, { hasTools: true, isOwn: true }, { hasTools: false, isOwn: false }]);
+  });
+
+  test('a handler never throws: each failure is an answer with three parts', async (t) => {
+    const fails = async () => { throw refused(); };
+    const worker = begin(t, { core: { overview: fails, showPassword: fails, yeses: fails, bots: fails, botTools: fails, giveTools: fails, takeTools: fails } });
+    for (const [name, input] of [
+      ['overview', {}], ['password', { name: ONE }], ['yeses', {}], ['bots', {}], ...['look', 'give', 'take'].map((what) => ['tools', { bot: 'bot-1', what }]),
+    ]) assert.deepEqual(await worker.request(name, input), { error: THREE_PARTS }, name);
+
+    worker.calls.length = 0;
+    for (const input of [{ name: ONE, what: 'delete' }, { name: ONE, what: 'constructor' }, null]) {
+      assert.notEqual((await worker.request('act', input)).begun, true, inspect(input));
+    }
+    for (const input of [{ bot: 'bot-1', what: 'all' }, undefined]) isThreeParts((await worker.request('tools', input)).error, inspect(input));
+    await pause(20);
+    assert.deepEqual(worker.calls, [], 'what is not known does nothing');
+  });
+});
+
+// Issue 34: a panel is closed when another part of the sidebar is shown. So the worker keeps what became of a click.
+describe('what became of the last click at each Codespace', () => {
+  const NOTICE = { code: 'made-up', text: 'Made up: a notice.' };
+  const AGENTS = [{ key: 'orca_session_id:1', name: 'Mend the login', tool: 'claude', since: null }];
+  const stopRefused = async () => { throw refused('agents-at-work', { agents: AGENTS }); };
+
+  /** A worker whose core gives back each outcome that it gets, but none of those in `over`. `given` has what it got at each look. */
+  function make(t, core = {}) {
+    const [given, over] = [[], new Set()];
+    const worker = begin(t, { core: {
+      startWithEntry: async () => ({ status: 'on', notices: [NOTICE] }),
+      async overview(outcomes) {
+        given.push(structuredClone(outcomes));
+        if (worker.isDown) throw refused();
+        const codespaces = [ONE, TWO].map((name) => ({ name, state: 'on', outcome: over.has(name) ? null : (outcomes?.[name] ?? null) }));
+        return { at: '2026-12-23T12:00:00.000Z', pricesReadOn: '2026-12-22', others: [], codespaces };
+      },
+      ...core,
+    } });
+    let ends = 0;
+    return Object.assign(worker, {
+      given, over,
+      /** A click, up to its end. */
+      async clicks(name, what) {
+        assert.deepEqual(await worker.request('act', { name, what }), { begun: true });
+        return (await worker.acted(ends += 1)).at(-1);
+      },
+      /** What the panel gets for each of the two at a look. */
+      look: async () => Object.fromEntries((await worker.request('overview', {})).codespaces.map(({ name, outcome }) => [name, outcome])),
+    });
+  }
+
+  test('it goes to the core with each look, and on to the panel: what the post said, which click and when it ended', async (t) => {
+    for (const [what, core, expected] of [
+      ['start', {}, { notices: [NOTICE.text] }],
+      ['start', { startWithEntry: async () => { throw refused(); } }, { notices: [], error: THREE_PARTS }],
+      ['stop', { stop: stopRefused }, { notices: [], agents: [{ key: 'orca_session_id:1', name: 'Mend the login' }] }],
+      ['desktop', { openDesktop: async () => ({ address: ADDRESS, notices: [NOTICE] }) }, { notices: [NOTICE.text] }], // and no address
+      // Such as a port that was open and is shut again, before the desktop did not come.
+      ['desktop', { openDesktop: async () => { throw refused('desktop-not-reached', { notices: [{ text: NOTICE.text }] }); } }, { notices: [NOTICE.text], error: THREE_PARTS }],
+    ]) {
+      const worker = make(t, core);
+      const { name, address, ...post } = await worker.clicks(ONE, what);
+      assert.deepEqual([name, address, post], [ONE, what === 'desktop' && !expected.error ? ADDRESS : undefined, { what, ...expected }], 'the post stays as it is');
+      for (let i = 0; i < 2; i += 1) {
+        const { [ONE]: outcome, [TWO]: none } = await worker.look();
+        assert.deepEqual([outcome, none], [{ what, at: outcome?.at, ...expected }, null], `${what}, look ${i + 1}`);
+        assert.equal(outcome.at, new Date(outcome.at).toISOString());
+        assert.deepEqual(worker.given.at(-1), { [ONE]: outcome }, 'the core got it by the name of the Codespace');
+      }
+    }
+  });
+
+  test('its time is that of the end, not of the click', async (t) => {
+    const waiting = Promise.withResolvers();
+    const worker = make(t, { startWithEntry: () => waiting.promise });
+    const ended = worker.clicks(ONE, 'start');
+    await pause(50);
+    const before = Date.now();
+    waiting.resolve({ notices: [NOTICE] });
+    await ended;
+    const at = Date.parse((await worker.look())[ONE]?.at);
+    assert.ok(at >= before && at <= Date.now(), `${at - before} ms after the end`);
+  });
+
+  test('nothing is kept of an act with nothing to say, nor of a password, given or refused', async (t) => {
+    let isRefused = false;
+    const worker = make(t, { showPassword: async () => { if (isRefused) throw refused(); return { password: PASSWORD }; } });
+    for (const what of ['stop', 'open', 'desktop']) await worker.clicks(ONE, what);
+    for (isRefused of [false, true]) await worker.request('password', { name: ONE });
+    await worker.look();
+    assert.deepEqual(worker.given, [{}]);
+  });
+
+  test('it is kept before it is posted, and also when the post fails', async (t) => {
+    const worker = make(t);
+    const looks = [];
+    worker.orca.panels.post = (event) => { looks.push([event, worker.look()]); throw new Error('made up: no panel'); };
+    await worker.request('act', { name: ONE, what: 'start' });
+    await until(() => looks.length > 0, 'the post');
+    const [[event, atThePost]] = looks;
+    assert.equal(event, 'acted');
+    for (const look of [atThePost, worker.look()]) assert.deepEqual((await look)[ONE]?.notices, [NOTICE.text]);
+  });
+
+  test('"dismiss" forgets that of its Codespace alone', async (t) => {
+    const worker = make(t, { stop: stopRefused });
+    await worker.clicks(ONE, 'stop');
+    await worker.clicks(TWO, 'stop');
+    for (let i = 0; i < 2; i += 1) assert.deepEqual(await worker.request('dismiss', { name: ONE }), { dismissed: true }, 'also when there is none');
+    await worker.look();
+    assert.deepEqual(Object.keys(worker.given.at(-1)), [TWO]);
+  });
+
+  test('one for which the core gave null is forgotten for good; a look that fails forgets nothing', async (t) => {
+    const worker = make(t);
+    await worker.clicks(ONE, 'start');
+    await worker.clicks(TWO, 'start');
+    worker.isDown = true;
+    assert.deepEqual(await worker.request('overview', {}), { error: THREE_PARTS });
+    worker.isDown = false;
+    assert.deepEqual(Object.values(await worker.look()).map((outcome) => outcome?.notices), [[NOTICE.text], [NOTICE.text]]);
+    worker.over.add(ONE);
+    assert.equal((await worker.look())[ONE], null);
+    worker.over.clear();
+    await worker.look();
+    assert.deepEqual(Object.keys(worker.given.at(-1)), [TWO]);
+  });
+
+  test('a new click there forgets it when it begins; one that is not taken, or at another Codespace, does not', async (t) => {
+    const waiting = Promise.withResolvers();
+    const worker = make(t, { stop: () => waiting.promise });
+    await worker.clicks(ONE, 'start');
+    assert.deepEqual(await worker.request('act', { name: ONE, what: 'delete' }), { begun: false });
+    await worker.request('act', { name: TWO, what: 'stop' });
+    assert.deepEqual((await worker.look())[ONE]?.notices, [NOTICE.text]);
+    assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+    assert.deepEqual([await worker.look(), worker.given.at(-1)], [{ [ONE]: null, [TWO]: null }, {}]);
+    waiting.resolve({ notices: [] });
+    await worker.acted(3);
+    await worker.look();
+    assert.deepEqual(worker.given.at(-1), {}, 'and it does not come back');
+  });
+
+  test('one that comes while a look is under way is not lost, whatever that look says of the one before', async (t) => {
+    for (const hadOne of [false, true]) {
+      let held;
+      const answers = [];
+      const worker = make(t, {
+        stop: stopRefused,
+        overview(outcomes) {
+          answers.push(structuredClone(outcomes));
+          return held?.promise ?? { codespaces: [{ name: ONE, outcome: outcomes?.[ONE] ?? null }] };
+        },
+      });
+      if (hadOne) await worker.clicks(ONE, 'start');
+      held = Promise.withResolvers();
+      const looking = worker.request('overview', {});
+      await until(() => answers.length === 1, 'the look');
+      await worker.request('act', { name: ONE, what: 'stop' });
+      await worker.acted(hadOne ? 2 : 1);
+      held.resolve({ codespaces: [{ name: ONE, outcome: null }] });
+      await looking;
+      held = undefined;
+      assert.deepEqual((await worker.look())[ONE]?.agents, [{ key: 'orca_session_id:1', name: 'Mend the login' }], hadOne ? 'after another one' : 'the first one');
+    }
+  });
+});
+
+// ---- What a person reads there. Some of it was written by others: a title, a branch, the words of gh.
+
+describe('the texts for the panel', () => {
+  const OWN_LINKS = ['https://github.com/codespaces', 'https://www.githubstatus.com', 'https://cli.github.com'];
+  const nasty = () => `Made up:\nthe first\u202e words \u001b[31mred\u001b[0m \u2028 ${madeUpToken('gho_')} https://evil.example/a?b=1 HTTPS://EVIL.example somebody@private.example ${'and more '.repeat(300)}`;
+  /** All texts in an answer but those that go through as they are. */
+  const textsIn = (value, key) => {
+    if (typeof value === 'string') return ['key', 'id', 'address', 'password'].includes(key) ? [] : [value];
+    return value && typeof value === 'object' ? Object.entries(value).flatMap(([name, inner]) => textsIn(inner, name)) : [];
+  };
+  const isPlain = (value, where) => {
+    for (const text of textsIn(value)) {
+      assert.doesNotMatch(text, /[\p{C}\u2028\u2029]/u, where);
+      assert.ok(text.length <= 1_000, `${where}: ${text.length} characters`);
+      assertNoToken(text, where);
+      assert.doesNotMatch(text, /private\.example|evil\.example/i, where);
+    }
+  };
+  const isNasty = (text, where) => assert.match(text, /^Made up: the first\s+words /, `${where}: the rest stays`);
+
+  test('whatever others wrote is one plain line of at most 1000 characters, in every answer and every post', async (t) => {
+    const parts = () => ({ what: nasty(), state: nasty(), next: nasty() });
+    const fails = async () => { throw new PluginError('made-up', parts()); };
+    const bad = begin(t, { core: { overview: fails, showPassword: fails, yeses: fails, bots: fails, botTools: fails, startWithEntry: fails, stop: async () => { throw new Error(nasty()); } } });
+    const errors = [];
+    for (const [name, input] of [['overview', {}], ['password', { name: ONE }], ['yeses', {}], ['bots', {}], ['tools', { bot: 'bot-1', what: 'look' }]]) errors.push([name, (await bad.request(name, input)).error]);
+    await bad.request('act', { name: ONE, what: 'start' });
+    errors.push(['acted', (await bad.acted())[0].error]);
+    for (const [where, error] of errors) {
+      isPlain(error, where);
+      for (const part of ['what', 'state', 'next']) isNasty(error[part], `${where}, ${part}`);
+    }
+    await bad.request('act', { name: TWO, what: 'stop' });
+    isPlain((await bad.acted(2))[1], 'a fault');
+
+    const texts = () => ({ title: nasty(), repository: nasty(), bot: nasty(), problems: [{ code: 'no-bot', text: nasty(), next: nasty() }] });
+    const good = begin(t, { core: {
+      overview: async () => ({ at: '2026-12-23T12:00:00.000Z', pricesReadOn: '2026-12-22', others: [{ name: nasty(), state: 'on' }], codespaces: [{ name: ONE, state: 'on', ...texts(), desktop: { address: ADDRESS } }] }),
+      yeses: async () => [{ what: 'made', name: ONE, words: nasty(), at: '2026-12-20T19:02:00.000Z' }],
+      startWithEntry: async () => ({ status: 'on', notices: [{ code: 'one', text: nasty() }, { code: 'two', text: 'Made up: the second.' }] }),
+    } });
+    const overview = await good.request('overview', {});
+    isPlain(overview, 'overview');
+    const [codespace] = overview.codespaces;
+    for (const text of [codespace.title, codespace.repository, codespace.bot, codespace.problems[0].text, codespace.problems[0].next, overview.others[0].name]) isNasty(text, 'overview');
+    assert.deepEqual([codespace.name, codespace.desktop], [ONE, { address: ADDRESS }]);
+    const yeses = await good.request('yeses', {});
+    isPlain(yeses, 'yeses');
+    isNasty(yeses.yeses[0].words, 'yeses');
+    await good.request('act', { name: ONE, what: 'start' });
+    const [{ notices }] = await good.acted();
+    isPlain(notices, 'notices');
+    isNasty(notices[0], 'notices');
+    assert.equal(notices[1], 'Made up: the second.');
+  });
+
+  test('so it is with what became of a click, when it comes with the overview; a key stays as it is', async (t) => {
+    const key = 'key \u202e\n of https://made-up.example/1 ';
+    const worker = begin(t, { core: {
+      overview: async (outcomes = {}) => ({ codespaces: [ONE, TWO].map((name) => ({ name, outcome: outcomes[name] ?? null })) }),
+      startWithEntry: async () => { throw new PluginError('made-up', { what: nasty(), state: nasty(), next: nasty() }); },
+      openProject: async () => ({ notices: [{ code: 'one', text: nasty() }] }),
+      stop: async () => { throw refused('agents-at-work', { agents: [{ key, name: nasty(), tool: 'claude' }] }); },
+    } });
+    const outcomeOf = async (name) => {
+      const answer = await worker.request('overview', {});
+      isPlain(answer, 'overview');
+      return answer.codespaces.find((one) => one.name === name).outcome ?? assert.fail(`the outcome at ${name}`);
+    };
+    await worker.request('act', { name: ONE, what: 'start' });
+    await worker.request('act', { name: TWO, what: 'open' });
+    await worker.acted(2);
+    const { error } = await outcomeOf(ONE);
+    for (const part of ['what', 'state', 'next']) isNasty(error[part], part);
+    isNasty((await outcomeOf(TWO)).notices[0], 'notice');
+    await worker.request('act', { name: ONE, what: 'stop' });
+    await worker.acted(3);
+    assert.deepEqual((await outcomeOf(ONE)).agents, [{ key, name: shortName(nasty()) }]);
+  });
+
+  /** What the panel gets for these parts of an error. */
+  const saidFor = async (t, parts) => {
+    let error;
+    const worker = begin(t, { core: { yeses: async () => { throw error; } } });
+    const all = [];
+    for (const part of parts) {
+      error = refused('made-up', part);
+      all.push((await worker.request('yeses', {})).error);
+    }
+    return all;
+  };
+
+  test('the three links of the plugin itself stay, and one that only looks like them goes', async (t) => {
+    const own = `Look at ${OWN_LINKS[0]}. Or at ${OWN_LINKS[1]}, or get it (${OWN_LINKS[2]}).`;
+    const others = ['https://cli.github.com.evil.example', 'https://github.com/codespaces/made-up', 'https://github.com/codespaces.evil.example/x', 'https://github.com/codespaces-made-up', 'https://www.githubstatus.com@evil.example/', 'https://github.com/octo-person'];
+    const [first, ...rest] = await saidFor(t, [{ next: own }, ...others.map((link) => ({ next: `Look at ${link} for it.` }))]);
+    assert.equal(first.next, own);
+    rest.forEach(({ next }, i) => {
+      assert.doesNotMatch(next, /https?:|evil|made-up|octo/, others[i]);
+      assert.match(next, /^Look at .* for it\.$/);
+    });
+  });
+
+  const FALLBACK = 'Try again in a moment, or ask your bot about it.';
+
+  test('no name of a tool: the sentence stays without it where it can, else the sentence goes', async (t) => {
+    const table = [
+      ['Look at the Codespace in a minute, with codespaces_look.', 'Look at the Codespace in a minute.'],
+      ['Ask for the start again with codespace_start.', 'Ask for the start again.'],
+      ['Look at https://github.com/codespaces, or ask for the stop again with codespace_stop.', 'Look at https://github.com/codespaces, or ask for the stop again.'],
+      ['Wait a little and look again with codespaces_look, or ask for a stop with codespace_stop.', 'Wait a little and look again, or ask for a stop.'],
+      ['Start it with codespace_start, then ask again.', 'Start it, then ask again.'],
+      ['Tell the person. To end it, ask for its deletion with codespace_delete: that says first what would be lost.', 'Tell the person. To end it, ask for its deletion: that says first what would be lost.'],
+      ['Call codespace_start for it: that writes the entry.', FALLBACK],
+      ['Then call codespace_yes again with the same plan. When the entry was changed by hand, show the change to the person first.', 'When the entry was changed by hand, show the change to the person first.'],
+      ['Try it again later.', 'Try it again later.'],
+    ];
+    const said = await saidFor(t, table.map(([next]) => ({ next })));
+    assert.deepEqual(said.map(({ next }) => next), table.map(([, expected]) => expected));
+    const [inside] = await saidFor(t, [{ next: 'Look whether the Codespace can be reached (codespaces_look with inside), then try again.' }]);
+    assert.ok(['Look whether the Codespace can be reached, then try again.', FALLBACK].includes(inside.next), inside.next);
+
+    const notice = { code: 'made-up', text: 'Made up: the port is open. A stop of the Codespace shuts it: codespace_stop.' };
+    const words = 'yes, codespace_yes it , please';
+    const worker = begin(t, { core: { startWithEntry: async () => ({ notices: [notice] }), yeses: async () => [{ what: 'made', name: ONE, words, at: '2026-12-20T19:02:00.000Z' }] } });
+    await worker.request('act', { name: ONE, what: 'start' });
+    assert.deepEqual((await worker.acted())[0].notices, ['Made up: the port is open. A stop of the Codespace shuts it.']);
+    assert.equal((await worker.request('yeses', {})).yeses[0].words, words, 'the words of a yes stay as they were said');
+  });
+
+  test('so for every text of the core that names a tool', async (t) => {
+    const folder = new URL('../core/', import.meta.url);
+    const TOOL = /codespaces?_[a-z]/;
+    const real = fs.readdirSync(folder).filter((name) => name.endsWith('.js') && !['tools.js', 'tool-texts.js', 'news-texts.js'].includes(name))
+      .flatMap((name) => fs.readFileSync(new URL(name, folder), 'utf8').split('\n'))
+      .filter((line) => !/^\s*\/\//.test(line))
+      .flatMap((line) => [...line.matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g)].map(([, a, b, c]) => a ?? b ?? c))
+      .filter((text) => TOOL.test(text) && text.includes(' '))
+      .map((text) => text.replace(/\$\{[^}]*\}/g, 'made-up').trim());
+    assert.ok(real.length >= 20, `${real.length} texts found`);
+    const first = 'Made up: it failed.';
+    // What a name leaves behind when only the name went. Some stand in the text of the core too ("the other call,").
+    const LOOSE = /\b(?:with|call|in|to|or|and)[.,;:)]/gi;
+    const loose = (text, end) => (text.match(LOOSE) ?? []).filter((found) => found === end).length;
+    const said = await saidFor(t, real.map((text) => ({ what: `${first} ${text}`, state: `${first} ${text}`, next: text })));
+    said.forEach((error, i) => {
+      for (const part of ['what', 'state', 'next']) {
+        const text = error[part];
+        const where = `${part}: "${real[i]}" became "${text}"`;
+        assert.doesNotMatch(text, TOOL, where);
+        assert.doesNotMatch(text, /[,;:(]\s*[.,;:)]|\s[.,;:)](?=\s|$)|\(\s|\s\s|^\s|\s$/, where);
+        for (const end of text.match(LOOSE) ?? []) assert.ok(loose(text, end) <= loose(real[i], end), `${where}: "${end}"`);
+        assert.doesNotMatch(text, /\b(?:call|pass it to) (?:again|once|for|with)\b/i, where);
+        if (part === 'next') assert.match(text, /^\S+ .*\S$/, where);
+        else assert.ok(text.startsWith(first), where);
+      }
+    });
+  });
+});
+
+describe('the status bar', () => {
+  const EVERY = 30;
+  const texts = ({ bar }) => bar.map(({ id, text }) => [id, text]);
+  const item = (text) => ['codespaces', text];
+
+  test('it says how many are on: at the start, at each time, and only when that is another number', async (t) => {
+    let count = 0;
+    let asked = 0;
+    const worker = begin(t, { everyMs: EVERY, core: { countOn: async () => { asked += 1; return count; } } });
+    const passes = async (more = 3) => { const enough = asked + more; await until(() => asked >= enough, 'the next looks'); };
+    await passes();
+    assert.deepEqual(worker.bar, [], 'the manifest says already that none is on');
+    for (const next of [1, 2, 0]) {
+      count = next;
+      await passes();
+    }
+    assert.deepEqual(texts(worker), [item('1 Codespace on'), item('2 Codespaces on'), item('No Codespace on')]);
+    for (const { tooltip } of worker.bar) assert.match(tooltip, /Codespace/);
+  });
+
+  test('it is right at the start and right after an act, without waiting for the time', async (t) => {
+    let count = 1;
+    const worker = begin(t, { core: { countOn: async () => count, stop: async () => { count = 0; return { notices: [] }; } } });
+    await until(() => worker.bar.length === 1, 'the number at the start');
+    await worker.request('act', { name: ONE, what: 'stop' });
+    await until(() => worker.bar.length === 2, 'the number after the act');
+    assert.deepEqual(texts(worker), [item('1 Codespace on'), item('No Codespace on')]);
+  });
+
+  test('a look or an update that fails is made good at the next time', async (t) => {
+    let [looks, updates] = [0, 0];
+    const worker = begin(t, {
+      everyMs: EVERY,
+      core: { countOn: async () => { if ((looks += 1) === 1) throw refused(); return 2; } },
+      call: (method) => { if (method === 'statusBar.update' && (updates += 1) === 1) throw new Error('unavailable'); },
+    });
+    await until(() => updates >= 2, 'a second update');
+    const enough = looks + 3;
+    await until(() => looks >= enough, 'more looks');
+    assert.deepEqual(texts(worker), [item('2 Codespaces on'), item('2 Codespaces on')], 'the one that failed, and one more');
+  });
+
+  test('the end stops the looks and closes the desktops', async (t) => {
+    let asked = 0;
+    const worker = begin(t, { everyMs: EVERY, core: { countOn: async () => (asked += 1) } });
+    await until(() => asked >= 2, 'the looks');
+    await worker.end();
+    const before = asked;
+    await pause(EVERY * 5);
+    assert.equal(asked, before);
+    assert.deepEqual(worker.calls, [['closeDesktops']]);
+  });
+});
+
+test('the command "show" opens the panel; when that fails the person is told, and it is logged', async (t) => {
+  const good = begin(t);
+  await good.commands.get('show')(undefined, { signal: new AbortController().signal });
+  assert.deepEqual([good.calls, good.shown, good.log], [[['showPanel']], [], []]);
+
+  const bad = begin(t, { core: { showPanel: async () => { throw refused('orca-failed'); } } });
+  await bad.commands.get('show')(undefined, { signal: new AbortController().signal });
+  assert.equal(bad.shown.length, 1);
+  assert.match(bad.shown[0], /Try it again later/, 'with what the person can do');
+  assert.ok(bad.log.length > 0);
+});
+
+test('an old Orca without panels and commands: the status bar works, and nothing fails', async (t) => {
+  const seen = makeOrca();
+  const { panels, commands, ...old } = seen.orca;
+  let desktopEnds;
+  const end = startPanel({ core: { countOn: async () => 1, closeDesktops: async () => {}, onDesktopEnd: (listener) => { desktopEnds = listener; } }, orca: old, log: seen.write, everyMs: 3_600_000 });
+  atEnd(t, end);
+  await until(() => seen.bar.length === 1, 'the status bar');
+  desktopEnds?.({ name: ONE });
+});
+
+// ---- The worker itself
+
+describe('worker.mjs', () => {
+  // It makes a core of its own, in the home folder, and starts `gh` and `orca` by their names. So both are
+  // others here before it is loaded.
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'codespaces-for-orca-home-'));
+  const { HOME, PATH } = process.env;
+  after(() => {
+    Object.assign(process.env, { HOME, PATH });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  test('activate starts all of it with the real core, and deactivate ends it', async (t) => {
+    const bin = path.join(home, 'bin');
+    fs.mkdirSync(bin);
+    for (const name of ['gh', 'orca', 'ssh']) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\necho "made up: no network" >&2\nexit 1\n', { mode: 0o755 });
+    Object.assign(process.env, { HOME: home, PATH: bin });
+    const records = openRecords(path.join(home, '.codespaces-for-orca'));
+    const note = (id, power) => records.change(id, () => ({ id, name: `made-up-${id}`, power }));
+    await note(7, 'on');
+    const worker = await import('../worker.mjs');
+    const seen = makeOrca();
+    const clock = stopTimers(t);
+    const passes = async () => { clock.tick(60_000); await realPause(400); };
+
+    await worker.default(seen.orca);
+    const waitFor = async (count) => { for (let i = 0; i < 200 && seen.bar.length < count; i += 1) await realPause(20); };
+    await waitFor(1);
+    assert.deepEqual([[...seen.handlers.keys()].sort(), [...seen.commands.keys()]], [REQUESTS, ['show']]);
+    await note(8, 'on');
+    await passes();
+    await waitFor(2);
+    assert.deepEqual(seen.bar.map(({ text }) => text), ['1 Codespace on', '2 Codespaces on']);
+    await worker.deactivate();
+    await note(9, 'on');
+    await passes();
+    assert.equal(seen.bar.length, 2, 'no look after the end');
+  });
+});
+
+// ---- The manifest and the files
+
+describe('the manifest and the files of the panel', () => {
+  const root = new URL('../', import.meta.url);
+  const manifest = JSON.parse(fs.readFileSync(new URL('orca-plugin.json', root), 'utf8'));
+
+  test('one panel drawn by Orca, the command that shows it, on the status bar item; and no new right', () => {
+    const { panels = [], commands = [], statusBarItems } = manifest.contributes;
+    assert.deepEqual(panels.map(({ id, ui, entry }) => ({ id, ui, entry })), [{ id: 'codespaces', ui: 'components', entry: 'panel.tsx' }]);
+    assert.deepEqual(commands.map(({ id }) => id), ['show']);
+    assert.deepEqual(statusBarItems.map(({ id, command, text }) => ({ id, command, text })), [{ id: 'codespaces', command: 'show', text: 'No Codespace on' }]);
+    for (const { title } of [...panels, ...commands]) assert.match(title, /Codespaces/);
+    assert.deepEqual(manifest.capabilities.map(({ kind }) => kind).sort(), ['notifications:show', 'storage:own']);
+    assert.equal(manifest.engines.orca, '>=1.4.319');
+  });
+
+  // Orca loads the panel into a page without Node. Its test kit runs it in Node, and would not notice.
+  test('the panel imports only "orca" and files beside it, and so do these', () => {
+    const seen = new Set();
+    const walk = (url) => {
+      if (seen.has(url.href)) return;
+      seen.add(url.href);
+      const code = fs.readFileSync(url, 'utf8');
+      for (const [, from] of code.matchAll(/(?:\bfrom|\bimport|\bimport\s*\()\s*['"]([^'"]+)['"]/g)) {
+        if (from === 'orca') continue;
+        assert.match(from, /^\.\.?\//, `${url.pathname} imports ${from}`);
+        walk(['', '.ts', '.tsx', '.js'].map((end) => new URL(`${from}${end}`, url)).find((file) => fs.existsSync(file)) ?? assert.fail(`${from} is not there`));
+      }
+    };
+    walk(new URL('panel.tsx', root));
+  });
+});

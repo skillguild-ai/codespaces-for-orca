@@ -1,0 +1,109 @@
+# Can git on a Codespace read this repository, and push to it. It runs there, sent over a connection on
+# standard input, like check.sh:
+#
+#   ssh <host> bash -ls < core/access.sh
+#
+# The last line that it prints is one JSON object (design.md, "A token for other repositories"). It changes
+# nothing, there or on GitHub: a dry push asks GitHub for the right to push and then stops. No token is in
+# what it prints.
+#
+# ACCESS_REPOSITORY: owner/name. ACCESS_SECONDS: how long it may take as a whole. It needs git, jq and
+# timeout. Bash 3.2 is enough.
+# shellcheck shell=bash
+
+# Everything is in functions, so that a script that arrives cut off does nothing.
+main() {
+  exec </dev/null
+  export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='' SSH_ASKPASS=''
+  unset LANGUAGE
+  local tool
+  for tool in git jq timeout; do
+    command -v "$tool" >/dev/null || { echo "$tool is not there" >&2 && return 1; }
+  done
+  deadline=$((SECONDS + ${ACCESS_SECONDS:-60}))
+  folder=$(mktemp -d) || return
+  trap 'rm -rf -- "${folder:?}"' EXIT
+
+  local address="https://github.com/$ACCESS_REPOSITORY" read=false push=false reason='' said=''
+  limited git ls-remote "$address" >/dev/null 2>"$folder/read"
+  local read_code=$?
+  [ "$read_code" -ne 0 ] || read=true
+  try_push "$address" >/dev/null 2>"$folder/push"
+  local push_code=$?
+  [ "$push_code" -ne 0 ] || push=true
+
+  if [ "$read" = false ]; then
+    reason=$(why "$folder/read" "$read_code")
+    said=$(said "$folder/read")
+  elif [ "$push" = false ]; then
+    reason=$(why "$folder/push" "$push_code")
+    said=$(said "$folder/push")
+  fi
+  jq -cn --argjson read "$read" --argjson push "$push" --arg reason "$reason" --arg said "$said" '
+    def text: if . == "" then null else . end;
+    {access: 1, read: $read, push: $push, reason: ($reason | text), said: ($said | text)}'
+}
+
+# Runs a command for at most 25 seconds, and never past the end of the whole look.
+limited() {
+  local seconds=25 left=$((deadline - SECONDS))
+  ((left >= 1)) || return 124
+  ((seconds <= left)) || seconds=$left
+  timeout -k 2 "$seconds" "$@"
+}
+
+# From an empty repository, so nothing is cloned. The commit has some chance in it, and the branch has its number,
+# so nobody has that branch. Over one that is there git would want --force, and that must not stand here in case
+# --dry-run is ever lost.
+try_push() {
+  local tree commit
+  git init -q "$folder/empty" && cd "$folder/empty" || return
+  tree=$(git hash-object -t tree -w /dev/null) &&
+    commit=$(git -c user.name=check -c user.email=check@example.invalid commit-tree -m "check $$ $RANDOM $RANDOM" "$tree") &&
+    limited git push --dry-run --no-verify "$1" "$commit:refs/heads/codespaces-for-orca-check-$commit"
+}
+
+# why <what git told> <its exit code>
+why() {
+  local helper first=''
+  case $2 in 124 | 137) echo not-reached && return ;; esac
+  if grep -qE 'Could not resolve|Failed to connect|Couldn.t connect|timed out|returned error: 5[0-9][0-9]' "$1"; then
+    echo not-reached && return
+  fi
+  # A sign-in of your own: the same rule as in sign_in() of the template's start.sh, which then writes
+  # nothing. Only for https://github.com itself, where our list stands, the helpers count in git's order.
+  if git config --show-scope --get-regexp '^credential\.(https://)?([^/]*@)?github\.com(/.*)?\.helper$' |
+    grep -E $'^global\t' | grep -vqE $'^global\tcredential\\.https://github\\.com/?\\.helper( |$)' ||
+    git config --show-scope --get-regexp '^credential\.helper$' | grep -qE $'^global\tcredential\\.helper *$'; then
+    echo other-helper && return
+  fi
+  while IFS= read -r helper; do
+    # Git takes them in turn, and an empty one takes away those before it.
+    if [ -z "$helper" ]; then first=''; else first=${first:-$helper}; fi
+  done < <(git config --get-regexp '^credential\.https://github\.com/?\.helper$' | sed 's/^[^ ]* *//')
+  # Our list always ends with ours. So when an empty one comes last, it is one that you wrote, and start.sh
+  # steps back for it too.
+  if [ -z "$first" ] && git config --show-scope --get-regexp '^credential\.https://github\.com/?\.helper$' | grep -qE $'^global\t'; then
+    echo other-helper && return
+  fi
+  case $first in
+    '' | */git-sign-in.sh) [ -f "$first" ] && [ -x "$first" ] || { echo no-helper && return; } ;;
+    *) echo other-helper && return ;;
+  esac
+  case $(limited "$first" state 2>/dev/null) in
+    no-token) echo no-token ;;
+    not-valid) echo not-valid ;;
+    valid) echo not-allowed ;;
+    not-known) echo not-known ;;
+    *) echo not-reached ;;
+  esac
+}
+
+# What GitHub said, or else git.
+said() {
+  local remote
+  remote=$(sed -n 's/^remote: *//p' "$1" | tr '\n' ' ')
+  if [ -n "${remote// /}" ]; then printf '%s' "${remote% }"; else sed -n 's/^fatal: *//p' "$1" | head -n 1; fi
+}
+
+main

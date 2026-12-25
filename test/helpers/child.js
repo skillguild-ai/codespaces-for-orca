@@ -1,0 +1,192 @@
+// A second process that uses the core, so that a test can run several at once, or kill one.
+// node child.js <job> <options as JSON>. It says "ready", waits for a line, then works.
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { createCore } from '../../core/index.js';
+import { openRecords } from '../../core/records.js';
+import { writeLauncher } from '../../core/tool-launcher.js';
+import { filesIn } from './github-files.js';
+
+const [job, json] = process.argv.slice(2);
+const options = JSON.parse(json);
+const say = (what) => process.stdout.write(`${JSON.stringify(what)}\n`);
+// With CLOCK_SPEED the time of the computer goes faster for this process: for a wait of minutes.
+if (process.env.CLOCK_SPEED) {
+  const real = Date.now;
+  const began = real();
+  Date.now = () => began + (real() - began) * Number(process.env.CLOCK_SPEED);
+}
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+function coreOf({ recordsDir, gh, sshConfig, orca, ssh, github }) {
+  const files = filesIn(github);
+  return createCore({
+    recordsDir,
+    gh,
+    sshConfig,
+    orca,
+    ssh,
+    now: files.now,
+    wait: async (ms) => {
+      files.advance(ms);
+      await nextTurn();
+    },
+  });
+}
+
+async function tryToCreate(core, planId, yes) {
+  try {
+    return { result: await core.create({ planId, yes }) };
+  } catch (error) {
+    return { error: { code: error.code, message: error.message } };
+  }
+}
+
+/** Waits for the word of the test, then for the moment it names: so several start as one. */
+async function word() {
+  const [line] = await once(process.stdin, 'data');
+  while (Date.now() < Number(line));
+}
+
+const jobs = {
+  create: ({ planId, yes, ...options }) => tryToCreate(coreOf(options), planId, yes),
+
+  // One call of the core. The method can be one of a part, such as "settings.change".
+  async call({ method, args, ...options }) {
+    try {
+      return { result: await method.split('.').reduce((part, name) => part[name], coreOf(options))(...args) };
+    } catch (error) {
+      return { error: { code: error.code ?? null, message: error.message } };
+    }
+  },
+
+  // One plan after the other, each at a word of the test, so that several start at once.
+  async createEach({ planIds, yes, ...options }) {
+    const core = coreOf(options);
+    for (const planId of planIds) {
+      say({ [`answer to ${planId}`]: await tryToCreate(core, planId, yes) });
+      await word();
+    }
+    return true;
+  },
+
+  // All that the core can do, one after the other.
+  async everything({ wish, yes, ...options }) {
+    const core = coreOf(options);
+    const plan = await core.plan(wish);
+    const { codespace } = await core.create({ planId: plan.id, yes });
+    await core.list();
+    await core.look(codespace.name);
+    return codespace.name;
+  },
+
+  showCopy: ({ wish, ...options }) => coreOf(options).showCopy(wish),
+
+  // Changes settings one after the other, of one Codespace or the defaults, and tells which of its
+  // own changes were gone when it looked again.
+  async changeSettings({ name, changes, ...options }) {
+    const { settings } = coreOf(options);
+    const lost = [];
+    for (const change of changes) {
+      await (name ? settings.change(name, change) : settings.changeDefaults(change));
+      const now = (await (name ? settings.of(name) : settings.defaults())).settings;
+      for (const [key, value] of Object.entries(change)) if (now[key] !== value) lost.push({ change, found: now[key] });
+    }
+    return lost;
+  },
+
+  // Reads one record without a pause, and tells each new word that its `power` had.
+  async watch({ file, github }) {
+    const files = filesIn(github);
+    const powers = [];
+    say({ watching: true });
+    const giveUpAt = Date.now() + 50_000;
+    for (let over = false; !over && Date.now() < giveUpAt; ) {
+      over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
+      for (let i = 0; i < 50; i += 1) {
+        let power;
+        try {
+          ({ power } = JSON.parse(fs.readFileSync(file, 'utf8')));
+        } catch {
+          continue; // not there yet
+        }
+        if (power !== powers.at(-1)) powers.push(power);
+      }
+    }
+    return powers;
+  },
+
+  async count({ recordsDir, id, times }) {
+    const records = openRecords(recordsDir);
+    for (let i = 0; i < times; i += 1) {
+      await records.change(id, async (current) => {
+        await nextTurn();
+        return { ...current, count: current.count + 1 };
+      });
+    }
+    return { counted: times };
+  },
+
+  // One pass of the news. What the person is shown it says as { shown }.
+  tellNews: (options) =>
+    coreOf(options).tellNews({
+      async tell(title, text) {
+        say({ shown: { title, text } });
+      },
+    }),
+
+  // Opens the way to a desktop and stays, as the worker of the plugin does, until this process is killed.
+  async openDesktop({ recordsDir, gh, sshConfig, orca, ssh, name }) {
+    const core = createCore({ recordsDir, gh, sshConfig, orca, ssh }); // in the real time
+    say({ opened: await core.openDesktop(name) });
+    await once(process.stdin, 'data');
+  },
+
+  // Takes the lock and keeps it until this process is killed, or told to let go.
+  async hold({ recordsDir, id }) {
+    await openRecords(recordsDir).change(id, async (current) => {
+      say({ holding: true });
+      await once(process.stdin, 'data');
+      return { ...current, heldBy: 'child' };
+    });
+    return { letGo: true };
+  },
+
+  // Writes one launcher after the other, each at its moment, so that several processes write it at once.
+  // Tells for each what the call gave, and what stood in the file right after it.
+  async writeLaunchers({ calls, pauseMs }) {
+    const answers = [];
+    const began = Date.now();
+    for (const [i, call] of calls.entries()) {
+      const moment = began + i * pauseMs;
+      await new Promise((resolve) => setTimeout(resolve, moment - Date.now() - 5));
+      while (Date.now() < moment);
+      try {
+        const file = await writeLauncher(call);
+        answers.push({ file, text: fs.readFileSync(file, 'utf8') });
+      } catch (error) {
+        answers.push({ error: error.message });
+      }
+    }
+    return answers;
+  },
+
+  // Writes a big record again and again, until this process is killed.
+  async write({ recordsDir, id }) {
+    const records = openRecords(recordsDir);
+    for (;;) {
+      const written = await records.change(id, (current) => {
+        const count = current.count + 1;
+        return { ...current, count, big: `${count} `.repeat(200_000), end: count };
+      });
+      if (!written) return { wrote: 'nothing' };
+      say({ count: written.count });
+      await nextTurn();
+    }
+  },
+};
+
+say({ ready: true });
+await word();
+say({ done: await jobs[job](options) });
+process.exit(0);

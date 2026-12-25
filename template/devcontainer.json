@@ -1,0 +1,27 @@
+// The Codespace that Orca works in. Codespaces for Orca copied this folder into your repository.
+// The copy is yours: change what you like. A change of this file takes effect with a rebuild.
+//   agent-tools   which agent tools are installed
+//   own.sh        the place for your own commands
+//   image/        the last step of the image: git's sign-in, and the desktop and Chrome when they are chosen
+//   start.sh      runs at each start: folders that a rebuild leaves alone, the keeper, the tools
+//   keeper.sh     keeps the Codespace on while an agent works
+//   desktop.sh    runs the desktop, when it is chosen
+{
+  "name": "Orca",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    // Orca connects over SSH.
+    "ghcr.io/devcontainers/features/sshd:1": {},
+    // GitHub's own command, gh, which agents use.
+    "ghcr.io/devcontainers/features/github-cli:1": {},
+    // The last step: links to the folders that a rebuild leaves alone, and two options.
+    // desktop: a small desktop in the browser. chrome: Google Chrome, for agents and for the desktop.
+    "./image": { "desktop": false, "chrome": false }
+  },
+  // Both only with Chrome. Its sandbox, which keeps a web page away from your files and sign-ins, needs what
+  // Docker's usual rules forbid. And 64 MB of shared memory are too few for its pages.
+  // "securityOpt": ["seccomp=unconfined"],
+  // "runArgs": ["--shm-size=1g"],
+  "onCreateCommand": "bash .devcontainer/orca/start.sh home",
+  "postStartCommand": "bash .devcontainer/orca/start.sh"
+}

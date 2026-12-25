@@ -1,0 +1,66 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "codespaces-for-orca",
+  "name": "Codespaces for Orca",
+  "version": "0.1.0",
+  "description": "Lets you run your Orca work in GitHub Codespaces. Not a product of GitHub or of Orca's makers.",
+  "repository": "https://github.com/skillguild-ai/codespaces-for-orca",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.319"
+  },
+  "main": "worker.mjs",
+  "capabilities": [
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ],
+  "cover": {
+    "path": "docs/cover.png",
+    "alt": "The panel in light and dark, with two made-up Codespaces: one on, with its time, bot, cost and buttons, and one off, with its deletion date and Start."
+  },
+  "screenshots": [
+    {
+      "path": "docs/screenshot-light.png",
+      "alt": "The panel with two made-up Codespaces: one on, with its time, bot, cost and buttons such as Stop, and one off, with its deletion date and Start.",
+      "caption": "Which Codespaces are on, until when, and about what they cost. The Codespaces are made up.",
+      "theme": "light"
+    },
+    {
+      "path": "docs/screenshot-dark.png",
+      "alt": "The panel with two made-up Codespaces: one on, with its time, bot, cost and buttons such as Stop, and one off, with its deletion date and Start.",
+      "caption": "Which Codespaces are on, until when, and about what they cost. The Codespaces are made up.",
+      "theme": "dark"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "codespaces",
+        "title": "Codespaces",
+        "icon": "cloud",
+        "entry": "panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "show",
+        "title": "Show Codespaces"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "codespaces",
+        "icon": "cloud",
+        "text": "No Codespace on",
+        "tooltip": "Codespaces for Orca: no Codespace is on",
+        "command": "show"
+      }
+    ]
+  }
+}

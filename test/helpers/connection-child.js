@@ -1,0 +1,57 @@
+// A second process for the tests of the connection, so that several work at once.
+// node connection-child.js <job> <options as JSON>. It says "ready", waits for a line, works,
+// and says "done".
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { createCore } from '../../core/index.js';
+
+const [job, json] = process.argv.slice(2);
+const options = JSON.parse(json);
+const say = (what) => process.stdout.write(`${JSON.stringify(what)}\n`);
+
+const jobs = {
+  // One call of core.connection.
+  async call({ core, name, args }) {
+    try {
+      const answer = await createCore(core).connection[name](...args);
+      const pub = `${core.recordsDir}/ssh-key.pub`;
+      return { answer: answer ?? null, publicKey: fs.existsSync(pub) ? fs.readFileSync(pub, 'utf8') : null };
+    } catch (error) {
+      return { error: { code: error.code ?? null, message: error.message } };
+    }
+  },
+
+  // Reads the file without a pause until `stop` is there. Every reading must end with what the
+  // person wrote, and hold as many beginnings of blocks as ends.
+  async watch({ file, ending, stop }) {
+    const end = fs.readFileSync(ending);
+    const seen = { readings: 0, blocks: [], wrong: [] };
+    say({ watching: true });
+    const giveUpAt = Date.now() + 60_000;
+    while (!fs.existsSync(stop) && Date.now() < giveUpAt) {
+      for (let i = 0; i < 20; i += 1) {
+        let bytes;
+        try {
+          bytes = fs.readFileSync(file);
+        } catch (error) {
+          seen.wrong.push(error.code);
+          continue;
+        }
+        seen.readings += 1;
+        const top = bytes.subarray(0, Math.max(0, bytes.length - end.length)).toString('latin1');
+        const count = (mark) => top.split('\n').filter((line) => line.startsWith(mark)).length;
+        const blocks = count('# >>> codespaces-for-orca');
+        const whole = bytes.subarray(-end.length).equals(end) && blocks === count('# <<< codespaces-for-orca');
+        if (!whole) seen.wrong.push(`${bytes.length} bytes, ${blocks} beginnings`);
+        else if (!seen.blocks.includes(blocks)) seen.blocks.push(blocks);
+      }
+    }
+    seen.wrong = seen.wrong.slice(0, 5);
+    return seen;
+  },
+};
+
+say({ ready: true });
+await once(process.stdin, 'data');
+say({ done: await jobs[job](options) });
+process.exit(0);

@@ -1,0 +1,11 @@
+{
+  "id": "image",
+  "version": "1.0.0",
+  "name": "Orca: the last step of the image",
+  "description": "Links in the home folder to what a rebuild leaves alone, a desktop and Chrome by choice, and an empty machine-id. See install.sh.",
+  "options": {
+    "desktop": { "type": "boolean", "default": false, "description": "A small desktop in the browser (noVNC)" },
+    "chrome": { "type": "boolean", "default": false, "description": "Google Chrome" }
+  },
+  "installsAfter": ["ghcr.io/devcontainers/features/sshd", "ghcr.io/devcontainers/features/github-cli"]
+}

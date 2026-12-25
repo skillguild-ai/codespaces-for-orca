@@ -1,0 +1,209 @@
+// The programs of the desktop, for the tests of the template: a temporary Codespace as in
+// template-place.js, where these stand in front of the system's. Each writes its start and its words
+// into `said/starts`, and `does(<name>, <sh>)` makes it do something else first.
+//   Xtigervnc       makes the socket that it is told to make and stays. As the real one, it does not
+//                   start beside another one for the same display. SLOW=8 in its environment: it begins
+//                   to count the idle time and to answer 8 seconds after its start.
+//   xprintidle      milliseconds since the last input that the test made with `inputAt`, or since the
+//                   server started. As jwm, it needs a running server, its display and its -auth file,
+//                   and waits while that one does not answer yet. `does('answer', <sh>)` runs when it
+//                   knows its answer and has not told it.
+//   websockify, jwm   stay
+//   tigervncpasswd  -f: changes the first 8 bytes of its input so that they can be changed back
+//   xauth           keeps what it is told in its file
+//   dbus-*, su, runuser   only write down that they were called
+//   setpriv, touch  only on macOS: it has no setpriv, and its touch does not know -d @<seconds>
+// Nothing listens on a port and no real X server is touched.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeTemplatePlace, waitFor } from './template-place.js';
+
+export const SERVER = 'Xtigervnc';
+export const THREE = [SERVER, 'websockify', 'jwm'];
+/** This Mac and the runner are shared: the programs can need long to start. */
+const LONG = 90_000;
+const MAC = process.platform !== 'linux';
+const NOW = MAC ? `perl -MTime::HiRes=time -e 'printf "%d", time * 1000'` : 'date +%s%3N';
+
+const SERVER_PROGRAM = `const fs = require('node:fs'), net = require('node:net'), path = require('node:path');
+const [state, began, ...args] = process.argv.slice(2);
+const after = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const counts = (from) => {
+  fs.writeFileSync(state + '.new', [process.pid, from, after('-auth')].join(' ') + '\\n');
+  fs.renameSync(state + '.new', state);
+};
+const ready = () => {
+  if (process.env.SLOW) {
+    counts(0); // it is there and does not answer
+    return void setTimeout(() => answers(Date.now()), process.env.SLOW * 1000);
+  }
+  answers(began);
+};
+const answers = (from) => {
+  counts(from);
+  if (after('-displayfd')) fs.writeSync(Number(after('-displayfd')), '1\\n');
+};
+if (process.env.STUBBORN) process.on('SIGTERM', () => {});
+setInterval(() => {}, 60_000);
+const socket = after('-rfbunixpath');
+if (!socket) ready();
+else {
+  process.chdir(path.dirname(socket)); // the name of a socket must be short
+  fs.rmSync(path.basename(socket), { force: true });
+  net.createServer().listen(path.basename(socket), () => {
+    fs.chmodSync(path.basename(socket), parseInt(after('-rfbunixmode') ?? '0600', 8));
+    ready();
+  });
+}
+`;
+
+export async function makeDesktopPlace(t) {
+  const place = await makeTemplatePlace(t);
+  const { at, program, write, doesFirst } = place;
+  const bin = (name) => at('bin', name);
+  const said = (name) => `'${at('said', name)}'`;
+  place.imageHas('novnc/vnc.html', '<title>noVNC</title>\n');
+  place.imageHas('jwmrc', '<JWM></JWM>\n');
+
+  // ---- Stand-ins
+
+  write(at('said', 'server-program.cjs'), SERVER_PROGRAM);
+  write(at('said', 'stays'), 'while :; do /bin/sleep 1; done\n');
+  const STAYS = `exec bash ${said('stays')}`;
+  const tells = (name) => `
+line=$(printf '${name}\\t%s\\t' "$$")
+for word; do line="$line$word$(printf '\\037')"; done
+printf '%s\\n' "$line" >> ${said('starts')}`;
+  // $server and $began are those of the server that runs, for what a test gives to `does` too.
+  const CONNECTS = `
+server='' began='' auth=''
+[ ! -e ${said('server')} ] || read -r server began auth < ${said('server')}
+while kill -0 "$server" 2>/dev/null && [ "$began" = 0 ]; do /bin/sleep 0.1; read -r server began auth < ${said('server')}; done
+kill -0 "$server" 2>/dev/null || { echo 'cannot open the display: no server' >&2; exit 1; }
+case $DISPLAY in :1 | :1.0 | unix:1) ;; *) echo "cannot open the display '$DISPLAY'" >&2; exit 1 ;; esac
+[ "\${XAUTHORITY:-$HOME/.Xauthority}" = "$auth" ] || { echo 'the server does not know this XAUTHORITY' >&2; exit 1; }`;
+
+  program(bin(SERVER), `began=$(${NOW})
+${tells(SERVER)}
+${doesFirst('server')}
+other=''
+[ ! -e ${said('server')} ] || read -r other rest < ${said('server')}
+if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then echo '(EE) Server is already active for display 1' >&2; exit 1; fi
+exec '${process.execPath}' ${said('server-program.cjs')} ${said('server')} "$began" "$@"`);
+  program(bin('websockify'), `${tells('websockify')}\n${doesFirst('websockify')}\n${STAYS}`);
+  program(bin('jwm'), `${tells('jwm')}\n${CONNECTS}\n${doesFirst('jwm')}\n${STAYS}`);
+  program(bin('xprintidle'), `echo asked >> ${said('asked')}
+${tells('xprintidle')}
+${CONNECTS}
+${doesFirst('xprintidle')}
+last=$began
+[ ! -e ${said('input')} ] || last=$(cat ${said('input')})
+[ "$last" -gt "$began" ] || last=$began
+idle=$(($(${NOW}) - last))
+${doesFirst('answer')}
+echo "$idle"
+echo "$server" >> ${said('answered')}`);
+  program(bin('tigervncpasswd'), `${tells('tigervncpasswd')}
+[ "$*" = -f ] || { echo 'only -f is in this stand-in' >&2; exit 1; }
+IFS= read -r password || [ -n "$password" ] || exit 1
+[ \${#password} -ge 6 ] || { echo 'Password must be at least 6 characters' >&2; exit 1; }
+printf %s "$password" | head -c 8 | LC_ALL=C tr '\\000-\\377' '\\200-\\377\\000-\\177'`);
+  program(bin('xauth'), `umask 077
+${tells('xauth')}
+file=\${XAUTHORITY:-$HOME/.Xauthority} words=$* before=''
+for word; do
+  [ "$before" != -f ] || file=$word
+  before=$word
+done
+case $words in
+  *' -' | -) cat >> "$file" ;;
+  *) echo "$words" >> "$file" ;;
+esac`);
+  for (const name of ['dbus-launch', 'dbus-daemon', 'dbus-run-session', 'dbus-uuidgen', 'su', 'runuser']) program(bin(name), `${tells(name)}\nexit 1`);
+  if (MAC) {
+    program(bin('setpriv'), `while :; do
+  case $1 in
+    --pdeathsig) shift 2 ;;
+    --pdeathsig=*) shift ;;
+    --) shift; break ;;
+    -*) echo "setpriv: $1 is not in this stand-in" >&2; exit 1 ;;
+    *) break ;;
+  esac
+done
+exec "$@"`);
+    write(bin('touch'), `#!/usr/bin/perl
+# touch -d @<seconds> [-m] [-c] <file...>. Everything else is for the system's own.
+my (@files, $time); my $create = 1; my @all = @ARGV;
+while (@all) {
+  my $word = shift @all;
+  if ($word =~ /^(?:-[mc]*d|--date=?)(.*)$/) { $time = $1 eq '' ? shift @all : $1 }
+  elsif ($word eq '-c') { $create = 0 } elsif ($word eq '-m' || $word eq '--') {} else { push @files, $word }
+}
+exec '/usr/bin/touch', @ARGV unless defined $time && $time =~ /^\\@(\\d+(?:\\.\\d+)?)$/;
+my $at = $1;
+for my $file (@files) {
+  if (!-e $file) { next unless $create; open(my $new, '>>', $file) or die "touch: $file: $!\\n"; close $new }
+  utime $at, $at, $file or die "touch: $file: $!\\n";
+}
+`, { mode: 0o755 });
+  }
+
+  // ---- What the test sees
+
+  const starts = (name) => place.marks('starts').map((line) => line.split('\t')).filter(([each]) => each === name)
+    .map(([, pid, words]) => ({ pid: Number(pid), args: words.split('\x1f').slice(0, -1) }));
+  /** The pids of those of the three that run now. */
+  const running = async () => {
+    const alive = new Set((await place.processes()).map((each) => each.pid));
+    return Object.fromEntries(THREE.map((name) => [name, starts(name).map((each) => each.pid).filter((pid) => alive.has(pid))]));
+  };
+  const answers = (pid) => place.marks('answered').filter((each) => Number(each) === pid).length;
+  const serverNow = () => fs.readFileSync(at('said', 'server'), 'utf8').split(' ');
+
+  const input = path.join(place.state, 'desktop-input');
+  return Object.assign(place, {
+    starts, running, input,
+    /** Starts desktop.sh, as start.sh does it. */
+    desktop() {
+      fs.mkdirSync(place.state, { recursive: true });
+      return place.launch('bash', [place.script('desktop.sh'), place.state]);
+    },
+    /**
+     * Waits until exactly one of each of the three runs, none of them one of `before`, and the
+     * server has told its idle time. Gives their pids by name.
+     */
+    async up(before = []) {
+      let now;
+      await waitFor(async () => {
+        now = await running();
+        return THREE.every((name) => now[name].length === 1 && !before.includes(now[name][0])) && answers(now[SERVER][0]) > 0;
+      }, () => `one of each of the three programs to run and to answer; these run: ${JSON.stringify(now)}`, LONG);
+      return Object.fromEntries(THREE.map((name) => [name, now[name][0]]));
+    },
+    /** Waits until the server that runs now was asked so many times more and has answered. */
+    async looks(count = 3) {
+      const pid = Number(serverNow()[0]);
+      const from = answers(pid);
+      await waitFor(() => answers(pid) >= from + count, `${count} more answers of xprintidle`, LONG);
+    },
+    /** When the server that runs now was started, in milliseconds. */
+    began: () => Number(serverNow()[1]),
+    /** Waits until this server has run so long: only then an input differs from its start. */
+    hasRun: (seconds) => waitFor(() => Date.now() - place.began() >= seconds * 1000, `the server to be ${seconds} s old`),
+    /** The last key or mouse movement was at this moment. */
+    inputAt: (ms) => write(at('said', 'input'), `${Math.round(ms)}\n`),
+    /** The time of change of desktop-input, or null. */
+    seenInput: () => fs.statSync(input, { throwIfNoEntry: false })?.mtimeMs ?? null,
+    /** Whether somebody else could take the lock of the desktop now. */
+    async lockIsFree() {
+      const { code, output } = await place.launch('flock', ['-n', path.join(place.state, 'desktop.lock'), 'true']).ended;
+      assert.ok(code === 0 || code === 1, `flock: ${code} ${output}`);
+      return code === 0;
+    },
+    async end(pid, signal = 'SIGKILL') {
+      process.kill(pid, signal);
+      await waitFor(async () => !(await place.processes()).some((each) => each.pid === pid), `the process ${pid} to be gone`);
+    },
+  });
+}

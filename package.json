@@ -1,0 +1,23 @@
+{
+  "name": "codespaces-for-orca",
+  "version": "0.1.0",
+  "private": true,
+  "description": "An Orca plugin that lets you run your Orca work in GitHub Codespaces.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\"",
+    "check:orca": "node scripts/check-orca.js",
+    "spec:validate": "node scripts/openspec.js validate --all --strict"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/skillguild-ai/codespaces-for-orca.git"
+  },
+  "devDependencies": {
+    "@fission-ai/openspec": "2.4.1"
+  },
+  "overrides": {
+    "skills": "1.11.0"
+  }
+}
