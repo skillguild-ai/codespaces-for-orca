@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { makeAccessPlace, NOBODY, serverThat } from './helpers/access-place.js';
+import { isAlive } from './helpers/world.js';
 
 // A run in which something hangs takes as long as the script waits.
 const test = (name, work) => it(name, { timeout: 240_000 }, work);
@@ -334,6 +335,28 @@ exit 128`;
       assertTold(await place.run({ seconds: 20 }), { read, push: false, reason: 'not-reached' }, name);
     }
     assert.ok(place.hanging().length > 0, 'something hung');
+  });
+
+  test('a git that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
+    const place = await makeAccessPlace(t);
+    await place.repository();
+    place.settings();
+    const kept = (code) => place.at(`kept by ${code}`);
+    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
+    // Ended here at the end of the test, whatever happened.
+    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+    for (const code of [124, 137]) {
+      // Both leave a helper behind, with none of its streams, and end at once with that code.
+      for (const command of ['ls-remote', 'push']) {
+        place.doesInstead(command, `sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'\nexit ${code}`);
+      }
+
+      assertTold(await place.run(), { read: false, push: false, reason: 'not-reached' }, `exit code ${code}`);
+      const pids = keptPids(code);
+      assert.equal(pids.length, 2, `exit code ${code}: both were tried`);
+      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what they started still runs`);
+      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
+    }
   });
 
   test('without git, jq or timeout there is no answer but an error that names what is missing', async (t) => {

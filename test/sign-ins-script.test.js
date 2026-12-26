@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fakeToken, makeScriptPlace, PRIVATE, TOOLS } from './helpers/sign-ins-place.js';
+import { isAlive } from './helpers/world.js';
 
 // A run in which something hangs takes as long as the script waits.
 const test = (name, work) => it(name, { timeout: 240_000 }, work);
@@ -217,6 +218,29 @@ describe('the script: Antigravity and GitHub Copilot', { concurrency: 4 }, () =>
       const { tools, calls } = await place.run();
       assertTold(tools.antigravity, expected, JSON.stringify(files));
       assert.ok(asked(calls, 'agy').every(({ words }) => words === 'login --help'), JSON.stringify(calls));
+    }
+  });
+
+  test('antigravity: one that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
+    const place = await makeScriptPlace(t);
+    const kept = (code) => place.at(`kept by ${code}`);
+    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
+    // Ended here at the end of the test, whatever happened.
+    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+    for (const code of [124, 137]) {
+      // Its help leaves a helper behind, such as an updater, with none of its streams, and ends at once with that code.
+      place.program(path.join(place.at('tools'), 'agy'), `case "$*" in
+"login --help") sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'; exit ${code} ;;
+*) echo "agy $*" >> '${place.at('tools.refused')}'; exit 64 ;;
+esac`);
+
+      const { tools } = await place.run();
+
+      assertTold(tools.antigravity, { signedIn: null, reason: 'timed-out' }, `exit code ${code}`);
+      const pids = keptPids(code);
+      assert.equal(pids.length, 1, `exit code ${code}: its help was asked`);
+      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what it started still runs`);
+      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
     }
   });
 
