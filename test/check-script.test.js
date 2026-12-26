@@ -1698,6 +1698,25 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
     await until(() => !place.hanging().some(isAlive), 'the hanging orca to be ended');
   });
 
+  test('an orca that does not want to end is ended too, and what it started, and the rest is still told', async (t) => {
+    const place = await makePlace(t);
+    const { repo } = await place.cloned();
+    // It writes both process ids down, so that the check for programs left running sees them.
+    const pids = place.at('pids');
+    const stubborn = `trap '' TERM HUP; sleep 600 & echo "$$" >> '${pids}'; echo "$!" >> '${pids}'; while :; do sleep 1; done`;
+    place.orca({ agents: { sh: stubborn } });
+
+    const { answer, ms } = await place.look({ seconds: 10 });
+
+    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    assert.equal(answer.agents, null);
+    assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
+    assert.deepEqual(answer.bots, []);
+    assertOnlyThere(repositoryAt(answer, repo), {});
+    assert.ok(place.hanging().length >= 2, 'it was started, and it started another');
+    await until(() => !place.hanging().some(isAlive), 'the stubborn orca and its sleep to be ended');
+  });
+
   test('an answer of orca that is not understood is never taken for "no agents" or "no bots"', async (t) => {
     const place = await makePlace(t);
     const notUnderstood = [
