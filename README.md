@@ -170,7 +170,7 @@ Whatever you set, GitHub stops a Codespace after 12 hours.
 
 These are built, but nobody has tried them yet the way this page says it:
 
-- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made the Codespace after a yes to each, said it was ready after one click on **Connect**, and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try
+- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made a Codespace with 2 cores after a yes to each, said it was ready after one click on **Connect**, and showed the plan of the deletion and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try. In another try, Orca connected again by itself within about 30 seconds after the plugin started a stopped Codespace, without a click
 - step 1 in **Settings**, updating the plugin there, and removing it. It was put in with `orca plugin install`, the way for the terminal
 - closing a chat and opening it again after an update
 - the buttons **Give the tools** and **Take them back** in the panel. The tools were given with a command

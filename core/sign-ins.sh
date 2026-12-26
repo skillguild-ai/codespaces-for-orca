@@ -42,13 +42,21 @@ limited() {
   local seconds=15 left=$((deadline - SECONDS))
   ((left >= 1)) || return 124
   ((seconds <= left)) || seconds=$left
-  timeout -k 2 "$seconds" "$@" </dev/null 2>/dev/null &
-  local pid=$! code
-  wait "$pid"
+  # The command runs behind a small sh, which writes "ended" on fd 9 when the command ended by itself, so that
+  # its own 124 or 137 is not taken for the time limit. What it starts gets neither fd 9 nor fd 8, the standard
+  # output of the call.
+  local said code
+  { said=$(timeout -k 2 "$seconds" sh -c '"$@" 9>&-; code=$?; echo ended >&9; exit "$code"' sh "$@" 9>&1 >&8 8>&- </dev/null 2>/dev/null &
+    echo "$!"
+    wait "$!"); } 8>&1
   code=$?
-  # timeout runs in a process group of its own, with the command. After a timeout, all that is left of it
-  # is ended here: the timeout of uutils (Ubuntu 26.04) sends its KILL to the command only.
-  if timed_out "$code"; then kill -KILL -- "-$pid" 2>/dev/null; fi
+  # timeout runs in a process group of its own, with the command. When the time ran out, all that is left of
+  # it is ended here: the timeout of uutils (Ubuntu 26.04) sends its KILL to the command only, and the sh
+  # ends at the first TERM, after which no timeout sends a KILL.
+  case $said in
+    *ended*) ;;
+    *) if timed_out "$code"; then kill -KILL -- "-${said//[!0-9]/}" 2>/dev/null; fi ;;
+  esac
   return "$code"
 }
 
