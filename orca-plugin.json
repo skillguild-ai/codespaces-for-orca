@@ -4,7 +4,7 @@
   "id": "codespaces-for-orca",
   "name": "Codespaces for Orca",
   "version": "0.1.0",
-  "description": "Your Orca bot makes a GitHub Codespace and gives the work to agents there. A panel shows what is on, until when, and about what it costs. Nothing is made or deleted without your yes.",
+  "description": "Your Orca bot makes a GitHub Codespace and gives the work to agents there. A panel shows what is on, until when, and about what it costs. Your bot asks before it makes, resizes or deletes one.",
   "repository": "https://github.com/skillguild-ai/codespaces-for-orca",
   "license": "MIT",
   "icon": "docs/icon.png",
@@ -39,14 +39,14 @@
     },
     {
       "path": "docs/screenshot-settings-light.png",
-      "alt": "Nothing is made or deleted without your yes: Settings, with the bots that may use the plugin and the words of your last yeses. The names are made up.",
-      "caption": "Nothing is made or deleted without your yes. The names in it are made up.",
+      "alt": "Your bot shows a plan and asks first: Settings, with the bots that may use the plugin and the most recent approvals, 20 at most. The names are made up.",
+      "caption": "Your bot shows a plan and asks first. Settings lists the most recent approvals. The names are made up.",
       "theme": "light"
     },
     {
       "path": "docs/screenshot-settings-dark.png",
-      "alt": "Nothing is made or deleted without your yes: Settings, with the bots that may use the plugin and the words of your last yeses. The names are made up.",
-      "caption": "Nothing is made or deleted without your yes. The names in it are made up.",
+      "alt": "Your bot shows a plan and asks first: Settings, with the bots that may use the plugin and the most recent approvals, 20 at most. The names are made up.",
+      "caption": "Your bot shows a plan and asks first. Settings lists the most recent approvals. The names are made up.",
       "theme": "dark"
     }
   ],

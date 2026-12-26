@@ -23,6 +23,8 @@ const RULES = {
 const MAX_SCREENSHOTS = 6;
 const TOTAL_MAX_BYTES = 8 * MB;
 const ALT_MAX = 160;
+const CAPTION_MAX = 120;
+const THEMES = ['light', 'dark'];
 const DESCRIPTION_MAX = 200;
 
 // ---------------------------------------------------------------------------------------------
@@ -38,6 +40,7 @@ function readPng(bytes) {
   let width;
   let height;
   let animated = false;
+  let pixels = false;
   let first = true;
   for (let at = 8; ; ) {
     if (at + 8 > view.length) return { problem: 'is cut off: it ends before its IEND chunk' };
@@ -52,7 +55,11 @@ function readPng(bytes) {
       first = false;
     }
     if (type === 'acTL') animated = true;
-    if (type === 'IEND') return { width, height, animated };
+    if (type === 'IDAT') pixels = true;
+    if (type === 'IEND') {
+      if (!pixels) return { problem: 'has no image data (no IDAT chunk), so it has no pixels to show' };
+      return { width, height, animated };
+    }
     at += 12 + length;
   }
 }
@@ -135,7 +142,10 @@ function pictureProblems(manifest, files) {
       }
       problems.push(...pictureFileProblems(label, 'screenshot', shot.path, files, present));
       problems.push(...textProblems(`the alt text of ${label}`, shot.alt, ALT_MAX));
-      problems.push(...textProblems(`the caption of ${label}`, shot.caption));
+      problems.push(...textProblems(`the caption of ${label}`, shot.caption, CAPTION_MAX));
+      if (shot.theme !== undefined && !THEMES.includes(shot.theme)) {
+        problems.push(`the theme of ${label} is ${JSON.stringify(shot.theme)}; it must be "light" or "dark" when it is given`);
+      }
     });
   }
 
@@ -524,6 +534,62 @@ test('checks: a screenshot with a blank caption is refused for that', () => {
   const page = good();
   page.manifest.screenshots[1].caption = '\t';
   onlyProblem(page, /caption of screenshot 2 is blank/);
+});
+
+// Orca's manifest schema (orca-plugin.v2.schema.json, Screenshot.caption, read 2026-12-26) caps a
+// caption at 120 characters, and allows a theme of "light" or "dark" only, when one is given.
+
+test('checks: accepted: a screenshot caption of exactly 120 characters', () => {
+  const page = good();
+  page.manifest.screenshots[0].caption = 'c'.repeat(120);
+  noProblem(page);
+});
+
+test('checks: a screenshot caption of 121 characters is refused as too long', () => {
+  const page = good();
+  page.manifest.screenshots[1].caption = 'c'.repeat(121);
+  onlyProblem(page, /caption of screenshot 2 is 121 characters; it may be at most 120/);
+});
+
+test('checks: accepted: a screenshot theme of "light", of "dark", or no theme at all', () => {
+  for (const theme of ['light', 'dark']) {
+    const page = good();
+    page.manifest.screenshots[0].theme = theme;
+    page.manifest.screenshots[1].theme = theme;
+    noProblem(page);
+  }
+  const page = good();
+  delete page.manifest.screenshots[0].theme;
+  delete page.manifest.screenshots[1].theme;
+  noProblem(page);
+});
+
+for (const [theme, shown] of [
+  ['auto', '"auto"'],
+  ['', '""'],
+  ['Light', '"Light"'],
+  [null, 'null'],
+  [1, '1'],
+]) {
+  test(`checks: a screenshot theme of ${shown} is refused for not being "light" or "dark"`, () => {
+    const page = good();
+    page.manifest.screenshots[1].theme = theme;
+    const escaped = shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    onlyProblem(page, new RegExp(`theme of screenshot 2 is ${escaped}; it must be "light" or "dark" when it is given`));
+  });
+}
+
+test('checks: a PNG with no IDAT chunk (signature, IHDR and IEND only) is refused for having no image data', () => {
+  const page = good();
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1600, 0);
+  ihdr.writeUInt32BE(1000, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const empty = Buffer.concat([Buffer.from(PNG_SIGNATURE), chunk('IHDR', ihdr), chunk('IEND')]);
+  assert.equal(empty.length, 45, 'the made-up PNG is 45 bytes, with no pixels');
+  page.files.set('docs/cover.png', empty);
+  onlyProblem(page, /the cover docs\/cover\.png has no image data \(no IDAT chunk\)/);
 });
 
 test('checks: a manifest with no description is refused for that', () => {
