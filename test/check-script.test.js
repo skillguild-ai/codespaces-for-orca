@@ -1698,6 +1698,48 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
     await until(() => !place.hanging().some(isAlive), 'the hanging orca to be ended');
   });
 
+  test('an orca that does not want to end is ended too, and what it started, and the rest is still told', async (t) => {
+    const place = await makePlace(t);
+    const { repo } = await place.cloned();
+    // It writes both process ids down, so that the check for programs left running sees them.
+    const pids = place.at('pids');
+    const stubborn = `trap '' TERM HUP; sleep 600 & echo "$$" >> '${pids}'; echo "$!" >> '${pids}'; while :; do sleep 1; done`;
+    // The second list hangs the plain way, so that only one of the two waits for the KILL.
+    place.orca({ agents: { sh: stubborn }, list: { sh: place.HANG } });
+
+    const { answer, ms } = await place.look({ seconds: 10 });
+
+    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    assert.equal(answer.agents, null);
+    assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
+    assert.deepEqual(answer.bots, []);
+    assertOnlyThere(repositoryAt(answer, repo), {});
+    assert.ok(place.hanging().length >= 3, 'it was started, and it started another, and the second list was asked');
+    await until(() => !place.hanging().some(isAlive), 'the stubborn orca, its sleep and the hanging list to be ended');
+  });
+
+  test('an orca that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
+    const place = await makePlace(t);
+    const kept = (code) => place.at(`kept by ${code}`);
+    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
+    // Ended here at the end of the test, whatever happened.
+    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+    for (const code of [124, 137]) {
+      // It leaves a helper behind, with none of its streams, and ends at once with that code.
+      place.orca({ agents: { sh: `sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'; exit ${code}` } });
+
+      const { answer } = await place.look({ seconds: 10 });
+
+      assert.equal(answer.agents, null, `exit code ${code}`);
+      assert.deepEqual(reasons(answer, 'agents'), ['timed-out'], `exit code ${code}`);
+      assert.deepEqual(answer.bots, [], `exit code ${code}`);
+      const pids = keptPids(code);
+      assert.equal(pids.length, 2, `exit code ${code}: both lists were asked`);
+      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what it started still runs`);
+      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
+    }
+  });
+
   test('an answer of orca that is not understood is never taken for "no agents" or "no bots"', async (t) => {
     const place = await makePlace(t);
     const notUnderstood = [

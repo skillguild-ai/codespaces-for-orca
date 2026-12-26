@@ -118,9 +118,13 @@ describe('connect.sh', { concurrency: 12 }, () => {
     ['is not there', ({ root }) => {
       // All other programs are, so that nothing else can be the reason.
       const folder = fs.mkdtempSync(path.join(root, 'programs-'));
+      // /bin can be a link to /usr/bin, and a link can point nowhere: count names, not targets.
+      const linked = new Set();
       for (const from of ['/bin', '/usr/bin']) {
         for (const name of fs.readdirSync(from)) {
-          if (name !== 'cksum' && !fs.existsSync(path.join(folder, name))) fs.symlinkSync(path.join(from, name), path.join(folder, name));
+          if (name === 'cksum' || linked.has(name)) continue;
+          fs.symlinkSync(path.join(from, name), path.join(folder, name));
+          linked.add(name);
         }
       }
       return folder;
