@@ -1464,13 +1464,15 @@ describe('image/install.sh: the options desktop and Chrome', { concurrency: 4 },
       const place = await makeTemplatePlace(t);
       await place.image({ desktop: true, chrome });
       const text = fs.readFileSync(inImage(place, 'jwmrc'), 'utf8');
-      // The menu without its comments. A comment that does not end, or ends twice, makes the test red.
+      // The menu without its comments. A comment that does not end, or ends twice, makes the test red,
+      // and so does a comment mark that is left once the comments are out.
       const [first, ...comments] = text.split('<!--');
       const menu = first + comments.map((comment) => {
         const [, after, ...more] = comment.split('-->');
         assert.ok(after !== undefined && more.length === 0, `each comment ends, and once:\n${text}`);
         return after;
       }).join('');
+      assert.doesNotMatch(menu, /<!--|-->/, `no comment mark is left:\n${menu}`);
       assert.match(menu, /xterm/);
       assert.equal(/chrome/i.test(menu), chrome, menu);
     }
