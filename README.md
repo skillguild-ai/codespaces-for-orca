@@ -1,16 +1,26 @@
 # Codespaces for Orca
 
-A Codespace is a computer at GitHub that you rent by the hour. This plugin lets a bot in [Orca](https://orca.dev/docs) make one for you and work there, so the work goes on when you close your Mac. You talk to your bot, and a small panel in Orca shows what is on and about what it costs.
+A plugin for [Orca](https://orca.dev/docs): your bot makes a GitHub Codespace, a computer at GitHub that you rent by the hour, and gives the work to agents there. A small panel shows what is on, until when, and about what it costs.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-panel-dark.png">
+  <img src="docs/screenshot-panel-light.png" alt="The panel of the plugin beside the words: See what is on, until when, and about what it costs. A made-up Codespace is on for 3 h 12 min of 12 h at most, with its bot, the time by which it stops, about 2.52 dollars this month, and the buttons Open project, Stop, Open desktop and Show password.">
+</picture>
+
+*Drawn from the plugin's real panel. The Codespaces in it are made up.*
+
+## Install
+
+On a Mac with Orca 1.4.319 or newer, in a terminal:
+
+```
+orca plugin install skillguild-ai/codespaces-for-orca
+```
+
+It stops once and shows the command that says yes. The plugin is also in [Orca's plugin directory](https://orca.dev/plugins/skillguild-ai/codespaces-for-orca). Before your first Codespace, see [What you need](#what-you-need) and [Set up](#set-up).
 
 - **What it costs:** the plugin is free. GitHub charges from 0.18 US dollars for each hour that a Codespace is on, after the free hours of your account. See [Cost](#cost).
 - **What you do:** put the plugin into Orca, give its tools to a bot, and say what you want. Before anything is made or deleted, you see a plan and say yes to it. The plan for a new one has the price in it.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
-  <img src="docs/panel-light.png" width="386" alt="The panel, with a frame around each Codespace. The first is on: a bar shows that it is on for 3 h 12 min of 12 h at most. Below are its bot, the time by which it stops, its hours and about what they cost this month, and the buttons Open project, Stop, Open desktop and Show password. The second is off, with the day on which it is deleted unless started, the hours that nobody watched and that are not counted, and the button Start. At the top are the buttons Look again and Settings. A small line at the end says that these are estimates before free hours, with a link to your real bill.">
-</picture>
-
-*A drawing of the panel. The Codespaces in it are made up.*
 
 ## What you need
 
