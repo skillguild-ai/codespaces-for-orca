@@ -27,25 +27,25 @@
   "screenshots": [
     {
       "path": "docs/screenshot-panel-light.png",
-      "alt": "The panel with a made-up Codespace that is on: its time of 12 h at most, bot, stop time, cost this month, and the buttons Open project and Stop.",
+      "alt": "See what is on, until when, and about what it costs: the panel with a made-up Codespace that is on, its bot, its stop time, and Open project and Stop.",
       "caption": "See what is on, until when, and about what it costs. The Codespaces are made up.",
       "theme": "light"
     },
     {
       "path": "docs/screenshot-panel-dark.png",
-      "alt": "The panel with a made-up Codespace that is on: its time of 12 h at most, bot, stop time, cost this month, and the buttons Open project and Stop.",
+      "alt": "See what is on, until when, and about what it costs: the panel with a made-up Codespace that is on, its bot, its stop time, and Open project and Stop.",
       "caption": "See what is on, until when, and about what it costs. The Codespaces are made up.",
       "theme": "dark"
     },
     {
       "path": "docs/screenshot-settings-light.png",
-      "alt": "Settings: which bots may use the plugin, with one that has the tools, and the words of your last yeses, each with what was made or deleted and when.",
+      "alt": "Nothing is made or deleted without your yes: Settings, with the bots that may use the plugin and the words of your last yeses. The names are made up.",
       "caption": "Nothing is made or deleted without your yes. The names in it are made up.",
       "theme": "light"
     },
     {
       "path": "docs/screenshot-settings-dark.png",
-      "alt": "Settings: which bots may use the plugin, with one that has the tools, and the words of your last yeses, each with what was made or deleted and when.",
+      "alt": "Nothing is made or deleted without your yes: Settings, with the bots that may use the plugin and the words of your last yeses. The names are made up.",
       "caption": "Nothing is made or deleted without your yes. The names in it are made up.",
       "theme": "dark"
     }
