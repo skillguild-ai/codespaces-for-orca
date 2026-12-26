@@ -53,6 +53,8 @@ async function makeAccessTools(t, { says = NO_TOKEN, ...options } = {}) {
 // ---- What an answer holds
 
 const linksIn = (text) => (text.match(/https:\/\/[^\s<>"'`()[\]]+/g) ?? []).map((link) => link.replace(/[.,;:]+$/, ''));
+/** Whether the text has this link, whole: one of its links is that one exactly. */
+const hasLink = (text, link) => linksIn(text).some((each) => each === link);
 /** The links to a page for a new token, in their order: [the page, what it fills in]. */
 const tokenPages = (text) => [...new Set(linksIn(text).filter((link) => /\/new\b/.test(link)))].map((link) => {
   const [page, query] = link.split('?');
@@ -349,7 +351,7 @@ describe('codespace_access: the token', { concurrency: 4 }, () => {
     assert.doesNotMatch(text, /\b(?:needs?|may need) a restart\b/i);
     assert.equal(reposOfCommand(text), REPOSITORY);
     assert.doesNotMatch(text, NOT_KNOWN, 'GitHub says that there is no secret yet');
-    assert.ok(!linksIn(text).includes(TOKENS_THERE), 'no word of a token that is there already');
+    assert.ok(!hasLink(text, TOKENS_THERE), 'no word of a token that is there already');
   });
 
   test('a secret that is there: who gets it, that the token there can be changed, and a command that keeps them all', async (t) => {
@@ -360,8 +362,8 @@ describe('codespace_access: the token', { concurrency: 4 }, () => {
     ]) {
       place.hasSecretFor(there);
       const text = tells(await place.askOurs(), ...there, /\btakes? the place\b|\breplaces?\b/i, REPLACES_THE_LIST);
-      assert.ok(linksIn(text).includes(TOKENS_THERE), `the page of the token that is there:\n${text}`);
-      assert.equal(linksIn(text).includes(SECRETS_THERE), !isAmong, `the page to add the Codespace's repository, only when it does not get the secret:\n${text}`);
+      assert.ok(hasLink(text, TOKENS_THERE), `the page of the token that is there:\n${text}`);
+      assert.equal(hasLink(text, SECRETS_THERE), !isAmong, `the page to add the Codespace's repository, only when it does not get the secret:\n${text}`);
       assert.deepEqual(reposOfCommand(text).toLowerCase().split(',').sort(), all);
     }
   });
@@ -395,7 +397,7 @@ describe('codespace_access: the token', { concurrency: 4 }, () => {
       try {
         const text = tells(await place.askOurs(), NOT_KNOWN, REPLACES_THE_LIST);
         hasSteps(text);
-        assert.ok(linksIn(text).includes(SECRETS_THERE), `the page to look at:\n${text}`);
+        assert.ok(hasLink(text, SECRETS_THERE), `the page to look at:\n${text}`);
         assert.match(reposOfCommand(text), /^octo-person\/hello,<[^<>]+>$/);
       } catch (error) {
         error.message = `${what}: ${error.message}`;

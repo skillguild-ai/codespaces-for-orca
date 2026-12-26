@@ -20,6 +20,8 @@ export function assertTimes(text, where = 'the text', { example = false } = {}) 
 }
 
 const CODE = '[a-z]+(?:-[a-z]+)*';
+/** The same with at least one "-". */
+const CODE_WITH_A_DASH = '[a-z]+(?:-[a-z]+)+';
 /** Those that core/check.sh gave when this was written. If one of them is not found, the search below is at fault. */
 const KNOWN = [
   'answer-not-understood', 'fetch-failed', 'git-too-old', 'list-shortened', 'no-flock', 'no-git', 'no-jq', 'no-remote', 'no-timeout',
@@ -37,7 +39,7 @@ export function reasonsOfTheLook() {
     // As the last word of `miss <what> <where> <reason>`.
     const isMissed = take(line, new RegExp(`\\bmiss .*?\\s(${CODE})(?=\\s*(?:$|;|&&|\\|\\|))`, 'g'));
     // As the answer of a function, or of a choice in the line.
-    const isEchoed = take(line, new RegExp(`\\becho (${CODE.replace('*', '+')})(?![\\w-])`, 'g'));
+    const isEchoed = take(line, new RegExp(`\\becho (${CODE_WITH_A_DASH})(?![\\w-])`, 'g'));
     take(line, new RegExp(`\\breason"?: ?"(${CODE})"`, 'g'));
     // One that a function gave comes as $(why ...) or "$reason".
     if (/\bmiss (?!\(\))/.test(line)) assert.ok(isMissed || isEchoed || /\$\(why |"\$reason"/.test(line), `which reason does this line of core/check.sh give? ${line.trim()}`);

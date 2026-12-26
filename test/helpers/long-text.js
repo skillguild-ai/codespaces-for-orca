@@ -5,19 +5,23 @@ import { spawn } from 'node:child_process';
 import { text } from 'node:stream/consumers';
 
 const SECONDS = 15;
+/** Ends the process when all its threads together have computed for SECONDS: a thread of its own goes on when the function does not. */
+const WATCH = `setInterval(() => { const { user, system } = process.cpuUsage(); if (user + system > ${SECONDS * 1e6}) process.kill(process.pid, 'SIGKILL'); }, 100);`;
 const PROGRAM = `
+  import { Worker } from 'node:worker_threads';
   import { text } from 'node:stream/consumers';
+  new Worker(${JSON.stringify(WATCH)}, { eval: true }).unref();
   const [, file, name] = process.argv;
   const core = await import(file);
   process.stdout.write(JSON.stringify(core[name](await text(process.stdin))));
 `;
 
 /**
- * What `name` of core/<file> gives for the text. The system ends it after 15 seconds of computing: that is not
+ * What `name` of core/<file> gives for the text. WATCH ends it after 15 seconds of computing: that is not
  * the time on the clock, so a busy computer makes no test red. The time on the clock is only there in case it sleeps.
  */
 export async function answerFor(file, name, long) {
-  const started = spawn('/bin/sh', ['-c', `ulimit -t ${SECONDS}; exec "$0" --input-type=module -e "$@"`, process.execPath, PROGRAM, new URL(`../../core/${file}`, import.meta.url).href, name], {
+  const started = spawn(process.execPath, ['--input-type=module', '-e', PROGRAM, new URL(`../../core/${file}`, import.meta.url).href, name], {
     stdio: ['pipe', 'pipe', 'inherit'], timeout: 55_000, killSignal: 'SIGKILL',
   });
   const ended = new Promise((resolve, reject) => started.on('error', reject).on('close', (code, signal) => resolve({ code, signal })));
