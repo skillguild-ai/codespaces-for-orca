@@ -170,12 +170,12 @@ Whatever you set, GitHub stops a Codespace after 12 hours.
 
 These are built, but nobody has tried them yet the way this page says it:
 
-- the whole way in one go, from step 1 to the deletion. Most steps were done alone. The plans, the yes, the making and the deletion were done by a script, not by a bot in a chat
-- putting the plugin into Orca from its address, as step 1 says it, updating it, and removing it there. It was loaded from a folder on the Mac, and new files were copied over the old ones
+- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made the Codespace after a yes to each, said it was ready after one click on **Connect**, and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try
+- step 1 in **Settings**, updating the plugin there, and removing it. It was put in with `orca plugin install`, the way for the terminal
 - closing a chat and opening it again after an update
 - the buttons **Give the tools** and **Take them back** in the panel. The tools were given with a command
 - the sign-in the way step 6 says it, where a terminal opens with a link. On the second test Codespace (2026-12-22), all four tools stayed signed in after two restarts. On a Codespace made from the template, Claude Code, Codex and Antigravity were signed in another way and the bot says "stored there" for each, while Copilot's sign-in has not been seen to stay yet
-- a worker of Codex, Antigravity or GitHub Copilot. A worker of Claude Code did a short test there and reported back. It opened no pull request
+- a worker of Codex, Antigravity or GitHub Copilot. A worker of Claude Code started on a Codespace that was signed in already, and reported back
 - a bot that lives there
 - a run of the full 12 hours
 - an agent at work while the Mac sleeps

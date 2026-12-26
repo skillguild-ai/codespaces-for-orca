@@ -49,7 +49,15 @@ limited() {
   shift
   ((left >= 1)) || return 124
   ((seconds <= left)) || seconds=$left
-  timeout -k 2 "$seconds" "$@"
+  # <&0, or bash gives a command in the background /dev/null as its input.
+  timeout -k 2 "$seconds" "$@" <&0 &
+  local pid=$! code
+  wait "$pid"
+  code=$?
+  # timeout runs in a process group of its own, with the command. After a timeout, all that is left of it
+  # is ended here: the timeout of uutils (Ubuntu 26.04) sends its KILL to the command only.
+  if timed_out "$code"; then kill -KILL -- "-$pid" 2>/dev/null; fi
+  return "$code"
 }
 
 timed_out() { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; }
