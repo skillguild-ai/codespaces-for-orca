@@ -49,22 +49,29 @@ limited() {
   local seconds=25 left=$((deadline - SECONDS))
   ((left >= 1)) || return 124
   ((seconds <= left)) || seconds=$left
-  # The command runs behind a small sh, which writes "ended" on fd 9 when the command ended by itself, so that
-  # its own 124 or 137 is not taken for the time limit. What it starts gets neither fd 9 nor fd 8, the standard
-  # output of the call. <&0 keeps its input: bash gives a command in the background /dev/null.
-  local said code
-  { said=$(timeout -k 2 "$seconds" sh -c '"$@" 9>&-; code=$?; echo ended >&9; exit "$code"' sh "$@" 9>&1 >&8 8>&- <&0 &
-    echo "$!"
-    wait "$!"); } 8>&1
+  local start=${EPOCHREALTIME:-$SECONDS} pid code
+  # <&0, or bash gives a command in the background /dev/null as its input.
+  timeout -k 2 "$seconds" "$@" <&0 &
+  pid=$!
+  wait "$pid"
   code=$?
   # timeout runs in a process group of its own, with the command. When the time ran out, all that is left of
-  # it is ended here: the timeout of uutils (Ubuntu 26.04) sends its KILL to the command only, and the sh
-  # ends at the first TERM, after which no timeout sends a KILL.
-  case $said in
-    *ended*) ;;
-    *) if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then kill -KILL -- "-${said//[!0-9]/}" 2>/dev/null; fi ;;
-  esac
+  # it is ended here: the timeout of uutils (Ubuntu 26.04) sends its KILL to the command only. A 124 or 137
+  # that the command returned by itself, before its time, leaves alone what it started on purpose.
+  if [ "$code" -eq 124 ] || [ "$code" -eq 137 ] && ran_out "$start" "$seconds"; then kill -KILL -- "-$pid" 2>/dev/null; fi
   return "$code"
+}
+
+# ran_out <start> <seconds>: whether that many seconds went by since start, a value of EPOCHREALTIME (bash 5,
+# in microseconds) or else of SECONDS (bash 3.2, whole seconds: a 124 or 137 of the command's own in the last
+# second of its time counts as running out).
+ran_out() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    local now=${EPOCHREALTIME//[!0-9]/} began=${1//[!0-9]/}
+    ((now - began >= $2 * 1000000))
+  else
+    ((SECONDS - $1 >= $2))
+  fi
 }
 
 # From an empty repository, so nothing is cloned. The commit has some chance in it, and the branch has its number,
