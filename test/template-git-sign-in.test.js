@@ -175,7 +175,7 @@ describe("git-sign-in.sh get: where the person's token comes from", { concurrenc
     'a last line without an end': [secretsText({ OTHER_REPOS_TOKEN: MINE }).trimEnd(), {}, MINE],
     'a line without "=" is none: the good one before it counts': [`${secretsText({ OTHER_REPOS_TOKEN: MINE })}OTHER_REPOS_TOKEN\n`, {}, MINE],
     'a line without "=" alone': ['OTHER_REPOS_TOKEN\nGH_TOKEN\n', {}, OWN],
-    'base64 that ends with an error': [secretsText({ OTHER_REPOS_TOKEN: OLD }).replace('\n', '!!\n'), {}, OWN],
+    'base64 that ends with an error': [`${secretsText({ OTHER_REPOS_TOKEN: OLD }).trimEnd()}!!\n`, {}, OWN],
     'names that only look like it do not count': [{ MY_OTHER_REPOS_TOKEN: OLD, OTHER_REPOS_TOKEN_2: OLD, MY_GH_TOKEN: OLD }, {}, OWN],
     'a changed one counts against an old environment': [{ OTHER_REPOS_TOKEN: MINE }, { OTHER_REPOS_TOKEN: OLD, GH_TOKEN: OLD }, MINE],
     'a deleted one does not come back from an old environment': [{ UNRELATED: 'x' }, { OTHER_REPOS_TOKEN: OLD, GH_TOKEN: OLD }, OWN],

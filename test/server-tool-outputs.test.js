@@ -24,6 +24,8 @@ import {
 const SERVER = fileURLToPath(new URL('../bin/server.js', import.meta.url));
 const TOKENS_THERE = 'https://github.com/settings/personal-access-tokens';
 const CLASSIC_THERE = 'https://github.com/settings/tokens';
+/** The links in a text, whole, without a stop or a comma after them. */
+const linksIn = (text) => (text.match(/https:\/\/[^\s<>"'`()[\]]+/g) ?? []).map((link) => link.replace(/[.,;:]+$/, ''));
 const quoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
 /** Raw MCP server over stdio, with stand-in gh/orca that record calls and fail. */
@@ -716,7 +718,7 @@ describe('a GitHub token in a malformed or wrong call', { concurrency: 2 }, () =
     // Contrast: a malformed call without a token gets -32602 without token-revocation advice.
     const plainBad = await server.ask('tools/call', { name: 'codespace_delete', arguments: {} });
     assert.equal(plainBad.error?.code, -32602);
-    assert.ok(!plainBad.error.message.includes(TOKENS_THERE), 'no revocation advice when no token was sent');
+    assert.deepEqual(linksIn(plainBad.error.message), [], 'no revocation advice when no token was sent: no link at all');
 
     await pause(200);
     assert.deepEqual(server.called(), [], 'neither gh nor orca ran');
