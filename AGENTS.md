@@ -3,9 +3,10 @@
 ## Specs and design
 
 - `openspec/specs/` says what the plugin does now. It is empty until the first change is archived; do not edit it by hand.
-- `openspec/changes/<name>/` holds one open change. The first one, `add-codespaces-plugin`, holds the whole first version: `proposal.md`, `design.md`, `specs/` and `tasks.md`.
+- `openspec/changes/<name>/` holds one open change. The first one, `add-codespaces-plugin`, holds the whole first version: `proposal.md`, `design.md`, `specs/` and `tasks.md`. It stays as the maintainer agreed to it.
+- Further work goes into new, small changes. One change holds no more than twenty or thirty points that the maintainer settles. When work would need more, first propose to the maintainer how to split it into smaller changes, and in which order. A change of wording that keeps the meaning needs no new change.
 - A numbered group in `tasks.md` is one GitHub issue and one pull request, unless the issue says otherwise.
-- When a test on a real Codespace shows something else than the design says, correct the design in the same pull request. When a promise in `specs/` falls, stop and ask in the issue.
+- When a test on a real Codespace shows something else than the design says, correct the design in the same pull request. When a promise in `specs/` falls, stop and ask the maintainer. The issue then records the outcome, not the maintainer's private words.
 - A repair that makes the code do what the spec says needs no change of the spec.
 - Write each decision of weight in `design.md` beside what it is about: what, why, its drawback, what else was possible, the date, and who decided ("AI" or "maintainer").
 
