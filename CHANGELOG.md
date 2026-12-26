@@ -1,6 +1,14 @@
 # Change log
 
-## 0.1.0 (not released yet)
+## 0.1.1 (2026-12-26)
+
+No change in what the plugin does.
+
+- New icon, cover, screenshots and description for the Orca plugin catalog.
+- A new top of the README.
+- A picture for shared links (`docs/social-preview.png`).
+
+## 0.1.0 (2026-12-26)
 
 The first version, for one person on a Mac.
 
