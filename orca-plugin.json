@@ -4,9 +4,10 @@
   "id": "codespaces-for-orca",
   "name": "Codespaces for Orca",
   "version": "0.1.0",
-  "description": "Lets you run your Orca work in GitHub Codespaces. Not a product of GitHub or of Orca's makers.",
+  "description": "Your Orca bot makes a GitHub Codespace and gives the work to agents there. A panel shows what is on, until when, and about what it costs. Your bot asks before it makes, resizes or deletes one.",
   "repository": "https://github.com/skillguild-ai/codespaces-for-orca",
   "license": "MIT",
+  "icon": "docs/icon.png",
   "engines": {
     "orca": ">=1.4.319"
   },
@@ -21,19 +22,31 @@
   ],
   "cover": {
     "path": "docs/cover.png",
-    "alt": "The panel in light and dark, with two made-up Codespaces: one on, with its time, bot, cost and buttons, and one off, with its deletion date and Start."
+    "alt": "Let your Orca bot work in a GitHub Codespace: the text beside the dark panel, with two made-up Codespaces, one on and one off."
   },
   "screenshots": [
     {
-      "path": "docs/screenshot-light.png",
-      "alt": "The panel with two made-up Codespaces: one on, with its time, bot, cost and buttons such as Stop, and one off, with its deletion date and Start.",
-      "caption": "Which Codespaces are on, until when, and about what they cost. The Codespaces are made up.",
+      "path": "docs/screenshot-panel-light.png",
+      "alt": "See what is on, until when, and about what it costs: the panel with a made-up Codespace that is on, its bot, its stop time, and Open project and Stop.",
+      "caption": "See what is on, until when, and about what it costs. The Codespaces are made up.",
       "theme": "light"
     },
     {
-      "path": "docs/screenshot-dark.png",
-      "alt": "The panel with two made-up Codespaces: one on, with its time, bot, cost and buttons such as Stop, and one off, with its deletion date and Start.",
-      "caption": "Which Codespaces are on, until when, and about what they cost. The Codespaces are made up.",
+      "path": "docs/screenshot-panel-dark.png",
+      "alt": "See what is on, until when, and about what it costs: the panel with a made-up Codespace that is on, its bot, its stop time, and Open project and Stop.",
+      "caption": "See what is on, until when, and about what it costs. The Codespaces are made up.",
+      "theme": "dark"
+    },
+    {
+      "path": "docs/screenshot-settings-light.png",
+      "alt": "Your bot shows a plan and asks first: Settings, with the bots that may use the plugin and the most recent approvals, 20 at most. The names are made up.",
+      "caption": "Your bot shows a plan and asks first. Settings lists the most recent approvals. The names are made up.",
+      "theme": "light"
+    },
+    {
+      "path": "docs/screenshot-settings-dark.png",
+      "alt": "Your bot shows a plan and asks first: Settings, with the bots that may use the plugin and the most recent approvals, 20 at most. The names are made up.",
+      "caption": "Your bot shows a plan and asks first. Settings lists the most recent approvals. The names are made up.",
       "theme": "dark"
     }
   ],
