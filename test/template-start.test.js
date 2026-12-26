@@ -1472,7 +1472,7 @@ describe('image/install.sh: the options desktop and Chrome', { concurrency: 4 },
         assert.ok(after !== undefined && more.length === 0, `each comment ends, and once:\n${text}`);
         return after;
       }).join('');
-      assert.doesNotMatch(menu, /<!--|-->/, `no comment mark is left:\n${menu}`);
+      for (const mark of ['<!--', '-->', '--!>']) assert.ok(!menu.includes(mark), `no ${mark} is left:\n${menu}`);
       assert.match(menu, /xterm/);
       assert.equal(/chrome/i.test(menu), chrome, menu);
     }
