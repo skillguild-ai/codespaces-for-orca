@@ -183,7 +183,7 @@ These are built, but nobody has tried them yet the way this page says it:
 - closing a chat and opening it again after an update
 - the buttons **Give the tools** and **Take them back** in the panel. The tools were given with a command
 - the sign-in the way step 6 says it, where a terminal opens with a link. On the second test Codespace (2026-12-22), all four tools stayed signed in after two restarts. On a Codespace made from the template, Claude Code, Codex and Antigravity were signed in another way and the bot says "stored there" for each, while Copilot's sign-in has not been seen to stay yet
-- a worker of Codex, Antigravity or GitHub Copilot. A worker of Claude Code started on a Codespace that was signed in already, and reported back
+- a worker of GitHub Copilot. Workers of Claude Code and Antigravity started on a Codespace that was signed in already, and reported back. A worker of Codex was tried there too and stopped, because Codex was no longer signed in there
 - a bot that lives there
 - a run of the full 12 hours
 - an agent at work while the Mac sleeps
