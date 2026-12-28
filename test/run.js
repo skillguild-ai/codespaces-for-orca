@@ -8,7 +8,7 @@
 //   node test/run.js [arguments of node --test]    without arguments: node --test "test/**/*.test.js"
 //
 // `npm test` names the files itself, so that options after `npm test --` keep the same files.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,13 +28,20 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-/** Whether the process with this pid still runs. */
+/** Whether the process with this pid still runs: there, and not a zombie that its parent has not reaped yet. */
 function lives(pid) {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return error.code === 'EPERM'; // it runs, as another user
+    if (error.code !== 'EPERM') return false; // EPERM: it is there, as another user
+  }
+  try {
+    const state = process.platform === 'linux'
+      ? fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '')[0]
+      : spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim()[0];
+    return state !== undefined && state !== 'Z';
+  } catch {
+    return true; // its state cannot be read: it counts as there
   }
 }
 
