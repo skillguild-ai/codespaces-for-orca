@@ -156,6 +156,7 @@ switch (command) {
     let id, name;
     if (what === 'add') [id, name] = onlyThese(['--bot', '--name'], 'add', word, '--json');
     else [id, name] = [only('--bot', ...(what ? ['rm', word] : []), '--json'), word];
+    if (what) holdAt(`orca ${command} ${what}`);
     if (what) failWhenTold(`${command} ${what}`);
     if (!running) bad('Orca is not running');
     if (!bots.some((bot) => bot.id === id && !bot.server)) bad(`there is no bot ${id}`);

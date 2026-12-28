@@ -10,7 +10,7 @@ import path from 'node:path';
 import { inspect } from 'node:util';
 import { writeLauncher } from '../core/tool-launcher.js';
 import { assertAnswers, lockFolder, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram, writeSlow } from './helpers/tool-programs.js';
-import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, until } from './helpers/world.js';
+import { atEnd, botOf, everythingIn, failsWith, isAlive, makeWorld, RANGER, until } from './helpers/world.js';
 
 const test = (name, work, options) => it(name, { timeout: 120_000, ...options }, work);
 const SCOUT = botOf('0a000000-0000-4000-8000-0000000000b2', 'Scout');
@@ -342,5 +342,212 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     const before = fs.readFileSync(launcher, 'utf8');
     assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false });
     assert.equal(fs.readFileSync(launcher, 'utf8'), before);
+  });
+});
+
+// Issue 14: looking at or changing a bot's tools while another change for that same bot is still running.
+describe('the tools of a bot, when calls overlap', { concurrency: 4 }, () => {
+  const runningOrcaPids = (world) =>
+    new Set(world.journal().filter(({ event, pid }) => event === 'orca' && isAlive(pid)).map(({ pid }) => pid));
+
+  /**
+   * Lets any unblocked `orca` calls from a concurrent call on `RANGER` start and finish while the held
+   * `orca` call is still paused, without relying on any timer. Uses `SCOUT` (a different bot, never blocked
+   * by `RANGER`) to drive real subprocess turns on the same machine load.
+   */
+  async function letUnheldRun(world, otherCore, heldPids, rounds = 2) {
+    const runningUnheld = () => world.journal().filter(({ event, pid }) => event === 'orca' && !heldPids.has(pid) && isAlive(pid));
+    for (let i = 0; i < rounds; i += 1) {
+      await otherCore.botTools(SCOUT.id);
+      await until(() => runningUnheld().length === 0, 'unheld orca calls to finish');
+    }
+  }
+
+  test('while giving the tools is under way, asking for the same bot waits and gives the new state, also across two cores', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools', 'orca bot tools add']) {
+      for (const shareCore of [true, false]) {
+        const label = `${point} (${shareCore ? 'same core' : 'two cores'})`;
+        const { world, core } = await make(t, { own: [OTHER] });
+        const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+        world.change((state) => { state.holdAt = point; });
+        const giving = core.giveTools(RANGER.id);
+        let settledBeforeRelease = false;
+        let released = false;
+        let looking;
+        try {
+          await world.reached(point, giving);
+          const heldPids = runningOrcaPids(world);
+          looking = other.botTools(RANGER.id).then((answer) => {
+            if (!released) settledBeforeRelease = true;
+            return answer;
+          });
+          await letUnheldRun(world, other, heldPids, 2);
+        } finally {
+          released = true;
+          world.release(point);
+        }
+        assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${label}: giveTools`);
+        assert.deepEqual(await looking, { hasTools: true, isOwn: true }, `${label}: botTools`);
+        assert.equal(settledBeforeRelease, false, `${label}: look waited for giveTools to finish`);
+      }
+    }
+  });
+
+  test('while taking the tools back is under way, asking for the same bot waits and gives the new state, also across two cores', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools', 'orca bot tools rm']) {
+      for (const shareCore of [true, false]) {
+        const label = `${point} (${shareCore ? 'same core' : 'two cores'})`;
+        const { world, core } = await make(t, { own: [OTHER, OURS] });
+        const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+        world.change((state) => { state.holdAt = point; });
+        const taking = core.takeTools(RANGER.id);
+        let settledBeforeRelease = false;
+        let released = false;
+        let looking;
+        try {
+          await world.reached(point, taking);
+          const heldPids = runningOrcaPids(world);
+          looking = other.botTools(RANGER.id).then((answer) => {
+            if (!released) settledBeforeRelease = true;
+            return answer;
+          });
+          await letUnheldRun(world, other, heldPids, 2);
+        } finally {
+          released = true;
+          world.release(point);
+        }
+        assert.deepEqual(await taking, { hasTools: false, isOwn: false }, `${label}: takeTools`);
+        assert.deepEqual(await looking, { hasTools: false, isOwn: false }, `${label}: botTools`);
+        assert.equal(settledBeforeRelease, false, `${label}: look waited for takeTools to finish`);
+      }
+    }
+  });
+
+  test('when giving fails while another look waits for the same bot, giving fails as before, the look still gives the real state, and later calls work', async (t) => {
+    const cases = [
+      {
+        label: 'name-taken',
+        tools: { own: [OTHER, { ...OURS, detail: '/elsewhere/tools.sh' }] },
+        point: 'orca bot tools',
+        code: 'name-taken',
+        setup: () => {},
+        after: async ({ core }) => {
+          assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false }, 'name-taken: later look');
+        },
+      },
+      {
+        label: 'tools-not-changed',
+        tools: { own: [OTHER] },
+        point: 'orca bot tools add',
+        code: 'tools-not-changed',
+        setup: ({ set }) => set({ fails: 'bot tools add' }),
+        after: async ({ core, set }) => {
+          set({ fails: null });
+          assert.deepEqual(await core.giveTools(RANGER.id), { hasTools: true, isOwn: true }, 'tools-not-changed: later giveTools');
+        },
+      },
+    ];
+    for (const one of cases) {
+      const place = await make(t, one.tools);
+      const { world, core } = place;
+      const other = world.core({ recordsDir: world.recordsDir });
+      one.setup(place);
+      world.change((state) => { state.holdAt = one.point; });
+      const giving = core.giveTools(RANGER.id);
+      const givingFailure = failsWith(giving, one.code);
+      let settledBeforeRelease = false;
+      let released = false;
+      let looking;
+      try {
+        await world.reached(one.point, giving.catch(() => {}));
+        const heldPids = runningOrcaPids(world);
+        looking = other.botTools(RANGER.id).then((answer) => {
+          if (!released) settledBeforeRelease = true;
+          return answer;
+        });
+        await letUnheldRun(world, other, heldPids, 2);
+      } finally {
+        released = true;
+        world.release(one.point);
+      }
+      await givingFailure;
+      assert.deepEqual(await looking, { hasTools: false, isOwn: false }, `${one.label}: waiting look resolves cleanly`);
+      assert.equal(settledBeforeRelease, false, `${one.label}: look waited for failing giveTools`);
+      await one.after(place);
+    }
+  });
+
+  test('two calls to give the tools to the same bot at the same time do not race and add them once', async (t) => {
+    for (const shareCore of [true, false]) {
+      const label = shareCore ? 'same core' : 'two cores';
+      const { world, core, added, namesOf } = await make(t, { own: [OTHER] });
+      const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+      world.change((state) => { state.holdAt = 'orca bot tools add'; });
+      const first = core.giveTools(RANGER.id);
+      let second;
+      try {
+        await world.reached('orca bot tools add', first);
+        const heldPids = runningOrcaPids(world);
+        second = other.giveTools(RANGER.id);
+        await letUnheldRun(world, other, heldPids, 3);
+      } finally {
+        world.release('orca bot tools add');
+      }
+      assert.deepEqual(await Promise.all([first, second]), [{ hasTools: true, isOwn: true }, { hasTools: true, isOwn: true }], label);
+      assert.equal(added().length, 1, `${label}: added only once`);
+      assert.deepEqual(namesOf(RANGER), ['something-else', 'codespaces'], label);
+    }
+  });
+
+  test('giving the tools and then taking them back on the same bot run in order and leave them taken back', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools add']) {
+      const { world, core, namesOf } = await make(t, { own: [OTHER] });
+      world.change((state) => { state.holdAt = point; });
+      const giving = core.giveTools(RANGER.id);
+      let takingSettledBeforeRelease = false;
+      let released = false;
+      let taking;
+      try {
+        await world.reached(point, giving);
+        const heldPids = runningOrcaPids(world);
+        taking = core.takeTools(RANGER.id).then((answer) => {
+          if (!released) takingSettledBeforeRelease = true;
+          return answer;
+        });
+        await letUnheldRun(world, core, heldPids, 3);
+      } finally {
+        released = true;
+        world.release(point);
+      }
+      assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${point}: giveTools`);
+      assert.deepEqual(await taking, { hasTools: false, isOwn: false }, `${point}: takeTools`);
+      assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false }, `${point}: final botTools`);
+      assert.deepEqual(namesOf(RANGER), ['something-else'], `${point}: final tools`);
+      assert.equal(takingSettledBeforeRelease, false, `${point}: takeTools waited for giveTools`);
+    }
+  });
+
+  test('while giving the tools to one bot is held, asking for another bot answers at once with its own state', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools add']) {
+      const { world, core, launcher } = await make(t, { own: [OTHER] });
+      world.change(({ orca }) => {
+        orca.tools[SCOUT.id] = { own: [OTHER, { ...OURS, detail: launcher }] };
+      });
+      world.change((state) => { state.holdAt = point; });
+      let givingSettled = false;
+      const giving = core.giveTools(RANGER.id).then((answer) => {
+        givingSettled = true;
+        return answer;
+      });
+      try {
+        await world.reached(point, giving);
+        const scout = await core.botTools(SCOUT.id);
+        assert.deepEqual(scout, { hasTools: true, isOwn: true }, `${point}: Scout answered with its own state`);
+        assert.equal(givingSettled, false, `${point}: Ranger was still held when Scout answered`);
+      } finally {
+        world.release(point);
+      }
+      assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${point}: Ranger finished after release`);
+    }
   });
 });
