@@ -225,7 +225,7 @@ export async function makePlace(t, { odd = '' } = {}) {
 
     /** A process of its own with one job of connection-child.js. */
     async child(job, options, env = {}) {
-      const child = spawn(process.execPath, [here('connection-child.js'), job, JSON.stringify(options)], {
+      const child = spawn(process.execPath, [here('connection-child.js'), job, JSON.stringify(options), String(process.pid)], {
         stdio: ['pipe', 'pipe', 'inherit'],
         env: { ...process.env, ...env },
       });

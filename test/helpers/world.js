@@ -216,7 +216,7 @@ export function allBytesIn(folder) {
 
 /** Starts helpers/child.js, with `env` added to its environment. It works after `go()`, at the moment given. `said(key)` waits for a line with that key. */
 export async function startChild(t, job, options, env = {}) {
-  const child = spawn(process.execPath, [here('child.js'), job, JSON.stringify(options)], {
+  const child = spawn(process.execPath, [here('child.js'), job, JSON.stringify(options), String(process.pid)], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, ...env },
   });

@@ -7,7 +7,10 @@ import { openRecords } from '../../core/records.js';
 import { writeLauncher } from '../../core/tool-launcher.js';
 import { filesIn } from './github-files.js';
 
-const [job, json] = process.argv.slice(2);
+// The third argument is the pid of the process that started this one, which the watch must outlive no moment:
+// taken as it was given, not when the watch begins, so that a parent that is gone by then is never taken for it.
+const [job, json, parentArgument] = process.argv.slice(2);
+const startedBy = parentArgument ? Number(parentArgument) : process.ppid;
 const options = JSON.parse(json);
 const say = (what) => process.stdout.write(`${JSON.stringify(what)}\n`);
 // With CLOCK_SPEED the time of the computer goes faster for this process: for a wait of minutes.
@@ -121,13 +124,16 @@ const jobs = {
     say({ watching: true });
     // With no deadline: the test ends this process with it. When the test process is gone, also when it was
     // killed alone, nobody marks "watched-enough": this process then ends by itself.
-    const parent = process.ppid;
     for (let over = false, paused = false; !over; ) {
-      if (process.ppid !== parent) process.exit(0);
+      if (process.ppid !== startedBy) process.exit(0);
       if (!paused) paused = pauseOnce();
       over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
       // A test asks whether it still watches. Only while it watches: one that has stopped never says yes.
-      if (!over && files.marked('ping-watch')) files.mark('pong-watch');
+      // It looks at its parent again after it saw the ping, so that no pong comes after the parent is gone.
+      if (!over && files.marked('ping-watch')) {
+        if (process.ppid !== startedBy) process.exit(0);
+        files.mark('pong-watch');
+      }
       for (let i = 0; i < 50; i += 1) {
         let power;
         try {
