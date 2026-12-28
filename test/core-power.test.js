@@ -9,10 +9,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { makeOwn, test, YES } from './helpers/change-place.js';
 import { takeLock } from '../core/store.js';
-import { atEnd, failsWith, gitHubTime, HOUR, lockRefused, MINUTE, SECOND, until } from './helpers/world.js';
+import { atEnd, failsWith, gitHubTime, HOUR, lockRefused, MINUTE, SECOND, settledOf, until } from './helpers/world.js';
 import { assertTimes } from './helpers/texts.js';
 
 const HOST = 'cs-one';
@@ -1080,14 +1079,18 @@ describe('the key for the settings file', { concurrency: 6 }, () => {
   test('it takes a while, and the Codespace goes off meanwhile: nothing connects to it', async (t) => {
     await Promise.all(['start', 'settings.change'].map(async (method) => {
       const own = await make(t, { power: method === 'start' ? 'off' : 'on' });
-      const lock = await takeLock(path.join(own.world.recordsDir, 'connection.lock'), 0);
+      const key = path.join(own.world.recordsDir, 'connection.lock');
+      const lock = await takeLock(key, 0);
       let child;
       try {
-        child = await own.child(method, method === 'start' ? [own.name] : [own.name, { programsCount: true }]);
+        // It runs in another process, which says when it asks for the lock of the key while this one has it.
+        child = await own.child(method, method === 'start' ? [own.name] : [own.name, { programsCount: true }], { LOCK_REFUSED: key });
         child.go();
+        const ended = settledOf(child.done());
         const has = method === 'start' ? ({ order }) => order : ({ settings }) => settings?.programsCount;
         await until(async () => has(await own.record()), `the ${method} to be in the record`);
-        await pause(700); // the time in which it asks GitHub, if it does not wait for the key first
+        // It waits for the key, or it went on: it connected, or it ended.
+        await until(() => child.lockRefused() || own.world.connections().length > 0 || ended(), `the ${method} to wait for the key`);
         own.world.turnOff(own.name);
       } finally {
         lock.close();
@@ -1178,10 +1181,13 @@ describe('settings.change with the file for the keeper', { concurrency: 6 }, () 
     const child = await own.child('settings.change', [own.name, { programsCount: true }]);
     child.go();
     await own.world.reached('ssh', child.done());
+    const waits = lockRefused(t, path.join(own.world.recordsDir, 'orders', `${own.id}.lock`));
     const stop = own.stop();
     stop.catch(() => {}); // looked at below
+    const ended = settledOf(stop);
     await until(async () => (await own.record()).order?.want === 'stop', 'the stop to be in the record');
-    await pause(500); // the time in which a stop that does not wait would go out
+    // It waits for the lock of the orders, or it went on: to GitHub, or to its end.
+    await until(() => waits() || own.world.stops().length > 0 || ended(), 'the stop to wait for the lock of the orders');
     assert.equal(own.world.stops().length, 0);
     own.world.release('ssh');
     assert.equal((await child.done()).error, undefined);

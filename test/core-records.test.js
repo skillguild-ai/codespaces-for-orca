@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openRecords } from '../core/records.js';
 import {
-  allBytesIn, assertNothingOf, assertNoToken, failsWith, madeUpToken, mixed, startChild, temporaryFolder,
+  allBytesIn, assertNothingOf, assertNoToken, failsWith, madeUpToken, makeLockClock, mixed, startChild, temporaryFolder,
   textWithTokens, TOKEN_KINDS, until,
 } from './helpers/world.js';
 
@@ -131,9 +131,8 @@ test('update that throws: its error comes through, the record stays, and the loc
     assert.deepEqual(await records.read(ID), { status: 'ok', record: { id: ID, power: 'on' } });
   }
 
-  const startedAt = Date.now();
-  await records.change(ID, (current) => ({ ...current, power: 'off' }));
-  assert.ok(Date.now() - startedAt < 5000, 'the next change did not wait for a lock left behind');
+  // With no wait at all: a change that had to wait for a lock left behind would be record-busy.
+  await records.change(ID, (current) => ({ ...current, power: 'off' }), { waitMs: 0 });
   assert.equal((await records.read(ID)).record.power, 'off');
 });
 
@@ -168,10 +167,8 @@ test('killed while it holds the lock: the old record stands, and the next change
   await child.kill();
 
   assert.deepEqual(await records.read(ID), { status: 'ok', record: { id: ID, power: 'on', note: 'old' } });
-  const startedAt = Date.now();
-  const written = await records.change(ID, (current) => ({ ...current, note: 'new' }));
-  // "At once" is well below the 10 seconds after which a change gives up.
-  assert.ok(Date.now() - startedAt < 5000, 'it did not wait for the dead process');
+  // "At once": with no wait at all, a change that had to wait for the dead process would be record-busy.
+  const written = await records.change(ID, (current) => ({ ...current, note: 'new' }), { waitMs: 0 });
   assert.deepEqual(written, { id: ID, power: 'on', note: 'new' });
 });
 
@@ -203,39 +200,52 @@ test('killed while it writes: a reader sees a whole record at every moment, befo
     await child.kill();
 
     const left = await assertWhole();
-    const startedAt = Date.now();
+    // At once: with no wait at all, a change that had to wait would be record-busy.
     const next = await records.change(ID, (current) => {
       const count = current.count + 1;
       return { ...current, count, end: count, big: `${count} `.repeat(200_000) };
-    });
-    assert.ok(Date.now() - startedAt < 5000, 'the next change works at once');
+    }, { waitMs: 0 });
     assert.equal(next.count, left + 1);
     last = next.count;
   }
 });
 
 test('busy: after 10 seconds a change gives up, and never takes the lock of a process that lives', async (t) => {
-  const { dir, records } = await openIn(t);
+  const { dir } = await openIn(t);
+  // The locks wait on a clock that only this test moves.
+  const clock = makeLockClock(t);
+  const records = openRecords(dir, undefined, clock);
   await records.change(ID, () => ({ id: ID, power: 'on' }));
   const child = await startChild(t, 'hold', { recordsDir: dir, id: ID });
   child.go();
   await child.said('holding');
 
   let called = 0;
-  const startedAt = Date.now();
+  let settled = false;
   const waiting = failsWith(records.change(ID, (current) => {
     called += 1;
     return { ...current, heldBy: 'nobody' };
-  }), 'record-busy');
-  // The lock is on one Codespace: another one can be changed, and this one can be read.
+  }), 'record-busy').finally(() => {
+    settled = true;
+  });
+  waiting.catch(() => {}); // looked at below
+  await until(() => clock.waits() > 0 || settled, 'the change to wait for the lock');
+  assert.ok(!settled, 'it waits for the lock, and did not give up at once');
+  // The lock is on one Codespace: another one can be changed, and this one can be read, with no tick at all.
   await records.change(12, () => ({ id: 12, power: 'off' }));
   assert.equal((await records.read(12)).status, 'ok');
   assert.deepEqual(await records.read(ID), { status: 'ok', record: { id: ID, power: 'on' } });
-  assert.ok(Date.now() - startedAt < 8000, 'neither waited for the lock');
+  assert.ok(!settled, 'neither waited for the lock');
 
+  // The time is what is tested here: it tries for 10 seconds, and not a moment less.
+  clock.tick(9_999);
+  await clock.triedAgain(() => settled);
+  assert.ok(!settled, 'it did not give up early');
+  assert.equal(called, 0, 'the update was not asked');
+  clock.tick(1);
+  await clock.triedAgain(() => settled);
+  assert.ok(settled, 'it gave up after 10 seconds');
   await waiting;
-  // The time is what is tested here: it tried for 10 seconds.
-  assert.ok(Date.now() - startedAt >= 9000, 'it did not give up early');
   assert.equal(called, 0, 'the update was not asked');
 
   child.letGo();

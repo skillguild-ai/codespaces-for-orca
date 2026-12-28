@@ -2,6 +2,9 @@
 // test. The test, its child processes and every run of the stand-in share them.
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const SQLITE_BUSY = 5;
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 export const sleepSync = (ms) => Atomics.wait(sleeper, 0, 0, ms);
@@ -14,23 +17,23 @@ export function filesIn(folder) {
   const clockFile = at('clock');
   const callsFile = at('calls.jsonl');
 
+  // An exclusive SQLite transaction, as the locks of the core: the operating system lets it go when its holder ends,
+  // however it ends, so a holder that died never holds anybody up. While a living one holds it, this waits.
   function locked(work) {
-    const lock = at('lock');
-    const giveUpAt = realNow() + 20_000;
-    for (;;) {
-      try {
-        fs.mkdirSync(lock);
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        if (realNow() > giveUpAt) throw new Error('gh stand-in: its own lock never came free');
-        sleepSync(2);
-      }
-    }
+    const lock = new DatabaseSync(at('lock.db'), { timeout: 0 });
     try {
+      for (;;) {
+        try {
+          lock.exec('BEGIN EXCLUSIVE');
+          break;
+        } catch (error) {
+          if ((error.errcode & 0xff) !== SQLITE_BUSY) throw error;
+          sleepSync(2);
+        }
+      }
       return work();
     } finally {
-      fs.rmdirSync(lock);
+      lock.close();
     }
   }
 

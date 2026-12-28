@@ -8,7 +8,7 @@ import { openStore } from './store.js';
 
 const POWER = ['on', 'stopping', 'off'];
 
-export function openRecords(dir, now = () => new Date()) {
+export function openRecords(dir, now = () => new Date(), lockClock) {
   const store = openStore(
     dir,
     (record, id) =>
@@ -17,6 +17,7 @@ export function openRecords(dir, now = () => new Date()) {
       String(record.id) === id &&
       POWER.includes(record.power) &&
       (record.settings === undefined || areWhole(record.settings, now())),
+    lockClock,
   );
 
   async function read(id) {

@@ -7,15 +7,23 @@ import { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { test } from './helpers/change-place.js';
 import { addRepository, askGitHub, LISTS, listRepositories, makeNoticePlace, ready, server, sshHost } from './helpers/notice-place.js';
-import { failsWith, MINUTE, startChild } from './helpers/world.js';
+import { failsWith, lockRefused, MINUTE, settledOf, startChild, until } from './helpers/world.js';
 
 /** An error for a person, as `failsWith` checks it, that comes in an entry and not as a rejection. */
 const assertError = (error, says) => failsWith(Promise.reject(error), error?.code).then(({ message }) => assert.match(message, says));
-/** `work` waits for a lock when the look holds it. Gives whether it was done while the look stood still. */
-const doneMeanwhile = (work) => Promise.race([work.then(() => true), pause(2_000, false)]);
+/**
+ * `work` waits for the lock of the record of `one` when the look holds it. Gives whether it was done while the look
+ * stood still: true when it ended, false when it waits for that lock. Called right after `work` began: a lock is
+ * asked for only after a step on the disk.
+ */
+async function doneMeanwhile(t, place, one, work) {
+  const waits = lockRefused(t, path.join(place.world.recordsDir, `${one.id}.lock`));
+  const ended = settledOf(work);
+  await until(() => ended() || waits(), 'it to end, or to wait for the lock of the record');
+  return ended();
+}
 
 /** What Orca answers when the project is not in that folder, or the way to the server is closed. */
 const NO_PROJECT = 'Not a valid git repository, made up';
@@ -378,7 +386,7 @@ describe('new connections', { concurrency: 8 }, () => {
     await place.world.reached('orca repo add', child.done().catch(() => {}));
     const here = place.look();
     // It may go through, or wait for the other: both are right.
-    await doneMeanwhile(here);
+    await doneMeanwhile(t, place, one, here);
     place.world.release('orca repo add');
     const { result, error } = await child.done();
     assert.equal(error, undefined);
@@ -396,7 +404,7 @@ describe('new connections', { concurrency: 8 }, () => {
       const look = place.look();
       await place.world.reached(point, look);
       const removal = place.world.records.remove(one.id);
-      const gone = await doneMeanwhile(removal);
+      const gone = await doneMeanwhile(t, place, one, removal);
       place.world.release(point);
       // When the look held the record, it was there until the end of the look.
       assert.deepEqual(await look, gone ? [] : [ready(one)]);
@@ -412,7 +420,7 @@ describe('new connections', { concurrency: 8 }, () => {
     const look = place.look();
     await place.world.reached('orca repo add', look);
     const change = place.world.records.change(one.id, (now) => ({ ...now, power: 'stopping', note: 'new' }));
-    await doneMeanwhile(change);
+    await doneMeanwhile(t, place, one, change);
     place.world.release('orca repo add');
     await look;
     await change;

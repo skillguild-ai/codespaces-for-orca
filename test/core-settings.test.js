@@ -5,11 +5,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { keeperContent, settingsOf } from '../core/settings.js';
 import { assertTimes } from './helpers/texts.js';
 import {
-  elsewhere, failsWith, FOUR_CORES, gitHubTime, HOUR, machine, madeUpToken, makeWorld, MINUTE, SECOND, START, startChild, TWO_CORES, until, WISH,
+  elsewhere, failsWith, FOUR_CORES, gitHubTime, HOUR, lockRefused, machine, madeUpToken, makeWorld, MINUTE, SECOND, settledOf, START, startChild, TWO_CORES, until,
+  WISH,
 } from './helpers/world.js';
 
 const test = it;
@@ -61,10 +61,10 @@ function assertTellsCost({ code, text }, ...facts) {
 
 /**
  * Asks for a change of one Codespace while somebody else has the lock of its record, and does `work`
- * after GitHub has answered and before the lock is free. The pause gives a change that looks too
- * early the time to do so; one that looks under the lock passes however long it is.
+ * after GitHub has answered and before the lock is free: once the change waits for the lock, or has ended.
+ * A change that looks too early has looked by then; one that looks under the lock passes.
  */
-async function changedBehindTheLock(world, { id, name }, change, work) {
+async function changedBehindTheLock(t, world, { id, name }, change, work) {
   let letGo;
   const free = new Promise((resolve) => (letGo = resolve));
   let holds = false;
@@ -76,11 +76,13 @@ async function changedBehindTheLock(world, { id, name }, change, work) {
     })
     .catch(() => {});
   await until(() => holds, 'the lock');
+  const waits = lockRefused(t, path.join(world.recordsDir, `${id}.lock`));
   const before = world.calls().length;
   const answer = world.core().settings.change(name, change);
   answer.catch(() => {}); // looked at by the test
-  await until(() => world.calls().length > before, 'GitHub to be asked');
-  await pause(300);
+  const ended = settledOf(answer);
+  await until(() => waits() || ended(), 'the change to wait for the lock of the record, or to end');
+  assert.ok(world.calls().length > before, 'GitHub was asked before the lock');
   work();
   letGo();
   await holder;
@@ -291,7 +293,7 @@ describe('settings', { concurrency: 6 }, () => {
     const world = await makeWorld(t);
     const codespace = await madeOn(world);
     const file = recordFile(world, codespace.id);
-    await failsWith(changedBehindTheLock(world, codespace, { programsCount: true }, () => fs.rmSync(file)), 'not-made-here');
+    await failsWith(changedBehindTheLock(t, world, codespace, { programsCount: true }, () => fs.rmSync(file)), 'not-made-here');
     assert.equal(fs.existsSync(file), false);
   });
 
@@ -474,12 +476,12 @@ describe('settings', { concurrency: 6 }, () => {
     const twoHoursLater = () => world.pass(2 * HOUR);
 
     const passed = await failsWith(
-      changedBehindTheLock(world, codespace, { stayOnUntil: after(HOUR), programsCount: true }, twoHoursLater), 'setting-out-of-limits');
+      changedBehindTheLock(t, world, codespace, { stayOnUntil: after(HOUR), programsCount: true }, twoHoursLater), 'setting-out-of-limits');
     assert.deepEqual([passed.setting, passed.limitOf], ['stayOnUntil', 'plugin']);
     assert.equal(fs.readFileSync(recordFile(world, codespace.id), 'utf8'), before, 'nothing was written');
 
     // It is 2 hours after the start. 15 hours after it is too far now, and is not when the lock is free.
-    const { settings, notices } = await changedBehindTheLock(world, codespace, { stayOnUntil: after(15 * HOUR) }, twoHoursLater);
+    const { settings, notices } = await changedBehindTheLock(t, world, codespace, { stayOnUntil: after(15 * HOUR) }, twoHoursLater);
     assert.equal(settings.stayOnUntil, after(15 * HOUR));
     assertTellsCost(notices.find(({ code }) => code === 'costs-more'), amount('1.98')); // 11 hours
   });

@@ -42,10 +42,12 @@ export function createCore({
   sshConfig,
   now = () => new Date(),
   wait = sleep,
+  // The clock by which the locks of the records give up: see takeLock. Only a test gives one.
+  lockClock,
 } = {}) {
   const gh = openGh(command);
   const orca = openOrca(orcaCommand);
-  const records = openRecords(recordsDir, now);
+  const records = openRecords(recordsDir, now, lockClock);
   const plans = openStore(join(recordsDir, 'plans'), (plan, id) => plan?.id === id && typeof plan.status === 'string');
   const copies = openCopies(recordsDir);
   const { forPlan, ...settings } = openSettings({ recordsDir, gh, records, now });
