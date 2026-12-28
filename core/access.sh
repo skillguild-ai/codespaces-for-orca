@@ -20,7 +20,9 @@ main() {
   for tool in git jq timeout; do
     command -v "$tool" >/dev/null || { echo "$tool is not there" >&2 && return 1; }
   done
-  deadline=$((SECONDS + ${ACCESS_SECONDS:-60}))
+  local now
+  read_clock
+  deadline=$((now + ${ACCESS_SECONDS:-60}))
   folder=$(mktemp -d) || return
   trap 'rm -rf -- "${folder:?}"' EXIT
 
@@ -44,12 +46,27 @@ main() {
     {access: 1, read: $read, push: $push, reason: ($reason | text), said: ($said | text)}'
 }
 
+# Sets `now` to the elapsed seconds, or from a test's clock file when CODESPACES_FOR_ORCA_CLOCK is set.
+read_clock() {
+  if [ -n "${CODESPACES_FOR_ORCA_CLOCK:-}" ]; then
+    now=''
+    IFS= read -r now <"$CODESPACES_FOR_ORCA_CLOCK" 2>/dev/null || [ -n "$now" ] || now=0
+    [[ $now =~ ^[0-9]+$ ]] || now=0
+    now=$((10#$now))
+  else
+    now=$SECONDS
+  fi
+}
+
 # Runs a command for at most 25 seconds, and never past the end of the whole look.
 limited() {
-  local seconds=25 left=$((deadline - SECONDS))
+  local seconds=25 now left
+  read_clock
+  left=$((deadline - now))
   ((left >= 1)) || return 124
   ((seconds <= left)) || seconds=$left
-  local start=${EPOCHREALTIME:-$SECONDS} pid code
+  local start=${EPOCHREALTIME:-$now} pid code
+  [ -z "${CODESPACES_FOR_ORCA_CLOCK:-}" ] || start=$now
   # <&0, or bash gives a command in the background /dev/null as its input.
   timeout -k 2 "$seconds" "$@" <&0 &
   pid=$!
@@ -62,11 +79,15 @@ limited() {
   return "$code"
 }
 
-# ran_out <start> <seconds>: whether that many seconds went by since start, a value of EPOCHREALTIME (bash 5,
-# in microseconds) or else of SECONDS (bash 3.2, whole seconds: a 124 or 137 of the command's own in the last
-# second of its time counts as running out).
+# ran_out <start> <seconds>: whether that many seconds went by since start, from the test clock when set,
+# else a value of EPOCHREALTIME (bash 5, in microseconds) or SECONDS (bash 3.2, whole seconds: a 124 or 137
+# of the command's own in the last second of its time counts as running out).
 ran_out() {
-  if [ -n "${EPOCHREALTIME:-}" ]; then
+  if [ -n "${CODESPACES_FOR_ORCA_CLOCK:-}" ]; then
+    local now
+    read_clock
+    ((now - $1 >= $2))
+  elif [ -n "${EPOCHREALTIME:-}" ]; then
     local now=${EPOCHREALTIME//[!0-9]/} began=${1//[!0-9]/}
     ((now - began >= $2 * 1000000))
   else
