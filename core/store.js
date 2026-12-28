@@ -16,7 +16,8 @@ import { redactAll } from './secrets.js';
 const SQLITE_BUSY = 5;
 
 // `isValid(value, key)` says whether what was read, or is to be written, is what belongs there.
-export function openStore(dir, isValid) {
+// `lockClock` is the clock of its locks: see takeLock.
+export function openStore(dir, isValid, lockClock) {
   const path = (key) => join(dir, `${key}.json`);
 
   async function read(key) {
@@ -69,7 +70,7 @@ export function openStore(dir, isValid) {
     let lock;
     try {
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      lock = await takeLock(join(dir, `${key}.lock`), waitMs);
+      lock = await takeLock(join(dir, `${key}.lock`), waitMs, lockClock);
       if (lock) await removeLeftovers(key);
     } catch (error) {
       lock?.close();
@@ -137,14 +138,15 @@ function parseOrUndefined(text) {
   }
 }
 
-// The lock, to be closed; or null when somebody else had it for `waitMs`.
-export async function takeLock(file, waitMs) {
+// The lock, to be closed; or null when somebody else had it for `waitMs`, by the clock `now` (in ms),
+// with `wait` between two tries. A test gives a clock of its own.
+export async function takeLock(file, waitMs, { now = Date.now, wait = sleep } = {}) {
   try {
     closeSync(openSync(file, 'wx', 0o600));
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
   }
-  const until = Date.now() + waitMs;
+  const until = now() + waitMs;
   for (;;) {
     const lock = new DatabaseSync(file, { timeout: 0 });
     try {
@@ -154,7 +156,7 @@ export async function takeLock(file, waitMs) {
       lock.close();
       if ((error.errcode & 0xff) !== SQLITE_BUSY) throw error;
     }
-    if (Date.now() >= until) return null;
-    await sleep(5 + Math.random() * 20);
+    if (now() >= until) return null;
+    await wait(5 + Math.random() * 20);
   }
 }

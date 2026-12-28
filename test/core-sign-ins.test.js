@@ -8,13 +8,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import {
   answerWith, assertNothingPrivate, fakeToken, idOf, LABELS, makeScriptPlace, makeSignInsWorld, PRIVATE, programOf, SCRIPT, TOOLS,
 } from './helpers/sign-ins-place.js';
 import { server, sshHost } from './helpers/notice-place.js';
-import { allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, HOUR, isAlive, MINUTE, until } from './helpers/world.js';
+import { allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, HOUR, isAlive, lockRefused, MINUTE, settledOf, until } from './helpers/world.js';
 import { assertTimes } from './helpers/texts.js';
 
 const test = it;
@@ -40,8 +39,16 @@ function assertSays(text, ...words) {
 function assertNothingDone(place, name) {
   assert.deepEqual([place.creates(), place.launches()], [[], []], name);
 }
-/** `work` waits when another call holds what it needs. Gives it time to do harm, if it would. */
-const meanwhile = (work) => Promise.race([work.then(() => {}, () => {}), pause(2_000)]);
+/**
+ * `work` waits when another call holds what it needs, the lock of the record. Waits until it waits for that lock, or
+ * has ended, as one that does harm would. Called right after `work` began: a lock is asked for only after a step on
+ * the disk.
+ */
+async function meanwhile(t, { world, one }, work) {
+  const waits = lockRefused(t, path.join(world.recordsDir, `${one.id}.lock`));
+  const ended = settledOf(work);
+  await until(() => waits() || ended(), 'it to wait for the lock of the record, or to end');
+}
 /** What came of a call beside another one: a status, or 'refused' with an error for a person. */
 const outcome = (work) => work.then(({ status }) => status, async (error) => {
   await failsWith(Promise.reject(error), error?.code);
@@ -353,7 +360,7 @@ describe('openSignIn: no sign-in too many', { concurrency: 6 }, () => {
       const child = await place.child('openSignIn', 'claude', { ORCA_ENVIRONMENT: 'made-up', ORCA_PAIRING_CODE: 'made-up' });
       await place.world.reached(point, child.done().catch(() => {}));
       const second = outcome(place.open('claude'));
-      await meanwhile(second);
+      await meanwhile(t, place, second);
       place.world.release(point);
       const { result, error } = await child.done();
       assert.equal(error, undefined);
@@ -533,7 +540,7 @@ describe('openSignIn: the terminal', { concurrency: 6 }, () => {
     const first = place.open('claude');
     await world.reached('orca terminal create', first);
     const change = world.records.change(one.id, (record) => ({ ...record, power: 'stopping', note: 'new' }));
-    await meanwhile(change);
+    await meanwhile(t, place, change);
     world.release('orca terminal create');
     assert.equal((await first).status, 'opened');
     await change;
@@ -544,7 +551,7 @@ describe('openSignIn: the terminal', { concurrency: 6 }, () => {
     const second = outcome(place.open('codex'));
     await world.reached('orca terminal create done', second);
     const removal = world.records.remove(one.id);
-    await meanwhile(removal);
+    await meanwhile(t, place, removal);
     world.release('orca terminal create done');
     await Promise.all([second, removal]);
     assert.equal(await place.record(), null);
@@ -665,7 +672,7 @@ describe('tryAgent: once, and only for a tool that is ready', { concurrency: 6 }
     const child = await place.child('tryAgent', 'claude');
     await place.world.reached('orca agent launch', child.done().catch(() => {}));
     const second = outcome(place.tryAgent('claude'));
-    await meanwhile(second);
+    await meanwhile(t, place, second);
     place.world.release('orca agent launch');
     assert.equal((await child.done()).result?.status, 'started');
     assert.ok(['tried-before', 'refused'].includes(await second), await second);

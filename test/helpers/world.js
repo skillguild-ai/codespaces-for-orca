@@ -103,6 +103,49 @@ export async function until(condition, what) {
   }
 }
 
+/** Whether the promise has settled by now, either way: for a wait that also ends when the call ended. */
+export function settledOf(promise) {
+  let settled = false;
+  Promise.resolve(promise).then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  return () => settled;
+}
+
+/**
+ * A clock for the locks of the core (`lockClock` of `takeLock`, `openRecords` and `createCore`): it stands until
+ * the test moves it with `tick`. Its `wait` lets one turn go by, with no timer, so that a lock that comes free in
+ * this process is taken at once, and it counts how often a lock waited. At the end of the test its time is over,
+ * so that no lock waits on after a test that failed.
+ */
+export function makeLockClock(t) {
+  let ms = 0;
+  let waits = 0;
+  atEnd(t, () => {
+    ms = Infinity;
+  });
+  return {
+    now: () => ms,
+    wait: () => {
+      waits += 1;
+      return new Promise((resolve) => setImmediate(resolve));
+    },
+    tick: (by) => {
+      ms += by;
+    },
+    waits: () => waits,
+    /**
+     * Waits until a lock that waits has looked at this clock again since now, or `orElse` holds, such as "the
+     * call ended". Twice: the wait that is under way now may have read the clock before.
+     */
+    triedAgain(orElse = () => false) {
+      const from = waits;
+      return until(() => waits >= from + 2 || orElse(), 'a lock to be tried again on the clock of the test');
+    },
+  };
+}
+
 const lockRefusalWatchers = new Set();
 let originalDatabaseExec = null;
 
@@ -247,7 +290,9 @@ export async function startChild(t, job, options, env = {}) {
     }, `the child says "${key}"`);
   await said('ready');
   const go = (moment = 0) => child.stdin.write(`${moment}\n`);
-  return { go, letGo: go, kill, lines, said, done: async () => (await said('done')).done };
+  // With LOCK_REFUSED, the path of a lock file, in `env`: whether the child asked for that lock while somebody else had it.
+  const lockRefused = () => lines.some((line) => 'lockRefused' in line);
+  return { go, letGo: go, kill, lines, said, lockRefused, done: async () => (await said('done')).done };
 }
 
 /**

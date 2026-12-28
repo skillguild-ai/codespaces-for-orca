@@ -2,10 +2,11 @@
 // node child.js <job> <options as JSON>. It says "ready", waits for a line, then works.
 import { once } from 'node:events';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
 import { writeLauncher } from '../../core/tool-launcher.js';
-import { filesIn } from './github-files.js';
+import { filesIn, sleepSync } from './github-files.js';
 
 // The third argument is the pid of the process that started this one, which the watch must outlive no moment:
 // taken as it was given, not when the watch begins, so that a parent that is gone by then is never taken for it.
@@ -20,6 +21,28 @@ if (process.env.CLOCK_SPEED) {
   Date.now = () => began + (real() - began) * Number(process.env.CLOCK_SPEED);
 }
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+// With LOCK_REFUSED, the path of a lock file: says {"lockRefused":true} once this process asked for that lock while
+// somebody else had it, as lockRefused of world.js sees it in the test process.
+if (process.env.LOCK_REFUSED) {
+  const wanted = () => fs.realpathSync(process.env.LOCK_REFUSED); // there once it was refused
+  const exec = DatabaseSync.prototype.exec;
+  let told = false;
+  DatabaseSync.prototype.exec = function refusedOrNot(...args) {
+    try {
+      return exec.apply(this, args);
+    } catch (error) {
+      let where = null;
+      try {
+        where = this.location();
+      } catch {} // closed already: the error is told as it is
+      if (!told && where !== null && where === wanted()) {
+        told = true;
+        say({ lockRefused: true });
+      }
+      throw error;
+    }
+  };
+}
 /**
  * A hook for a test of the watch: with FIXTURE_WATCH_PAUSE, the path of a FIFO, the watch stops once, in its first
  * round, just after it looked at its parent: it says {"paused":true}, then reads one byte from that FIFO and goes
@@ -175,6 +198,23 @@ const jobs = {
     const core = createCore({ recordsDir, gh, sshConfig, orca, ssh }); // in the real time
     say({ opened: await core.openDesktop(name) });
     await once(process.stdin, 'data');
+  },
+
+  // Counts up in the state of the small GitHub, under its own lock, so many times.
+  countOnGitHub({ github, times }) {
+    const files = filesIn(github);
+    for (let i = 0; i < times; i += 1) files.update((state) => { state.count += 1; });
+    return { counted: times };
+  },
+
+  // Takes the lock of the small GitHub and keeps it until this process is killed, or its parent is gone. It stands
+  // still in there, so it says so on its own, at once.
+  holdOnGitHub({ github }) {
+    filesIn(github).update((state) => {
+      state.count = 'never written';
+      fs.writeSync(1, `${JSON.stringify({ holding: true })}\n`);
+      while (process.ppid === startedBy) sleepSync(20);
+    });
   },
 
   // Takes the lock and keeps it until this process is killed, or told to let go.

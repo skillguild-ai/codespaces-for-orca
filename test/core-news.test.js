@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { makeNoticePlace } from './helpers/notice-place.js';
-import { botOf, MINUTE, RANGER, SECOND, startChild } from './helpers/world.js';
+import { botOf, makeLockClock, MINUTE, RANGER, SECOND, startChild, until } from './helpers/world.js';
 
 const test = it;
 
@@ -380,10 +380,21 @@ describe('the bot is gone', { concurrency: 6 }, () => {
     const holder = await startChild(t, 'hold', { ...news.world.childOptions, id: busy.id });
     holder.go();
     await holder.said('holding');
+    // The locks of the pass wait on a clock that only this test moves.
+    const clock = makeLockClock(t);
+    news.core = news.world.core({ lockClock: clock });
 
-    const pass = news.pass();
-    const inTime = new Promise((resolve) => { setTimeout(resolve, 5_000).unref(); });
-    await Promise.race([pass, inTime]);
+    let settled = false;
+    const pass = news.pass().finally(() => {
+      settled = true;
+    });
+    pass.catch(() => {}); // looked at below
+    await until(() => clock.waits() > 0 || settled, 'the pass to wait for the busy record');
+    assert.ok(!settled, 'the pass waits for the busy record');
+    // Its wait is over, and the lock is still held: the pass goes on to its end, and waits for it no more.
+    clock.tick(1_000);
+    await clock.triedAgain(() => settled);
+    assert.ok(settled, 'the pass ended, though the busy record is still locked');
     assert.deepEqual(news.shown.map((text) => text.includes(one.repository)), [true], 'the other one is told while the first is locked');
     assert.equal((await pass).problems.length, 1);
 
@@ -403,10 +414,23 @@ describe('the bot is gone', { concurrency: 6 }, () => {
     const holder = await startChild(t, 'hold', { ...news.world.childOptions, id: busy.id });
     holder.go();
     await holder.said('holding');
-    const began = performance.now();
-    assert.equal((await news.pass()).problems.length, 1);
-    const seconds = (performance.now() - began) / 1_000;
-    assert.ok(seconds < 5, `about a second, and not ${seconds.toFixed(1)}`);
+    // The locks of the pass wait on a clock that only this test moves.
+    const clock = makeLockClock(t);
+    news.core = news.world.core({ lockClock: clock });
+    let settled = false;
+    const pass = news.pass().finally(() => {
+      settled = true;
+    });
+    pass.catch(() => {}); // looked at below
+    await until(() => clock.waits() > 0 || settled, 'the pass to wait for the busy record');
+    // A second, and not a moment less.
+    clock.tick(999);
+    await clock.triedAgain(() => settled);
+    assert.ok(!settled, 'the pass still waits for the busy record');
+    clock.tick(1);
+    await clock.triedAgain(() => settled);
+    assert.ok(settled, 'the pass gave up on the busy record after a second');
+    assert.equal((await pass).problems.length, 1);
 
     holder.letGo();
     await holder.done();

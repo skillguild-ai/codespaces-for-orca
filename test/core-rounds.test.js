@@ -9,10 +9,10 @@ import { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import { makeOwn, test, YES } from './helpers/change-place.js';
-import { atEnd, failsWith, gitHubTime, HOUR, lockRefused, MINUTE, SECOND, until } from './helpers/world.js';
+import { openStore } from '../core/store.js';
+import { atEnd, failsWith, gitHubTime, HOUR, lockRefused, MINUTE, SECOND, settledOf, until } from './helpers/world.js';
 
 const HOST = 'cs-one';
 const SET_MINUTES = 5; // the shortest time without work that can be set
@@ -657,15 +657,28 @@ part('something happens in the middle of a round', { concurrency: 8 }, () => {
   test('somebody stops it and starts it again while the round looks: what the round saw is old, and it stays on', async (t) => {
     const own = await make(t);
     await own.due();
+    // The locks that a round could hold: of the record, and of the orders, which is taken once so that it is there.
+    const { recordsDir } = own.world;
+    await openStore(path.join(recordsDir, 'orders'), () => false).hold(String(own.id), 0, () => {});
+    /** From now on: whether this process asked for one of them while somebody else had it. */
+    const waitsForALock = () => {
+      const refusals = [`${own.id}.lock`, path.join('orders', `${own.id}.lock`)].map((file) => lockRefused(t, path.join(recordsDir, file)));
+      return () => refusals.some((refused) => refused());
+    };
     let start;
     const status = await own.during('look', async () => {
       // Each to its end, unless it waits for the round.
-      const ended = (call) => Promise.race([Promise.allSettled([call]), pause(10_000, undefined, { ref: false })]);
+      const ended = (call, waits) => {
+        const done = settledOf(call);
+        return until(() => done() || waits(), 'it to end, or to wait for a lock');
+      };
+      const stopWaits = waitsForALock();
       const stop = own.world.core().stop(own.name);
-      await ended(stop);
-      await until(async () => (await own.record()).power !== 'on', 'the stop to be in the record');
+      await ended(stop, stopWaits);
+      await until(async () => stopWaits() || (await own.record()).power !== 'on', 'the stop to be in the record');
+      const startWaits = waitsForALock();
       start = own.world.core().start(own.name);
-      await ended(start);
+      await ended(start, startWaits);
     });
     assert.equal(status, 'asked-meanwhile');
     assert.equal((await start).status, 'on');

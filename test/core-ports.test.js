@@ -8,10 +8,9 @@ import { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { openStore } from '../core/store.js';
 import { makeOwn, test } from './helpers/change-place.js';
-import { atEnd, failsWith, MINUTE, SECOND, until } from './helpers/world.js';
+import { atEnd, failsWith, lockRefused, MINUTE, SECOND, settledOf, until } from './helpers/world.js';
 
 const HOST = 'cs-one';
 const at = (sourcePort, visibility = 'public') => ({ sourcePort, visibility });
@@ -49,6 +48,8 @@ async function make(t, { ports = [], lists = [], changes = {}, record = {}, allo
     ports: () => world.calls().filter(({ kind }) => ['ports', 'port'].includes(kind)).map(({ port }) => port ?? 'list'),
     /** How often GitHub was asked for this Codespace: once before the lock, then right before each call for its ports. */
     questions: () => world.calls().filter(({ path: asked }) => asked === `user/codespaces/${name}`).length,
+    /** The lock of its orders, which a look and a stop take. */
+    ordersLock: path.join(world.recordsDir, 'orders', `${id}.lock`),
     /** Somebody else works on the orders of this Codespace, until the function that this gives is called. */
     async lock() {
       const { promise, resolve } = Promise.withResolvers();
@@ -232,10 +233,13 @@ describe('closePorts', { concurrency: 6 }, () => {
       const own = await make(t, { ports: [at(3000)] });
       own.world.change((state) => { state.looksUntilOff = null; });
       const release = await own.lock();
+      const waits = lockRefused(t, own.ordersLock);
       const look = own.close();
-      await until(() => own.world.calls().length > 0, 'the first question to GitHub');
-      await pause(300); // the time in which one that does not wait would go on
+      const ended = settledOf(look);
+      // It waits for the lock, or it went on: it asked for the ports, or it ended.
+      await until(() => waits() || own.ports().length > 0 || ended(), 'the look to wait for the lock of the orders');
       assert.deepEqual(own.ports(), [], name);
+      assert.ok(own.world.calls().length > 0, 'GitHub was asked before the lock');
       await happen(own);
       release();
       const { status, text } = await look;
@@ -261,24 +265,29 @@ describe('closePorts', { concurrency: 6 }, () => {
     ['the change of a port', { changes: { 3000: { hold: true } } }],
     ['the second list', { lists: [null, { hold: true }] }],
   ]) {
+    // Each gives the stop, and whether it asked for the lock of the orders while the look had it.
     for (const [who, stopIn] of [
-      ['the same process', (own) => own.core.stop(own.name)],
-      ['another process', async (own) => {
-        const child = await own.child('stop', [own.name]);
+      ['the same process', (t, own) => [own.core.stop(own.name), lockRefused(t, own.ordersLock)]],
+      ['another process', async (t, own) => {
+        const child = await own.child('stop', [own.name], { LOCK_REFUSED: own.ordersLock });
         child.go();
-        const { result, error } = await child.done();
-        return result ?? assert.fail(error.message);
+        const stop = child.done().then(({ result, error }) => result ?? assert.fail(error.message));
+        return [stop, child.lockRefused];
       }],
     ]) {
       test(`a stop from ${who} during ${point}: its order goes to GitHub only after the look`, async (t) => {
         const own = await make(t, { ports: [at(3000)], allows: ['port', 'POST'], ...happens });
         own.core = own.world.core();
+        // Taken once, so that the lock of the orders is there to be watched, whether the look takes it or not.
+        await openStore(path.join(own.world.recordsDir, 'orders'), () => false).hold(String(own.id), 0, () => {});
         const look = own.core.closePorts(own.name);
         await own.world.reached('ports', look);
-        const stop = stopIn(own);
+        const [stop, waits] = await stopIn(t, own);
         stop.catch(() => {}); // looked at below
+        const ended = settledOf(stop);
         await until(async () => (await own.record()).order?.want === 'stop', 'the stop to be in the record');
-        await pause(500); // the time in which a stop that does not wait would go out
+        // It waits for the lock, or it went on: to GitHub, or to its end.
+        await until(() => waits() || own.world.stops().length > 0 || ended(), 'the stop to wait for the lock of the orders');
         assert.equal(own.world.stops().length, 0);
         own.world.release('ports');
         assert.equal((await look).status, 'set-back');
@@ -481,9 +490,11 @@ describe('checkPorts', { concurrency: 6 }, () => {
       const own = await makeConnected(t, { ports: [at(3000)] });
       await own.note({ power: 'on', connected: CONNECTED }, own.sibling.id);
       const release = await own.lock(); // so that its look cannot end before
+      const waits = lockRefused(t, own.ordersLock);
       const look = own.world.core().checkPorts({});
-      await until(() => own.world.calls().some(({ path: asked }) => asked === `user/codespaces/${own.name}`), 'the question to GitHub');
-      await pause(300); // now it waits for the lock
+      const ended = settledOf(look);
+      await until(() => waits() || ended(), 'the look to wait for the lock of the orders');
+      assert.ok(own.world.calls().some(({ path: asked }) => asked === `user/codespaces/${own.name}`), 'GitHub was asked before the lock');
       if (name === 'the record') await own.world.records.remove(own.id);
       else own.world.setCodespace(own.name, { _looksLeft: 0 });
       release();
