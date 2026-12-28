@@ -72,6 +72,11 @@ async function ask<T>(name: string, input: object = {}): Promise<T & { error?: T
 let looks = 0;
 let shown = 0; // the look whose answer is shown
 let fence = 0; // a look with a lower number began before a change that the panel made itself
+// The worker takes its time after GitHub's list came, so a look that began later can bring an older moment. Among
+// looks that were under way together, the moment decides; a look that began after the list shown came is taken
+// as it is, also when the clock of this computer was put back meanwhile.
+let shownAt = -Infinity; // the moment of the list shown
+let begunBefore = 0; // the looks with a number up to this one were under way when it came
 /** An answer that is on its way now is from before this change, and must not undo it. */
 function fenceOff() {
   fence = ++looks;
@@ -80,9 +85,14 @@ async function look() {
   const mine = ++looks;
   const answer = await ask<Overview>('overview');
   if (mine < fence || mine < shown) return; // from before a change here, or older than the one shown
+  const at = answer.error ? NaN : Date.parse(answer.at);
+  if (mine <= begunBefore && at < shownAt) return; // under way with the one shown, and it saw an older moment
   shown = mine;
   set(trouble, answer.error ?? null);
-  if (!answer.error) set(overview, answer);
+  if (answer.error) return;
+  shownAt = at;
+  begunBefore = looks;
+  set(overview, answer);
 }
 
 const patch = (name: string, change: Partial<Codespace>) =>

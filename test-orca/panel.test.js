@@ -869,7 +869,7 @@ test('an error shows its three parts, and the last list stays; the next good ans
   assert.ok(buttons().includes('Look again'));
 });
 
-// Issue 15: on a real Codespace each answer took longer than a minute, and the panel said "On for 0 min" for minutes.
+// Issue 15 reported a stuck "On for 0 min". These tests simulate answers that overlap the next look.
 /** An answer as the worker gives it at this moment, with these Codespaces. */
 const answerNow = (codespaces) => ({ at: new Date().toISOString(), pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, others: [], busy: {}, codespaces });
 /** One that was started at NOW. */
@@ -944,6 +944,76 @@ test('an older answer that comes after a newer one does not take its place, and 
     isWell();
     await panel.unmount();
   }
+});
+
+// The worker takes the time of its answer after GitHub's list came, and reads more before it answers: a look that
+// began later can bring an older moment than one that began before it.
+const SINCE = NOW - 56_000; // on for 56 seconds at the first answer, which the worker gives at NOW
+/** An answer of the worker for the moment `ms` after the start of the one Codespace, with these more facts. */
+const answerAt = (ms, more = {}) => ({ ...answerNow([started({ since: new Date(SINCE).toISOString(), ...more })]), at: new Date(SINCE + ms).toISOString() });
+const ON_SINCE = { since: new Date(SINCE).toISOString() };
+
+test('two looks at once: the one that began later but brings an older moment does not take the place of the newer one shown', async () => {
+  const worker = makeWorker([started(ON_SINCE)]);
+  await show(worker);
+  const labels = [labelOf('hello world')];
+  const held = hold(worker, 'overview');
+  const first = await soon(() => press('Look again'));
+  const second = await soon(() => press('Look again'));
+  assert.equal(held.length, 2, 'two looks on their way');
+  await soon(() => held[0].resolve(answerAt(MINUTE + 1)));
+  labels.push(labelOf('hello world'));
+  await soon(() => held[1].resolve(answerAt(MINUTE - 1)));
+  labels.push(labelOf('hello world'));
+  assert.deepEqual(labels, ['On for 0 min of 12 h at most', 'On for 1 min of 12 h at most', 'On for 1 min of 12 h at most']);
+  await first.done;
+  await second.done;
+  await pass(0);
+  isWell();
+});
+
+test('a look that began after the shown answer came is shown, also when its moment is earlier because the clock was put back', async () => {
+  // Once by "Look again" when nothing else is on its way, once by the minute while the older look is still on its way.
+  for (const begin of [() => press('Look again'), null]) {
+    const worker = makeWorker([started(ON_SINCE)]);
+    await show(worker);
+    const held = hold(worker, 'overview');
+    const first = await soon(() => press('Look again'));
+    const second = await soon(() => press('Look again'));
+    await soon(() => held[0].resolve(answerAt(MINUTE + 1)));
+    assert.equal(labelOf('hello world'), 'On for 1 min of 12 h at most');
+    if (begin) await soon(() => held[1].resolve(answerAt(MINUTE - 1)));
+    const later = await soon(begin, begin ? 0 : MINUTE); // begins after the answer of a minute and a bit is shown
+    assert.equal(held.length, 3, 'the third look is on its way');
+    if (!begin) await soon(() => held[1].resolve(answerAt(MINUTE - 1)));
+    await soon(() => held[2].resolve(answerAt(30_000, { title: 'after the clock was put back' })));
+    assert.equal(labelOf('after the clock was put back'), 'On for 0 min of 12 h at most');
+    hasNot(all(), 'hello world');
+    for (const look of held.slice(3)) look.resolve(answerAt(30_000, { title: 'after the clock was put back' }));
+    await first.done;
+    await second.done;
+    await later.done;
+    await pass(0);
+    isWell();
+    await panel.unmount();
+  }
+});
+
+test('two looks at once that bring the same moment: the one that comes last is shown', async () => {
+  const worker = makeWorker([started(ON_SINCE)]);
+  await show(worker);
+  const held = hold(worker, 'overview');
+  const first = await soon(() => press('Look again'));
+  const second = await soon(() => press('Look again'));
+  await soon(() => held[0].resolve(answerAt(MINUTE + 1, { title: 'the first answer' })));
+  cardOf('the first answer');
+  await soon(() => held[1].resolve(answerAt(MINUTE + 1, { title: 'the second answer' })));
+  assert.equal(labelOf('the second answer'), 'On for 1 min of 12 h at most');
+  hasNot(all(), 'the first answer');
+  await first.done;
+  await second.done;
+  await pass(0);
+  isWell();
 });
 
 // ---- Start, stop, open the project
