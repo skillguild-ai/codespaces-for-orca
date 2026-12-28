@@ -161,38 +161,56 @@ test('onStop: a disarmed work does not run at the stop, and its group is left al
   killGroup(arming.group);
 });
 
-// A stop of the run around a test that started such a group, as the limit sends it: before the member said
-// "ready", the member is not armed yet, and only its lifetime pipe ends it; after, its group is armed too.
+// A stop of the run around a test that started such groups, before the member said "ready" and after.
+// - SIGTERM, as the limit sends it: the outer test still does its stop work. Before "ready" the member is not
+//   armed yet, and only its lifetime pipe ends it.
+// - SIGKILL, as the run around this one kills a run it owns: the outer test does no stop work at all, and
+//   only the lifetime pipe ends the fixture's runner and its member.
+// The outer test may still do its stop work after the wrapper has exited: each case waits until the outer
+// group is gone, and only then asks the runner and the member whether they live.
 for (const when of ['before', 'after']) {
-  test(`an interrupt of the outer run ${when} the member of a detached group said ready leaves that member dead`, async (t) => {
-    const pipes = await temporaryFolder(t);
-    const fifo = path.join(pipes, 'member.fifo');
-    const made = await runToEnd('mkfifo', [fifo]);
-    assert.equal(made.status, 0, made.stderr);
-    const member = readFifo(t, fifo);
-    const outer = await start(t, { args: [NESTED], env: { FIXTURE_FIFO: fifo, FIXTURE_HOLD_MEMBER: when === 'before' ? '1' : '0' } });
-    // Before: the member is held before its ready line, and the test in the outer run still waits for it.
-    const marks = await outer.marked(...(when === 'before' ? ['member-holding'] : ['member-holding', 'arms-nested']));
-    const { pid } = marks['member-holding'];
-    const endMember = endsWithTheRun(t, pid, atEnd); // in case this test is stopped itself
-    outer.stop('SIGTERM');
-    const ended = await outer.end();
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    test(`a ${signal} to the outer run ${when} the member of a detached group said ready leaves the fixture's runner and that member dead`, async (t) => {
+      const pipes = await temporaryFolder(t);
+      const fifo = path.join(pipes, 'answers.fifo');
+      const made = await runToEnd('mkfifo', [fifo]);
+      assert.equal(made.status, 0, made.stderr);
+      const answers = readFifo(t, fifo);
+      const outer = await start(t, { args: [NESTED], env: { FIXTURE_FIFO: fifo, FIXTURE_HOLD_MEMBER: when === 'before' ? '1' : '0' } });
+      // Before: the member is held before its ready line, and the test in the outer run still waits for it.
+      const marks = await outer.marked(...(when === 'before' ? ['runner', 'member-holding'] : ['runner', 'member-holding', 'arms-nested']));
+      const runner = marks.runner.pid;
+      const member = marks['member-holding'].pid;
+      // In case this test is stopped itself.
+      const endRunner = endsWithTheRun(t, runner, atEnd);
+      const endMember = endsWithTheRun(t, member, atEnd);
+      outer.stop(signal);
+      const ended = await outer.end({ responsive: true });
 
-    assert.deepEqual({ code: ended.code, signal: ended.signal }, { code: 143, signal: null }, `${ended.stdout}\n${ended.stderr}`);
-    assert.ok(
-      ended.stderr.includes(when === 'before' ? 'still waiting for: arms-on-stop.js to arm its work and its member to be ready, or its end' : 'still waiting for: the stop of arms-nested.js'),
-      `the stop came while the outer test waited where it should\n${ended.stderr}`,
-    );
-    // The outer test process is gone, and with it its end of the lifetime pipe; a member that sees that end,
-    // or that was killed, does not answer, and its named pipe ends.
-    try {
-      process.kill(-pid, 'SIGUSR2');
-    } catch (error) {
-      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
-    }
-    await until(() => member.ended || member.text.includes('alive\n'), 'the member to answer, or its named pipe to end');
-    endMember();
-    assert.ok(!member.text.includes('alive\n'), 'the member did not answer: it ended with the outer test');
-    assert.ok(member.ended, 'the named pipe of the member ended');
-  });
+      if (signal === 'SIGTERM') {
+        assert.deepEqual({ code: ended.code, signal: ended.signal }, { code: 143, signal: null }, `${ended.stdout}\n${ended.stderr}`);
+        assert.ok(
+          ended.stderr.includes(when === 'before' ? 'still waiting for: arms-on-stop.js to arm its work and its member to be ready, or its end' : 'still waiting for: the stop of arms-nested.js'),
+          `the stop came while the outer test waited where it should\n${ended.stderr}`,
+        );
+      } else {
+        assert.deepEqual({ code: ended.code, signal: ended.signal }, { code: null, signal: 'SIGKILL' }, `${ended.stdout}\n${ended.stderr}`);
+      }
+      // The outer group is gone, and with it the outer test's end of the lifetime pipe. A process that sees
+      // that end, or that was killed, does not answer; once both are gone, the named pipe ends.
+      for (const group of [runner, member]) {
+        try {
+          process.kill(-group, 'SIGUSR2');
+        } catch (error) {
+          if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
+        }
+      }
+      await until(() => answers.ended || answers.text.includes('alive\n'), 'the runner or the member to answer, or the named pipe to end');
+      endRunner();
+      endMember();
+      assert.ok(!answers.text.includes('runner alive\n'), "the fixture's runner did not answer: it ended with the outer test");
+      assert.ok(!/^alive$/m.test(answers.text), 'the member did not answer: it ended with the outer test');
+      assert.ok(answers.ended, 'the named pipe ended: no writer is left');
+    });
+  }
 }

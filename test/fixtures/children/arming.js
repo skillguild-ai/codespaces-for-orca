@@ -1,9 +1,9 @@
 // How test/children.test.js, and the fixture arms-nested.js, start arms-on-stop.js: as a run of its own, with
 // its member (group-member.js) in a detached group of its own. Both groups are owned from their start:
 // - the fixture's group is armed to be killed at a stop of this process as soon as it starts;
-// - the member's input is a lifetime pipe that only this process holds. When this process ends, also by a
-//   stop that comes before the member said "ready", the pipe ends and the member ends with it. Once it is
-//   ready, its group is armed to be killed too.
+// - a lifetime pipe that only this process holds is fd 4 of the fixture and the input of its member. When this
+//   process ends, also by a stop that comes before the member said "ready", or by a kill that leaves it no
+//   stop work, the pipe ends and both end with it. Once the member is ready, its group is armed too.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -18,7 +18,8 @@ const ARMS = fileURLToPath(new URL('./arms-on-stop.js', import.meta.url));
  * it says, and a way to ask the member whether it lives.
  */
 export async function startArming(t, mode) {
-  // fd 3: the output of the member. fd 4: its lifetime pipe.
+  // fd 3: the output of the member. fd 4: the lifetime pipe of the fixture and its member. Not the input of
+  // the fixture: node ends the input of a child when that child exits, which would end its member too.
   const runner = spawn(process.execPath, [ARMS, mode], { detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] });
   // Armed at once: a stop of this process kills the fixture's group synchronously, also while the test waits.
   const endRunner = endsWithTheRun(t, runner.pid, atEnd);

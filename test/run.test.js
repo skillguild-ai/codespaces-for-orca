@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { endsWithTheRun, runToEnd } from './helpers/waiting.js';
+import { endsWithTheRun, noted, runToEnd } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
+import { releaseStopWork } from './fixtures/run/hold-stop.js';
 import { fixture, readFifo, start } from './fixtures/run/runs.js';
 
 const NOTES = 'CODESPACES_FOR_ORCA_NOTES';
@@ -238,32 +239,47 @@ if (process.env[INNER]) {
     assertHangTold(ended, 'SIGTERM', waits);
   });
 
-  test('an interrupt of the outer run, while an inner run of its test is blocked, leaves no member of the inner group alive', async (t) => {
-    const pipes = await temporaryFolder(t);
-    const fifo = path.join(pipes, 'member.fifo');
-    const made = await runToEnd('mkfifo', [fifo]);
-    assert.equal(made.status, 0, made.stderr);
-    const member = readFifo(t, fifo);
-    const outer = await start(t, { args: [fixture('nests.js')], env: { FIXTURE_FIFO: fifo } });
-    const { nests } = await outer.marked('nests');
-    const endInner = endsWithTheRun(t, nests.inner, atEnd); // in case this test is stopped itself
-    await until(() => member.text.includes('ready\n') || member.ended, 'the member of the inner group to say that it is ready');
-    assert.ok(member.text.includes('ready\n'), 'the member of the inner group was ready');
-    outer.stop('SIGTERM');
-    const ended = await outer.end();
+  // nests.js cleans its inner group up in its stop work. That work can still run after the wrapper has
+  // exited: the test waits for the outer group to be gone before it asks. "held" holds that work until the
+  // wrapper has exited, and only then lets it go.
+  for (const held of [false, true]) {
+    test(`an interrupt of the outer run, while an inner run of its test is blocked, leaves no member of the inner group alive${held ? ', also when the stop work of the outer test is held until the wrapper has exited' : ''}`, async (t) => {
+      const pipes = await temporaryFolder(t);
+      const fifo = path.join(pipes, 'member.fifo');
+      const hold = path.join(pipes, 'hold.fifo');
+      for (const each of [fifo, hold]) {
+        const made = await runToEnd('mkfifo', [each]);
+        assert.equal(made.status, 0, made.stderr);
+      }
+      const member = readFifo(t, fifo);
+      const outer = await start(t, { args: [fixture('nests.js')], env: { FIXTURE_FIFO: fifo, ...(held ? { FIXTURE_HOLD_STOP: hold } : {}) } });
+      const { nests } = await outer.marked('nests');
+      const endInner = endsWithTheRun(t, nests.inner, atEnd); // in case this test is stopped itself
+      await until(() => member.text.includes('ready\n') || member.ended, 'the member of the inner group to say that it is ready');
+      assert.ok(member.text.includes('ready\n'), 'the member of the inner group was ready');
+      outer.stop('SIGTERM');
+      const afterExit = held
+        ? async () => {
+            await until(() => outer.markOf('stop-held') !== null, 'the stop work of nests.js to be held');
+            await noted(releaseStopWork(hold), 'the held stop work of nests.js to take the release');
+          }
+        : null;
+      const ended = await outer.end({ afterExit, responsive: true });
 
-    assertExit(ended, codeOf('SIGTERM'));
-    assertHangTold(ended, 'SIGTERM', ['the end of node test/run.js blocks-with-member.js']);
-    // The kill of the inner group, if any, came before the outer run ended: a member killed then cannot
-    // answer, and its pipe ends.
-    try {
-      process.kill(-nests.inner, 'SIGUSR2');
-    } catch (error) {
-      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
-    }
-    await until(() => member.ended || member.text.includes('alive\n'), 'the member of the inner group to answer, or its pipe to end');
-    endInner();
-    assert.ok(!member.text.includes('alive\n'), 'no member of the inner group answered: it was killed at the stop');
-    assert.ok(member.ended, 'the pipe of the member ended');
-  });
+      assertExit(ended, codeOf('SIGTERM'));
+      assertHangTold(ended, 'SIGTERM', ['the end of node test/run.js blocks-with-member.js']);
+      // The outer group is gone, so its stop work is done: a member that it killed cannot answer, and its
+      // pipe ends.
+      try {
+        process.kill(-nests.inner, 'SIGUSR2');
+      } catch (error) {
+        if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
+      }
+      await until(() => member.ended || member.text.includes('alive\n'), 'the member of the inner group to answer, or its pipe to end');
+      endInner();
+      assert.ok(!member.text.includes('alive\n'), 'no member of the inner group answered: it was killed at the stop');
+      assert.ok(member.ended, 'the pipe of the member ended');
+      if (held) assert.ok(outer.markOf('stop-released'), 'the held stop work went on once it was let go');
+    });
+  }
 }

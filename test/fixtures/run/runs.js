@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { endsWithTheRun, noted } from '../../helpers/waiting.js';
+import { endsWithTheRun, groupEnds, noted } from '../../helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from '../../helpers/world.js';
 
 export const REPO = fileURLToPath(new URL('../../..', import.meta.url));
@@ -54,9 +54,17 @@ export async function start(t, { args = [], direct = false, shell = null, output
   const closed = fds ? exited : once(run, 'close');
   const what = shell !== null ? `sh -c ${shell}` : `${direct ? 'node --test' : 'node test/run.js'} ${args.map((arg) => path.basename(arg)).join(' ')}`;
 
-  /** Waits for the end, then kills what is left of the group, and gives the exit and the whole output. */
-  async function end() {
+  /**
+   * Waits for the end, then kills what is left of the group, and gives the exit and the whole output.
+   * `afterExit` runs once the wrapper has exited, before anything is killed. With `responsive`, the processes
+   * of the group may still do their stop work after the wrapper has exited: so this waits until the group is
+   * gone, and the kill then finds nothing. Without it, what is left is killed at once: a fixture that blocks
+   * on purpose never ends by itself.
+   */
+  async function end({ afterExit = null, responsive = false } = {}) {
     await noted(exited, `the end of ${what}`);
+    if (afterExit) await afterExit();
+    if (responsive) await groupEnds(run.pid, `the group of ${what} to be gone, after its stop work`);
     endGroup(); // kills what is left, and takes the arm back
     await noted(closed, `the output of ${what} to close`);
     const stdout = files ? fs.readFileSync(files.out, 'utf8') : Buffer.concat(chunks.out).toString('utf8');
