@@ -274,14 +274,14 @@ async function holdsOpen(pid, fifo) {
     try {
       fds = fs.readdirSync(`/proc/${pid}/fd`);
     } catch (error) {
-      if (error.code === 'ENOENT') return false; // it is gone
+      if (error.code === 'ENOENT' || error.code === 'EACCES') return false; // it is gone, or exiting (Linux then gives EACCES)
       throw error;
     }
     return fds.some((fd) => {
       try {
         return fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === real;
       } catch (error) {
-        if (error.code === 'ENOENT') return false; // closed just now
+        if (error.code === 'ENOENT' || error.code === 'EACCES') return false; // closed just now, or the process is exiting
         throw error;
       }
     });
