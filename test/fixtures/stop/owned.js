@@ -4,6 +4,8 @@
 // - ssh: a look over ssh held with holdLook (the ssh script of world.js);
 // - watch: the watching child of child.js, started by startChild;
 // - connection-watch: the watching child of connection-child.js, started by child('watch') of connection-place.js.
+// A watch with +stopped is stopped (SIGSTOP) after "ready", and its go line is written while it is stopped; with
+// +paused it stands at the pause of FIXTURE_WATCH_PAUSE, just after it looked at its parent.
 // The mark <mode>.json gives the pid of this test process (`pid`), the pid of the process that stands (`holder`),
 // and the files with which a test asks it whether it still stands (`ping`, answered by `pong`). Then this process
 // stays, until it is stopped or killed.
@@ -15,6 +17,7 @@ import { makePlace as makeConnectionPlace } from '../../helpers/connection-place
 import { makeNewsPlace } from '../../helpers/news-place.js';
 import { makeNoticePlace } from '../../helpers/notice-place.js';
 import { makeWorld, RANGER, startChild, until } from '../../helpers/world.js';
+import { onStop } from '../../helpers/waiting.js';
 import { mark } from '../run/mark.js';
 import { endsWithItsOwner } from './owner.js';
 
@@ -75,24 +78,39 @@ test(`owned.js: a process that stands, ${how}`, async (t) => {
     mark(how, { holder: theHeld(), ping: inGitHub(place.world, 'ping-look'), pong: inGitHub(place.world, 'pong-look') });
     return stays();
   }
-  if (how === 'watch') {
-    const world = await makeWorld(t);
-    const watcher = await startChild(t, 'watch', { ...world.childOptions, file: path.join(world.recordsDir, 'nothing.json') });
-    watcher.go();
-    await watcher.said('watching');
-    mark(how, { holder: childWith('child.js watch'), ping: inGitHub(world, 'ping-watch'), pong: inGitHub(world, 'pong-watch') });
+  const [kind, schedule] = how.split('+');
+  if (kind === 'watch' || kind === 'connection-watch') {
+    let watcher;
+    let ping;
+    let pong;
+    if (kind === 'watch') {
+      const world = await makeWorld(t);
+      const child = await startChild(t, 'watch', { ...world.childOptions, file: path.join(world.recordsDir, 'nothing.json') });
+      watcher = { go: child.go, says: child.said, holder: childWith('child.js watch') };
+      [ping, pong] = [inGitHub(world, 'ping-watch'), inGitHub(world, 'pong-watch')];
+    } else {
+      const place = await makeConnectionPlace(t);
+      const ending = path.join(place.root, 'ending');
+      fs.writeFileSync(ending, '');
+      const stop = path.join(place.root, 'stop');
+      const child = await place.child('watch', { file: place.sshConfig, ending, stop });
+      watcher = { go: child.go, says: child.hears, holder: childWith('connection-child.js watch') };
+      [ping, pong] = [`${stop}.ping`, `${stop}.pong`];
+    }
+    const { holder } = watcher;
+    if (schedule === 'stopped') {
+      // Stopped after "ready", with its go line waiting for it in the pipe. A stop of this run sends SIGTERM to
+      // it too, which a stopped process gets only once it goes on: so it goes on, and ends.
+      process.kill(holder, 'SIGSTOP');
+      onStop(() => process.kill(holder, 'SIGCONT'));
+      watcher.go();
+    } else {
+      watcher.go();
+      // paused: FIXTURE_WATCH_PAUSE names a FIFO whose only writer the enclosing test holds (helpers/child.js).
+      await watcher.says(schedule === 'paused' ? 'paused' : 'watching');
+    }
+    mark(how, { holder, ping, pong });
     return stays();
   }
-  if (how === 'connection-watch') {
-    const place = await makeConnectionPlace(t);
-    const ending = path.join(place.root, 'ending');
-    fs.writeFileSync(ending, '');
-    const stop = path.join(place.root, 'stop');
-    const reader = await place.child('watch', { file: place.sshConfig, ending, stop });
-    reader.go();
-    await reader.hears('watching');
-    mark(how, { holder: childWith('connection-child.js watch'), ping: `${stop}.ping`, pong: `${stop}.pong` });
-    return stays();
-  }
-  throw new Error(`FIXTURE_OWNED is gh, orca, ssh, watch or connection-watch, not ${how}`);
+  throw new Error(`FIXTURE_OWNED is gh, orca, ssh, watch or connection-watch, the last two with +stopped or +paused, not ${how}`);
 });

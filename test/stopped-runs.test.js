@@ -304,6 +304,50 @@ for (const [how, what] of [
   });
 }
 
+const ENDS_AT_EOF = fixture('ends-at-eof.js');
+
+for (const [kind, what] of [['watch', 'the watching child of child.js'], ['connection-watch', 'the watching child of connection-child.js']]) {
+  // Its parent dies while it is stopped, before it began to watch: once it goes on, its parent is another one.
+  test(`${kind}: stopped after "ready", with its go line waiting, and let go on once its parent is gone, ${what} answers no ping`, async (t) => {
+    const run = await startRun(t, 'owned.js', { FIXTURE_OWNED: `${kind}+stopped` });
+    const { pid, holder, ping, pong } = await run.marked(`${kind}+stopped`);
+    const endHolder = endsAlone(t, holder);
+    // A stopped process ends nothing by itself: this one kills it once this test process is gone, also killed hard.
+    const keeper = spawn(process.execPath, [ENDS_AT_EOF, String(holder)], { stdio: ['pipe', 'ignore', 'ignore'] });
+    atEnd(t, () => keeper.stdin.end());
+    await killAlone(pid, 'the test process of owned.js');
+    fs.writeFileSync(ping, '');
+    process.kill(holder, 'SIGCONT');
+    await until(() => fs.existsSync(pong) || !isThere(holder), `${what} ${holder} to answer, or to end`);
+    const stands = fs.existsSync(pong);
+    endHolder();
+    await run.end({ blocked: true });
+    assert.ok(!stands, `${what} ${holder} answered, though the test process ${pid}, its parent, was gone before it went on`);
+  });
+
+  // Its parent dies while it stands at the pause, just after it looked at its parent; then comes the ping, and then
+  // it goes on.
+  test(`${kind}: paused just after it looked at its parent, which then dies, ${what} answers no ping that came after`, async (t) => {
+    const folder = await temporaryFolder(t);
+    const pause = path.join(folder, 'pause');
+    await promisify(execFile)('mkfifo', [pause]);
+    // The only writer, before the watch opens its end: the read there ends at a byte, or at EOF once this process is gone.
+    const writer = fs.openSync(pause, 'r+');
+    atEnd(t, () => fs.closeSync(writer));
+    const run = await startRun(t, 'owned.js', { FIXTURE_OWNED: `${kind}+paused`, FIXTURE_WATCH_PAUSE: pause });
+    const { pid, holder, ping, pong } = await run.marked(`${kind}+paused`);
+    const endHolder = endsAlone(t, holder);
+    await killAlone(pid, 'the test process of owned.js');
+    fs.writeFileSync(ping, '');
+    fs.writeSync(writer, 'x');
+    await until(() => fs.existsSync(pong) || !isThere(holder), `${what} ${holder} to answer, or to end`);
+    const stands = fs.existsSync(pong);
+    endHolder();
+    await run.end({ blocked: true });
+    assert.ok(!stands, `${what} ${holder} answered a ping that came after its parent ${pid} was gone`);
+  });
+}
+
 test('check: once the test process that runs core/check.sh is killed alone, the member of the script\'s group ends by itself, and answers no SIGUSR2', async (t) => {
   const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: 'check' });
   const member = await run.marked('check');
