@@ -103,6 +103,8 @@ const jobs = {
     // With no deadline: the test ends this process with it.
     for (let over = false; !over; ) {
       over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
+      // A test asks whether it still watches. Only while it watches: one that has stopped never says yes.
+      if (!over && files.marked('ping-watch')) files.mark('pong-watch');
       for (let i = 0; i < 50; i += 1) {
         let power;
         try {

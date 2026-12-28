@@ -29,6 +29,8 @@ const jobs = {
     say({ watching: true });
     // With no deadline: the test ends this process with it.
     while (!fs.existsSync(stop)) {
+      // A test asks whether it still watches (<stop>.ping). Only while it watches: one that has stopped never says yes.
+      if (fs.existsSync(`${stop}.ping`) && !fs.existsSync(stop)) fs.writeFileSync(`${stop}.pong`, '');
       for (let i = 0; i < 20; i += 1) {
         let bytes;
         try {

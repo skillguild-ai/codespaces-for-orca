@@ -340,7 +340,11 @@ if mv ${inGitHub('hold-look')} ${inGitHub('held-look')} 2>/dev/null; then
     printf '%s\n' '["a call of ssh held at \\"look\\" until the test lets it go"]' > "$held.new" && mv "$held.new" "$held"
   fi
   : > ${inGitHub('reached-look')}
-  until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do sleep 0.02; done
+  until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do
+    # A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if [ -e ${inGitHub('ping-look')} ] && ! { [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; }; then : > ${inGitHub('pong-look')}; fi
+    sleep 0.02
+  done
   if [ -n "$held" ]; then
     if [ -e ${inGitHub('stopped')} ]; then mv "$held" "$CODESPACES_FOR_ORCA_NOTES/kept-$$.json" 2>/dev/null; else rm -f "$held"; fi
   fi

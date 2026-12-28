@@ -52,10 +52,13 @@ function holdAt(point) {
   files.mark(`reached-${point}`);
   // With no deadline: the test's processes end with it.
   let isTold = false;
-  while (!files.marked(`release-${point}`) && !files.marked('over')) {
+  const isLetGo = () => files.marked(`release-${point}`) || files.marked('over');
+  while (!isLetGo()) {
     // Once: it looked for the release, did not find it, and now waits (world.holding).
     if (!isTold) files.mark(`holding-${point}`);
     isTold = true;
+    // A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if (files.marked(`ping-${point}`) && !isLetGo()) files.mark(`pong-${point}`);
     sleepSync(5);
   }
   leave();
