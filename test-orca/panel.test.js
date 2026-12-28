@@ -869,6 +869,83 @@ test('an error shows its three parts, and the last list stays; the next good ans
   assert.ok(buttons().includes('Look again'));
 });
 
+// Issue 15: on a real Codespace each answer took longer than a minute, and the panel said "On for 0 min" for minutes.
+/** An answer as the worker gives it at this moment, with these Codespaces. */
+const answerNow = (codespaces) => ({ at: new Date().toISOString(), pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, others: [], busy: {}, codespaces });
+/** One that was started at NOW. */
+const started = (more = {}) => on({ since: new Date(NOW).toISOString(), endsAt: new Date(NOW + 12 * HOUR).toISOString(), ...more });
+const labelOf = (title) => bars(title).map(([label]) => label).join(' | ');
+
+test('each answer takes longer than a minute: the bar goes on all the same, because each answer that is newer than the one shown is shown', async () => {
+  const worker = makeWorker([started()]);
+  await show(worker);
+  assert.equal(labelOf('hello world'), 'On for 0 min of 12 h at most');
+  const looks = [];
+  worker.answers = { overview: () => { looks.push({ ...Promise.withResolvers(), asked: Date.now(), isOpen: true }); return looks.at(-1).promise; } };
+  await soon(null, 10_000); // so that a minute of the panel and a minute of the test do not end at the same moment
+  const seen = [];
+  for (let minute = 1; minute <= 8; minute += 1) {
+    await soon(null, MINUTE); // meanwhile the minute of the panel began the next look
+    // Each look that has waited longer than a minute gets its answer now, the oldest first.
+    for (const look of looks.filter(({ isOpen, asked }) => isOpen && asked <= Date.now() - MINUTE)) {
+      look.isOpen = false;
+      await soon(() => look.resolve(answerNow([started()])));
+    }
+    seen.push(labelOf('hello world'));
+  }
+  // At the first minute no answer has waited a minute yet; from the second on, each one has, and comes after the next look began.
+  assert.deepEqual(seen, ['On for 0 min of 12 h at most', ...[2, 3, 4, 5, 6, 7, 8].map((minute) => `On for ${minute} min of 12 h at most`)]);
+  for (const look of looks.filter(({ isOpen }) => isOpen)) look.resolve(answerNow([started()]));
+  await pass(0);
+  isWell();
+});
+
+test('an answer that comes after a later look has begun is shown, when it is newer than the one shown; the later one is shown after it', async () => {
+  const worker = makeWorker([on()]);
+  await show(worker);
+  const held = hold(worker, 'overview');
+  const looking = await soon(() => press('Look again'));
+  await soon(null, MINUTE); // the minute of the panel begins the next look
+  assert.equal(held.length, 2, 'the minute began a look while the first one was on its way');
+  await soon(() => held[0].resolve(answerNow([on({ title: 'the first answer' })])));
+  cardOf('the first answer');
+  hasNot(all(), 'hello world');
+  await soon(null, 5_000);
+  await soon(() => held[1].resolve(answerNow([on({ title: 'the second answer' })])));
+  await looking.done;
+  await pass(0);
+  cardOf('the second answer');
+  hasNot(all(), 'the first answer');
+  isWell();
+});
+
+test('an older answer that comes after a newer one does not take its place, and neither does an older error', async () => {
+  for (const older of [
+    (look, first) => look.resolve(first),
+    (look) => look.resolve({ error: ERROR }),
+    (look) => look.reject(hostError('timeout', 'made up: no answer')),
+  ]) {
+    const since = new Date().toISOString(); // the clock goes on from one round to the next
+    const worker = makeWorker([started({ since })]);
+    await show(worker);
+    const held = hold(worker, 'overview');
+    await soon(null, MINUTE); // look 1, by the minute
+    const first = answerNow([started({ since, title: 'the older answer' })]); // as it would have been, a minute after the start
+    await soon(null, MINUTE); // look 2, by the next minute
+    await soon(() => held[1].resolve(answerNow([started({ since, title: 'the newer answer' })])));
+    assert.equal(labelOf('the newer answer'), 'On for 2 min of 12 h at most');
+    const shown = all();
+    await soon(() => older(held[0], first));
+    assert.equal(all(), shown, 'the older one changed nothing');
+    hasNot(all(), 'the older answer', ERROR.what);
+    for (const look of held.slice(2)) look.resolve(answerNow([started({ since, title: 'the newer answer' })]));
+    await pass(0);
+    assert.equal(labelOf('the newer answer'), 'On for 2 min of 12 h at most');
+    isWell();
+    await panel.unmount();
+  }
+});
+
 // ---- Start, stop, open the project
 
 test('start, stop and open: a click goes to the worker once, and until its end there is a line instead of the buttons', async () => {
@@ -906,6 +983,30 @@ test('an answer that was on its way before the click does not bring the buttons 
   late.resolve(before);
   await Promise.all([looking, clicked]);
   assert.deepEqual([worker.count('act'), buttons('hello world')], [1, []]);
+});
+
+test('an answer that was on its way before the end of the click does not take back what its end showed', async () => {
+  const worker = makeWorker([on()]);
+  await show(worker);
+  await press('Stop');
+  const held = hold(worker, 'overview');
+  const before = answerNow([on()]);
+  before.busy = { 'hello-x5v7wq9r': 'stop' }; // what was true when it was asked: the stop was under way
+  const looking = await soon(() => press('Look again'));
+  await soon(null, 5_000);
+  const ended = await soon(() => worker.acted({ what: 'stop', error: ERROR }));
+  const isShown = () => {
+    has(cardOf('hello world').text, ...Object.values(ERROR));
+    assert.deepEqual(buttons('hello world'), ['Open project', 'Stop', 'Open desktop', 'Show password']);
+  };
+  isShown();
+  await soon(() => held[0].resolve(before));
+  isShown();
+  worker.answers = {};
+  for (const look of held.slice(1)) look.resolve(answerNow(worker.codespaces.map((one) => ({ ...one, outcome: worker.outcomes[one.name] ?? null }))));
+  await Promise.all([looking.done, ended.done]);
+  isShown();
+  isWell();
 });
 
 test('a click that the worker does not take leaves no card without its buttons', async () => {
