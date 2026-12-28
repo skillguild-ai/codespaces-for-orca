@@ -28,13 +28,42 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-/** Each test process's notes: an array of texts in <pid>.json. */
+/** Whether the process with this pid still runs. */
+function lives(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM'; // it runs, as another user
+  }
+}
+
+/**
+ * Each test process's notes: an array of texts in <pid>.json. A held stand-in's note, held-<pid>.json, counts only
+ * while that process lives: one killed while it stood holds nothing any more. One that the stop let go renames its
+ * note to kept-<pid>.json first, which counts. That rename can come while this reads, so both names are tried.
+ */
 function stillWaitingFor() {
-  const lines = [];
-  for (const name of fs.readdirSync(notes).filter((each) => each.endsWith('.json')).sort()) {
+  const read = (name) => {
     try {
-      for (const text of JSON.parse(fs.readFileSync(path.join(notes, name), 'utf8'))) lines.push(`still waiting for: ${text}`);
-    } catch {} // not readable: its process removed it just then, when its waits had ended
+      return JSON.parse(fs.readFileSync(path.join(notes, name), 'utf8'));
+    } catch {
+      return null; // not there: its process removed or renamed it just then
+    }
+  };
+  const lines = [];
+  const seen = new Set();
+  for (const name of fs.readdirSync(notes).filter((each) => each.endsWith('.json')).sort()) {
+    const stand = /^(held|kept)-(\d+)\.json$/.exec(name);
+    let texts;
+    if (!stand) texts = read(name);
+    else if (!seen.has(stand[2])) {
+      seen.add(stand[2]);
+      // kept first: once it is there, the held one is gone for good.
+      texts = read(`kept-${stand[2]}.json`) ?? (lives(Number(stand[2])) ? read(`held-${stand[2]}.json`) : null);
+      texts ??= read(`kept-${stand[2]}.json`); // renamed while this read
+    }
+    for (const text of texts ?? []) lines.push(`still waiting for: ${text}`);
   }
   return lines;
 }

@@ -173,7 +173,11 @@ function startServer(t, place, session) {
   clock.searchParams.set('folder', path.join(world.root, 'small github'));
   const child = spawn(process.execPath, ['--import', clock.href, SERVER], {
     cwd: world.root,
-    env: { HOME: place.home, PATH: place.PATH, TMPDIR: os.tmpdir(), ...(session && { ORCA_AGENT_SESSION_ID: session }) },
+    // The notes folder of test/run.js too: a held stand-in of a call of the server notes its hold there.
+    env: {
+      HOME: place.home, PATH: place.PATH, TMPDIR: os.tmpdir(), ...(session && { ORCA_AGENT_SESSION_ID: session }),
+      ...(process.env.CODESPACES_FOR_ORCA_NOTES && { CODESPACES_FOR_ORCA_NOTES: process.env.CODESPACES_FOR_ORCA_NOTES }),
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let errors = '';

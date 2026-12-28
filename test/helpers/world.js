@@ -341,7 +341,9 @@ if mv ${inGitHub('hold-look')} ${inGitHub('held-look')} 2>/dev/null; then
   fi
   : > ${inGitHub('reached-look')}
   until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do sleep 0.02; done
-  [ -z "$held" ] || [ -e ${inGitHub('stopped')} ] || rm -f "$held"
+  if [ -n "$held" ]; then
+    if [ -e ${inGitHub('stopped')} ]; then mv "$held" "$CODESPACES_FOR_ORCA_NOTES/kept-$$.json" 2>/dev/null; else rm -f "$held"; fi
+  fi
 fi
 cat '${forLook('says')}' || exit 255
 `, { mode: 0o755 });

@@ -85,9 +85,11 @@ export function filesIn(folder) {
     marked: (name) => fs.existsSync(at(name)),
     /**
      * For a stand-in that stands at a hold: puts `what` into the notes folder of the run (test/run.js,
-     * helpers/waiting.js) as a note of this process, so that a stop of the run names the hold, whoever waits
-     * for it. Gives `leave`, which takes the note away again, except after a stop (the mark `stopped`): then
-     * the stop let the stand-in go, and the note must still be told. The test ends what is left (world.js).
+     * helpers/waiting.js) as a note of this process, held-<pid>.json, so that a stop of the run names the hold,
+     * whoever waits for it. run.js tells it only while this process lives: one that is killed while it stands
+     * is told no more. Gives `leave`, which takes the note away again, except after a stop (the mark
+     * `stopped`): then the stop let the stand-in go, and its note becomes kept-<pid>.json, which is told
+     * though the process is gone. The test ends what is left (world.js).
      */
     noteHeld(what) {
       const notes = process.env.CODESPACES_FOR_ORCA_NOTES;
@@ -101,7 +103,10 @@ export function filesIn(folder) {
         return () => {}; // the folder is gone: the run has ended
       }
       return () => {
-        if (!fs.existsSync(at('stopped'))) fs.rmSync(file, { force: true });
+        try {
+          if (fs.existsSync(at('stopped'))) fs.renameSync(file, path.join(notes, `kept-${process.pid}.json`));
+          else fs.rmSync(file, { force: true });
+        } catch {} // the folder is gone: the run has ended
       };
     },
     /** The notes that stand-ins left, such as one that was killed while it stood: gone at the end of the test. */
