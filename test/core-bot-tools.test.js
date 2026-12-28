@@ -243,7 +243,7 @@ describe('the tools of a bot, when the script that starts them is missing', () =
         fs.rmSync(launcher);
         assert.deepEqual(await core[method](RANGER.id), expected, what);
         assert.deepEqual(namedIn(launcher), { program: node, server: SERVER }, what);
-        assertAnswers(launcher, home);
+        await assertAnswers(launcher, home);
       }
     }
   });
@@ -255,7 +255,7 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     addNode();
     assert.deepEqual(await core.giveTools(RANGER.id), { hasTools: true, isOwn: true });
     assert.equal(ownOf(RANGER)[0].detail, launcher);
-    assertAnswers(launcher, home);
+    await assertAnswers(launcher, home);
     assert.deepEqual(await core.botTools(RANGER.id), { hasTools: true, isOwn: true });
   });
 
@@ -273,7 +273,7 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     assert.deepEqual(answer, { hasTools: false, isOwn: false });
     assert.ok(hanging.started().length > 0, 'it was tried');
     assert.equal(namedIn(launcher)?.program, node);
-    assertAnswers(launcher, home);
+    await assertAnswers(launcher, home);
     await until(() => hanging.alive().length === 0, 'the end of the program that was passed over');
   });
 
@@ -307,7 +307,7 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     assert.deepEqual(answers, [{ hasTools: false, isOwn: false }, { hasTools: true, isOwn: true }]);
     assert.deepEqual(starts.map((count) => count()), [1, 1], 'how often each was started');
     assert.equal(namedIn(launcher)?.program, good);
-    assertAnswers(launcher, home);
+    await assertAnswers(launcher, home);
   });
 
   test('the folder of the script cannot be written: the trouble names the script and the reason, and no file of a moment; giving is refused with the same and asks Orca for no change', async (t) => {
@@ -329,7 +329,7 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     fs.chmodSync(launcher, 0o600);
     assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false });
     assert.equal((fs.statSync(launcher).mode & 0o777).toString(8), '700');
-    assertAnswers(launcher, home);
+    await assertAnswers(launcher, home);
   });
 
   test('a script whose program and server lie in a folder with a line break in its name works: the look leaves it as it is', async (t) => {

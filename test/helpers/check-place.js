@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
-import { noted } from './waiting.js';
-import { isAlive, temporaryFolder } from './world.js';
+import { endsWithTheRun, noted } from './waiting.js';
+import { atEnd, isAlive, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
 export const SCRIPT = fileURLToPath(new URL('../../core/check.sh', import.meta.url));
@@ -198,11 +198,8 @@ esac`);
         cwd: root,
         detached: true,
       });
-      const end = () => {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {} // it is gone
-      };
+      // Its group ends with the test, or with a stop of the run, even when the close never comes.
+      const end = endsWithTheRun(t, child.pid, atEnd);
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));

@@ -13,7 +13,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { everyFile, makePlace } from './check-place.js';
-import { noted } from './waiting.js';
+import { endsWithTheRun, noted } from './waiting.js';
 import { atEnd, isAlive, until } from './world.js';
 
 export const SCRIPT = fileURLToPath(new URL('../../core/access.sh', import.meta.url));
@@ -131,7 +131,7 @@ exec ${quoted(real)} "$@"
       for (const file of [commands, repos, pushed]) fs.rmSync(file, { force: true });
       const [homeBefore, thereBefore] = [everyFile(home), contentOf(place.github)];
       const child = spawn('/bin/bash', ['-s'], { env: { ...place.env, ...env }, cwd: at(), detached: true });
-      const end = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+      const end = endsWithTheRun(t, child.pid, atEnd); // also when the close never comes
       let [stdout, stderr] = ['', ''];
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
       child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));

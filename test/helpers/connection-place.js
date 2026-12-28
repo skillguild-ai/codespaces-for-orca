@@ -10,6 +10,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
+import { note } from './waiting.js';
 import { isAlive, temporaryFolder, until } from './world.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
@@ -233,6 +234,8 @@ export async function makePlace(t, { odd = '' } = {}) {
       const closed = new Promise((resolve) => child.once('close', resolve)).then(() => (gone = true));
       readline.createInterface({ input: child.stdout }).on('line', (line) => said.push(JSON.parse(line)));
       child.stdin.on('error', () => {});
+      // What this child waits for by itself, beside the "done" that the test may wait for.
+      if (job === 'watch') closed.then(note(`the watching child, which reads ${options.file} until the test makes ${options.stop}`));
       cleanups.push(async () => {
         child.kill('SIGKILL');
         await closed;

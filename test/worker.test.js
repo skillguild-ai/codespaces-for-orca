@@ -10,14 +10,14 @@
 // Issue 65: a start renews an older copy of bin/connect.sh in the records folder once, under the lock of the connection.
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { trackChildren } from './helpers/children.js';
 import { programRuns, realPause, stopTimers, untilAtRest } from './helpers/clock.js';
 import { addRepository, LISTS, makeNoticePlace } from './helpers/notice-place.js';
-import { note } from './helpers/waiting.js';
+import { note, runToEnd } from './helpers/waiting.js';
 import { assertAnswers, BAD, lockFolder, makeOrca, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram } from './helpers/tool-programs.js';
 import { atEnd, lockRefused, RANGER, temporaryFolder, until } from './helpers/world.js';
 import { takeLock } from '../core/store.js';
@@ -94,6 +94,8 @@ async function start({ platform, stored = {}, answers = {}, before = () => {}, m
   process.on('unhandledRejection', onUnhandled);
   Object.defineProperty(process, 'platform', { ...realPlatform, value: platform });
   let isWell = false;
+  let failure;
+  const children = trackChildren();
   try {
     let rejectedWith = null;
     const starting = (async () => activate(orca))().catch((error) => {
@@ -113,13 +115,30 @@ async function start({ platform, stored = {}, answers = {}, before = () => {}, m
     for (let turn = 0; turn < 5; turn += 1) await nextTurn();
     isWell = true;
     return result;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     worker.deactivate?.();
     Object.defineProperty(process, 'platform', realPlatform);
     // What is at work by then goes on to its end. The next test has the same home folder and the same PATH.
-    // After a failure that one is what the test tells, at once: what it left at work may never end, and
-    // the wait has no deadline (helpers/waiting.js).
+    // After a failure the programs that the start began are ended, so that its work ends too and the
+    // failure stays the one that the test tells. A stop while this waits names that failure.
     if (isWell) await untilAtRest();
+    else {
+      const first = String(failure?.message ?? failure).split('\n')[0];
+      const done = note(`the work that a failed start left, ended before the next test (it failed with: ${first})`);
+      let reaping = null;
+      try {
+        await untilAtRest(() => {
+          reaping ??= children.reap().finally(() => (reaping = null));
+        });
+        await reaping;
+      } finally {
+        done();
+      }
+    }
+    children.stop();
     process.off('unhandledRejection', onUnhandled);
   }
 }
@@ -566,8 +585,7 @@ test('launcher: after activate it is in the home folder, and runs the server bes
     const { execPath, argv, env } = process;
     writeFileSync(${JSON.stringify(report)}, JSON.stringify([execPath, argv.slice(1), env.ELECTRON_RUN_AS_NODE]));
   `);
-  const { status, stdout, stderr } = spawnSync(launcher, [], {
-    input: '', encoding: 'utf8',
+  const { status, stdout, stderr } = await runToEnd(launcher, [], {
     env: { HOME, PATH: '/usr/bin:/bin', NODE_OPTIONS: `--import=${pathToFileURL(probe)}` },
   });
   assert.deepEqual([status, stdout], [0, ''], stderr);
@@ -643,7 +661,7 @@ for (const [layout, platform] of [['mac', 'darwin'], ['linux', 'linux']]) {
     assert.deepEqual([rejectedWith, unhandled], [null, []]);
     const { program } = namedIn(LAUNCHER);
     assert.ok(orca.programs.includes(program), `Orca's own program, and not ${program}`);
-    assertAnswers(LAUNCHER, join(folder, 'home'));
+    await assertAnswers(LAUNCHER, join(folder, 'home'));
     assert.deepEqual(orca.opened(), [], 'Orca was never opened as an app');
   });
 }
@@ -659,7 +677,7 @@ for (const kind of [null, ...BAD]) {
     pretendBun(t);
     await start({ platform: 'darwin', meanwhile: () => until(isOurs, 'the script') });
     assert.equal(namedIn(LAUNCHER).program, second);
-    assertAnswers(LAUNCHER, join(folder, 'home'));
+    await assertAnswers(LAUNCHER, join(folder, 'home'));
   });
 }
 

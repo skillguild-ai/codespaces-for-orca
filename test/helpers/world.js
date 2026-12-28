@@ -227,6 +227,11 @@ export async function startChild(t, job, options, env = {}) {
   });
   readline.createInterface({ input: child.stdout }).on('line', (line) => lines.push(JSON.parse(line)));
   child.stdin.on('error', () => {}); // it may be dead already
+  // What this child waits for by itself, beside the "done" that the test may wait for.
+  if (job === 'watch') {
+    const done = note(`the watching child, which reads ${options.file} until the test marks "watched-enough"`);
+    gone.then(done);
+  }
   const kill = async () => {
     child.kill('SIGKILL');
     await gone;
@@ -335,8 +340,17 @@ cat '${forLook('says')}' || exit 255
 
   const calls = () => files.lines().filter((line) => line.event === 'call');
 
+  // What the test holds: a call of gh that stands at a point until the test lets it go. Each one is a
+  // note, so that a stop of a run that hangs there names the point.
+  const held = new Map();
+  const letGo = (point) => {
+    held.get(point)?.();
+    held.delete(point);
+  };
+
   atEnd(t, async () => {
     files.mark('over');
+    for (const point of [...held.keys()]) letGo(point);
     // A call whose caller was killed may still run. One that was killed itself says no "end".
     await until(() => {
       const lines = files.lines();
@@ -457,11 +471,17 @@ cat '${forLook('says')}' || exit 255
         assert.ok(!settled, `it ended before gh was asked to ${point}`);
         return false;
       }, `gh to be asked to ${point}`);
+      if (!held.has(point) && !files.marked(`release-${point}`)) {
+        held.set(point, note(`a call of gh held at "${point}" until the test lets it go`));
+      }
     },
     mark: files.mark,
     unmark: files.unmark,
     letClockRun: files.letClockRun,
-    release: (point) => files.mark(`release-${point}`),
+    release: (point) => {
+      files.mark(`release-${point}`);
+      letGo(point);
+    },
 
     async plan(wish = {}) {
       const plan = await world

@@ -4,10 +4,10 @@
 // Orca loads `panel.check.ts` first, in the process in which the worker then runs: so does the last part here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runToEnd } from './helpers/waiting.js';
 import { temporaryFolder } from './helpers/world.js';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
@@ -53,8 +53,8 @@ case "$2" in
 ${STEPS.map((step) => `${step}) ${during[step] ?? ':'} ;;`).join('\n')}
 *) echo "an unknown step" >&2; exit 9 ;;
 esac`);
-  const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(repository, 'scripts', 'check-orca.js')], {
-    cwd: repository, encoding: 'utf8', env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
+  const { status, stdout, stderr } = await runToEnd(process.execPath, [path.join(repository, 'scripts', 'check-orca.js')], {
+    cwd: repository, env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
   });
   const lines = (name) => (fs.existsSync(at(name)) ? fs.readFileSync(at(name), 'utf8').split('\n').filter(Boolean) : []);
   // Whatever happened in the steps, these hold.
@@ -135,8 +135,8 @@ test('panel.check.ts, loaded by hand without the script: the worker gets an empt
   fs.writeFileSync(at('bin/gh'), `#!/bin/sh\necho "gh $*" >> ${quoted(at('reached'))}\n`, { mode: 0o755 });
   fs.copyFileSync(path.join(repository, 'panel.check.ts'), at('plugin/panel.check.ts'));
   const [node, script] = asOrcaLoadsIt(at('plugin'));
-  const { status, stdout, stderr } = spawnSync(node, [script], {
-    cwd: at('plugin'), encoding: 'utf8', env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
+  const { status, stdout, stderr } = await runToEnd(node, [script], {
+    cwd: at('plugin'), env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
   });
   assert.equal(status, 0, stderr);
   const { after, homedir, inHome } = loaded(stdout);

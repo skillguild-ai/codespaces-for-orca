@@ -1,10 +1,10 @@
 // Issue 53: what the tests of the start script of the tools share. Programs that can run the tool server and
 // some that cannot, in made-up layouts of Orca and on a made-up PATH, and a start of the script as a bot's chat does it.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runToEnd } from './waiting.js';
 import { atEnd, until } from './world.js';
 
 /** The server of this copy of the plugin. */
@@ -108,13 +108,16 @@ export function lockFolder(t, folder) {
   fs.chmodSync(folder, 0o500);
 }
 
-/** Runs the script with an empty home folder, as a bot's chat does, and has the answer of the tool server to `initialize`. */
-export function assertAnswers(script, home) {
+/**
+ * Runs the script with an empty home folder, as a bot's chat does, and has the answer of the tool server to
+ * `initialize`. Its input is closed after the question, so a server that works answers and ends.
+ */
+export async function assertAnswers(script, home) {
   fs.mkdirSync(home, { recursive: true });
   const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'a test', version: '1' } };
-  const { status, stdout, stderr } = spawnSync(script, [], {
+  const { status, stdout, stderr } = await runToEnd(script, [], {
     input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params })}\n`,
-    encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' },
+    env: { HOME: home, PATH: '/usr/bin:/bin' },
   });
   assert.equal(status, 0, stderr);
   assert.equal(JSON.parse(stdout).result?.serverInfo?.name, 'codespaces', stdout);

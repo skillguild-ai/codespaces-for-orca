@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { everyFile, makePlace } from './check-place.js';
 import { makeNoticePlace } from './notice-place.js';
-import { noted } from './waiting.js';
+import { endsWithTheRun, noted } from './waiting.js';
 import { allBytesIn, assertNothingOf, atEnd, isAlive, startChild, until } from './world.js';
 
 export const SCRIPT = fileURLToPath(new URL('../../core/sign-ins.sh', import.meta.url));
@@ -179,7 +179,7 @@ esac`);
     async raw({ env = {}, path: PATHS = PATH } = {}) {
       fs.writeFileSync(log, '');
       const child = spawn('/bin/bash', ['-s'], { env: { ...place.env, PATH: PATHS, ...env }, cwd: at(), detached: true });
-      const end = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+      const end = endsWithTheRun(t, child.pid, atEnd); // also when the close never comes
       let [stdout, stderr] = ['', ''];
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
       child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
