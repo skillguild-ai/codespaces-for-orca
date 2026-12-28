@@ -15,7 +15,7 @@ import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
 import { codespaceJson, filesIn, gitHubTime, passTime, stopNow } from './github-files.js';
 import { assertTimes } from './texts.js';
-import { note } from './waiting.js';
+import { note, onStop } from './waiting.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 
@@ -348,7 +348,12 @@ cat '${forLook('says')}' || exit 255
     held.delete(point);
   };
 
+  // A stop of the run never reaches the end of the test: a held call of gh, which runs apart from this
+  // process group, is let go then too.
+  const disarmStop = onStop(() => files.mark('over'));
+
   atEnd(t, async () => {
+    disarmStop();
     files.mark('over');
     for (const point of [...held.keys()]) letGo(point);
     // A call whose caller was killed may still run. One that was killed itself says no "end".

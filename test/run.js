@@ -38,7 +38,14 @@ function stillWaitingFor() {
 }
 
 function end(code) {
-  fs.rmSync(notes, { recursive: true, force: true });
+  // At a stop the runner can end before its test processes: one may still write its notes file while the folder
+  // goes, which makes a removal fail with ENOTEMPTY. It is tried again; what is written after that finds no
+  // folder, and waiting.js lets it be. A folder that stays is told, and never changes the exit code.
+  try {
+    fs.rmSync(notes, { recursive: true, force: true, maxRetries: 20 });
+  } catch (error) {
+    process.stderr.write(`run.js: the notes folder ${notes} could not be removed: ${error.message}\n`);
+  }
   process.exit(code);
 }
 
