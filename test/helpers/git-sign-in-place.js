@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { watchOwnSleep } from './own-sleep.js';
 import { noted } from './waiting.js';
 import { temporaryFolder } from './world.js';
 
@@ -101,15 +102,16 @@ export function putCurl(bin, said) {
   return { gitHub, asked: () => lines(path.join(said, 'asked')).map((line) => JSON.parse(line)) };
 }
 
-/** Runs a program with this input to its end. Gives { code, out, err }. */
-export async function runWith(command, args, { input = '', ...options }) {
-  const child = spawn(command, args, { ...options, stdio: 'pipe' });
+/** Runs a program with this input to its end. Gives { code, out, err }. `run(spawn)` starts it, if given (own-sleep.js). */
+export async function runWith(command, args, { input = '', run = (start) => ({ child: start(), ended() {} }), ...options }) {
+  const { child, ended } = run(() => spawn(command, args, { ...options, stdio: 'pipe' }));
   const said = { out: '', err: '' };
   child.stdout.setEncoding('utf8').on('data', (text) => (said.out += text));
   child.stderr.setEncoding('utf8').on('data', (text) => (said.err += text));
   child.stdin.on('error', () => {}); // nobody has to read it
   child.stdin.end(input);
   const [code] = await noted(once(child, 'close'), `the end of ${[command, ...args].join(' ')}`);
+  ended();
   return { code, ...said };
 }
 
@@ -128,12 +130,15 @@ export async function makeSignInPlace(t) {
   const { gitHub, asked } = putCurl(at('bin'), at('said'));
   const file = at('env-secrets');
   const base = { PATH: `${at('bin')}:${SYSTEM}`, HOME: at('home'), TMPDIR: at('tmp'), ORCA_TEMPLATE_SECRETS: file };
+  // A sleep of the helper itself is noted, and does not hold it up (own-sleep.js). No stand-in here hangs on purpose.
+  const ownSleep = watchOwnSleep(at('bin'), at('pids'), await temporaryFolder(t));
 
   /** Runs the helper with this word, or these. Gives { code, out, err, answer, questions, tokens }: the last two are what GitHub was asked, and with which token. */
   const helper = async (word, input, env) => {
     assert.ok(fs.existsSync(HELPER), 'template/image/git-sign-in.sh is there');
     const before = asked().length;
-    const ended = await runWith('bash', [HELPER, ...[word].flat()], { cwd: root, env: { ...base, ...env }, input });
+    const ended = await runWith('bash', [HELPER, ...[word].flat()], { cwd: root, env: { ...base, ...env }, input, run: ownSleep.run });
+    ownSleep.assertNone('template/image/git-sign-in.sh');
     const now = asked().slice(before);
     return { ...ended, answer: answerIn(ended.out), questions: now.map((each) => each.what), tokens: now.map((each) => each.token), asked: now };
   };

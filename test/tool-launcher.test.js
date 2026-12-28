@@ -4,12 +4,13 @@
 // command means is found out by a real shell, in which `orca` is a program of the test.
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { toolCommands, writeLauncher } from '../core/tool-launcher.js';
-import { noted } from './helpers/waiting.js';
+import { realPause } from './helpers/clock.js';
+import { note, noted } from './helpers/waiting.js';
 import { atEnd, startChild, temporaryFolder } from './helpers/world.js';
 
 const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
@@ -34,6 +35,13 @@ function start(t, file, args = [], env = {}) {
     await ended.catch(() => {});
   });
   return { child, ended };
+}
+
+/** The processes whose parent is `pid`, as ps lists them at this moment: [{ pid, command }]. */
+async function childrenOf(pid) {
+  const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid=,command=']);
+  return stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .filter(([, , parent]) => Number(parent) === pid).map(([, own, , command]) => ({ pid: Number(own), command }));
 }
 
 function run(t, file, { args, env, input = '' } = {}) {
@@ -95,7 +103,20 @@ test('the program takes the place of the script: it has its process, and gets it
   `);
   const file = await write({ ...place, program: process.execPath });
   const { child, ended } = start(t, file);
-  await Promise.race([once(child.stdout, 'data'), ended]);
+  // The script has only commands of the shell before its exec, so it never has a child of its own. One that it
+  // has, such as a sleeper, shows up in the process tree before the server says a word: then it is named.
+  let [said, over, children] = [false, false, []];
+  child.stdout.once('data', () => (said = true));
+  ended.then(() => (over = true), () => (over = true));
+  const done = note(`the first word of the server, the end of ${file}, or a program that the script starts`);
+  try {
+    while (!said && !over && (children = await childrenOf(child.pid)).length === 0) await realPause(20);
+  } finally {
+    done();
+  }
+  if (!over) children = await childrenOf(child.pid); // the server, in the place of the script: no child either
+  for (const { pid } of children) process.kill(pid, 'SIGKILL'); // ended here, as it outlives the script
+  assert.deepEqual(children.map(({ command }) => command), [], 'the script ran a program before the server took its place');
   child.kill('SIGTERM');
   const { code, signal, stdout } = await ended;
   assert.deepEqual([code, signal, stdout], [9, null, `${child.pid}\ntold to end`]);

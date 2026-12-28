@@ -72,7 +72,7 @@ async function startRawServer(t) {
         return false;
       }, `answer to ${method}`);
       const answer = answers()[before];
-      assert.equal(answer.id, id);
+      assert.equal(answer.id, id, `the answer to ${method} has the id of its request`);
       return answer;
     },
   };

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
+import { watchOwnSleep } from './own-sleep.js';
 import { endsWithTheRun, noted } from './waiting.js';
 import { atEnd, isAlive, temporaryFolder } from './world.js';
 
@@ -59,6 +60,8 @@ export async function makePlace(t) {
 
   // What hangs in a test is ended with it, also when the script left it running.
   const pids = at('pids');
+  // A sleep of the script itself is noted, and does not hold it up (own-sleep.js).
+  const ownSleep = watchOwnSleep(bin, pids, await temporaryFolder(t));
   const hanging = () => (fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').split('\n').filter(Boolean).map(Number) : []);
   let hung = [];
   t.after(() => hung.filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
@@ -193,11 +196,11 @@ esac`);
     async look({ folders = [work], seconds = 40, env: more = {} } = {}) {
       const startedAt = Date.now();
       // A session of its own: no terminal to ask in, and the group can be ended as a whole.
-      const child = spawn('bash', ['-s', ...(folders.length > 0 ? ['--', ...folders] : [])], {
+      const { child, ended } = ownSleep.run(() => spawn('bash', ['-s', ...(folders.length > 0 ? ['--', ...folders] : [])], {
         env: { ...env, CHECK_SECONDS: String(seconds), ...more },
         cwd: root,
         detached: true,
-      });
+      }));
       // Its group ends with the test, or with a stop of the run, even when the close never comes.
       const end = endsWithTheRun(t, child.pid, atEnd);
       let stdout = '';
@@ -208,7 +211,9 @@ esac`);
       child.stdin.end(fs.readFileSync(SCRIPT));
       const code = await noted(new Promise((resolve, reject) => child.once('error', reject).once('close', resolve)), 'the end of core/check.sh');
       end();
+      ended();
       hung = hanging();
+      ownSleep.assertNone('core/check.sh');
       assert.ok(!fs.existsSync(at('orca', 'refused')), 'orca was asked only for its agents and its bots');
 
       const said = `\nstandard output: ${stdout.slice(-2000)}\nstandard error: ${stderr.slice(-2000)}`;

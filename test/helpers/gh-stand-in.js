@@ -62,7 +62,13 @@ function refuse(why) {
 /** Stands still at a named point until the test lets it go on (or is over), with no deadline: the test's processes end with it. */
 function hold(point) {
   github.mark(`reached-${point}`);
-  while (!github.marked(`release-${point}`) && !github.marked('over')) sleepSync(5);
+  let isTold = false;
+  while (!github.marked(`release-${point}`) && !github.marked('over')) {
+    // Once: it looked for the release, did not find it, and now waits (world.holding).
+    if (!isTold) github.mark(`holding-${point}`);
+    isTold = true;
+    sleepSync(5);
+  }
 }
 
 /** Stands still when a test set `holdAt` to this point, the first time that a call comes there. */

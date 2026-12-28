@@ -326,7 +326,7 @@ test('the end of the input: what was asked is still answered, then the program e
   server.send(initialize(1, VERSIONS[0]));
   server.send(call(2, 'codespaces_look', {}));
   assert.deepEqual(await server.ends(), { code: 0, signal: null });
-  assert.deepEqual(server.answers().map(({ id }) => id).sort(), [1, 2]);
+  assert.deepEqual(server.answers().map(({ id }) => id).sort(), [1, 2], 'both requests have their answer before the end');
   assert.ok(server.answers().every(({ result }) => result), `results, not errors: ${JSON.stringify(server.answers())}`);
 
   const unused = await startServer(t);

@@ -589,7 +589,8 @@ test('launcher: after activate it is in the home folder, and runs the server bes
     env: { HOME, PATH: '/usr/bin:/bin', NODE_OPTIONS: `--import=${pathToFileURL(probe)}` },
   });
   assert.deepEqual([status, stdout], [0, ''], stderr);
-  assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), [process.execPath, [fileURLToPath(new URL('../bin/server.js', import.meta.url))], '1']);
+  assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), [process.execPath, [fileURLToPath(new URL('../bin/server.js', import.meta.url))], '1'],
+    'the program of the worker runs the server, with ELECTRON_RUN_AS_NODE');
 });
 
 test('launcher: when it cannot be written, activate logs that and goes through, and the watch still adds the project', async (t) => {
@@ -703,7 +704,7 @@ test('launcher: in Bun with no program that can run the server, activate goes th
       writeProgram(node, 'node');
       clock.tick(60_000);
       await untilStill(clock, isOurs, 'the script, now that there is a program');
-      assert.equal(namedIn(LAUNCHER).program, node);
+      assert.equal(namedIn(LAUNCHER).program, node, 'the script names the program that is there now');
     },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
@@ -908,15 +909,22 @@ test('connection script: with no Codespace at all, a start renews a copy from an
   await noPrograms(t);
   writeCopy(OLDER);
   stopTimers(t);
+  // No program can be found and the timers stand still: the start has nothing to run. One that it starts all the
+  // same, such as a sleeper, would keep this process from being at rest; here it is named, and then ended.
+  const children = trackChildren(t);
+  atEnd(t, () => children.reap());
+  const noChild = () => assert.deepEqual(children.started(), [], 'the start ran no program');
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
     async meanwhile() {
+      noChild();
       // The timers stand still, so after the start nothing else comes that could renew it: no watch, no news.
-      await untilAtRest();
+      await untilAtRest(noChild);
       assert.ok(copyIsNew(), 'the copy is the same as bin/connect.sh once the start is at rest');
     },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
+  assert.deepEqual([children.started(), children.alive()], [[], []], 'nothing was started by the start or its end, and nothing is left');
   assert.ok(readFileSync(COPY).equals(SCRIPT), 'the copy is bin/connect.sh, byte for byte');
   assert.equal((statSync(COPY).mode & 0o777).toString(8), '700');
 });
@@ -946,6 +954,7 @@ test('connection script: the start renews the old copy only under the lock of th
   const lock = await takeLock(CONNECTION_LOCK, 0);
   atEnd(t, () => { if (lock.isOpen) lock.close(); });
   const asked = lockRefused(t, CONNECTION_LOCK);
+  const { ino, mtimeMs } = statSync(COPY);
   const clock = stopTimers(t);
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
@@ -953,8 +962,12 @@ test('connection script: the start renews the old copy only under the lock of th
     async before() {
       // A renewal that does not ask for the lock ends this wait too, and the next line fails.
       await whileStill(() => asked() || copyIsNew(), 'the worker to ask for the lock of the connection');
-      await realPause(300); // time in which a renewal that does not wait for the lock would be done
+      // Refused, the worker waits for its next try on the timers, which stand still. Once nothing is under way,
+      // a write that does not wait for the lock is done, and one that waits has not begun.
+      await untilAtRest();
       assert.ok(readFileSync(COPY).equals(OLDER), 'the old copy stays while somebody else has the lock');
+      const now = statSync(COPY);
+      assert.deepEqual([now.ino, now.mtimeMs], [ino, mtimeMs], 'nothing was written to the copy before the lock is free');
       lock.close();
       clock.tick(25); // the longest pause between two tries for a lock (core/store.js)
     },

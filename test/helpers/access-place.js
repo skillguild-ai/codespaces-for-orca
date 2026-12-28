@@ -13,8 +13,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { everyFile, makePlace } from './check-place.js';
+import { watchOwnSleep } from './own-sleep.js';
 import { endsWithTheRun, noted } from './waiting.js';
-import { atEnd, isAlive, until } from './world.js';
+import { atEnd, isAlive, temporaryFolder, until } from './world.js';
 
 export const SCRIPT = fileURLToPath(new URL('../../core/access.sh', import.meta.url));
 export const REPOSITORY = 'octo-person/other';
@@ -36,6 +37,8 @@ export async function makeAccessPlace(t) {
   const [tools, instead, commands, repos, pushed, system] = [at('tools'), at('instead'), at('git commands'), at('git repositories'), at('git pushes'), at('settings of the system')];
   for (const folder of [tools, instead, at('helpers')]) fs.mkdirSync(folder);
   atEnd(t, () => hanging().filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+  // A sleep of the script itself is noted, and does not hold it up (own-sleep.js).
+  const ownSleep = watchOwnSleep(tools, at('pids'), await temporaryFolder(t));
 
   const real = [...process.env.PATH.split(':'), '/usr/bin'].map((folder) => path.join(folder, 'git')).find((file) => fs.existsSync(file));
   // Like the real git it can read its input to the end: a script that comes on standard input and does
@@ -130,7 +133,7 @@ exec ${quoted(real)} "$@"
       assert.ok(fs.existsSync(SCRIPT), 'the script core/access.sh is missing');
       for (const file of [commands, repos, pushed]) fs.rmSync(file, { force: true });
       const [homeBefore, thereBefore] = [everyFile(home), contentOf(place.github)];
-      const child = spawn('/bin/bash', ['-s'], { env: { ...place.env, ...env }, cwd: at(), detached: true });
+      const { child, ended } = ownSleep.run(() => spawn('/bin/bash', ['-s'], { env: { ...place.env, ...env }, cwd: at(), detached: true }));
       const end = endsWithTheRun(t, child.pid, atEnd); // also when the close never comes
       let [stdout, stderr] = ['', ''];
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
@@ -138,6 +141,8 @@ exec ${quoted(real)} "$@"
       child.stdin.on('error', () => {});
       child.stdin.end(`ACCESS_SECONDS=${seconds}\nACCESS_REPOSITORY=${quoted(REPOSITORY)}\n${fs.readFileSync(SCRIPT, 'utf8')}`);
       const code = await noted(new Promise((resolve, reject) => child.once('error', reject).once('close', resolve)), 'the end of core/access.sh');
+      ended();
+      ownSleep.assertNone('core/access.sh');
       await until(() => !hanging().some(isAlive), 'no program to be left running');
       end();
 

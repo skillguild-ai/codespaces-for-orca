@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { blockingProbe } from './helpers/blocking.js';
 import { runToEnd } from './helpers/waiting.js';
 import { temporaryFolder } from './helpers/world.js';
 
@@ -53,9 +54,17 @@ case "$2" in
 ${STEPS.map((step) => `${step}) ${during[step] ?? ':'} ;;`).join('\n')}
 *) echo "an unknown step" >&2; exit 9 ;;
 esac`);
+  // The script runs each step with spawnSync, and blocks while it lasts: the probe tells, from outside it, which
+  // step began and which one ended, and refuses any other call that would block it (helpers/blocking.js).
+  const probe = blockingProbe(at('probe'), { named: [at('bin/orca')] });
   const { status, stdout, stderr } = await runToEnd(process.execPath, [path.join(repository, 'scripts', 'check-orca.js')], {
-    cwd: repository, env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
+    cwd: repository, env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin`, ...probe.env },
   });
+  probe.assertNone('scripts/check-orca.js');
+  const calls = probe.events().map(({ event, what }) => `${event} ${what}`);
+  const began = calls.filter((call) => call.startsWith('start ')).map((call) => call.slice('start '.length));
+  assert.deepEqual(calls, began.flatMap((what) => [`start ${what}`, `end ${what}`]), 'each step that began ended before the next one began');
+  assert.ok(began.every((what) => what.startsWith(`spawnSync ${at('bin/orca')} plugin `)), `only the steps of orca were run and waited for: ${began.join('; ')}`);
   const lines = (name) => (fs.existsSync(at(name)) ? fs.readFileSync(at(name), 'utf8').split('\n').filter(Boolean) : []);
   // Whatever happened in the steps, these hold.
   assert.deepEqual(fs.readdirSync(at('home'), { recursive: true }), ['mine'], 'the home folder of the caller is as it was');

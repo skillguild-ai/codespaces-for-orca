@@ -475,6 +475,22 @@ cat '${forLook('says')}' || exit 255
         held.set(point, note(`a call of gh held at "${point}" until the test lets it go`));
       }
     },
+    /**
+     * After `reached`: waits until the call of gh that stands at this point has looked for its release and waits for
+     * it. A call that ends first, though it should stand still there, fails the test. Only the gh stand-in says it.
+     */
+    async holding(point, caller) {
+      let settled = false;
+      Promise.resolve(caller).then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      await until(() => {
+        if (files.marked(`holding-${point}`)) return true;
+        assert.ok(!settled, `the call ended while gh was to stand still at ${point}`);
+        return false;
+      }, `gh to stand still at ${point} until the test lets it go`);
+    },
     mark: files.mark,
     unmark: files.unmark,
     letClockRun: files.letClockRun,
