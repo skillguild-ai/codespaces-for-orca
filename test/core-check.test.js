@@ -640,12 +640,28 @@ describe('check: with the real script', { concurrency: 2 }, () => {
 
   test('the script ends before the time limit of the connection, so that a part that hangs does not cost the rest', async (t) => {
     const { own, place, bash, assertTold } = await withPlace(t);
-    place.orca({ agents: { sh: place.HANG }, bots: { sh: place.HANG } });
+    const h = place.hang();
+    place.orca({ agents: { sh: h.sh }, bots: { sh: h.sh } });
 
-    // 20 seconds less than 28 are 8 for the script.
-    const answer = await own.check(bash, { timeoutMs: 28_000 });
+    // 20 seconds less than 28 are 8 for the script (share = 1).
+    const running = own.check(bash, { timeoutMs: 28_000 });
+    for (const [i, [firstWord, secondWord]] of [['worktree', 'ps'], ['agent', 'list'], ['bot', 'list']].entries()) {
+      const call = await place.timeout.waitForCall(
+        (c) => c.argv.includes(firstWord) && c.argv.includes(secondWord),
+        `orca ${firstWord} ${secondWord}`,
+        { while: running },
+      );
+      assert.equal(call.duration, 1, `${firstWord} ${secondWord} gets share = 8 / 5 = 1`);
+      assert.equal(call.grace, 2, `${firstWord} ${secondWord}: timeout uses -k 2`);
+      await h.waitReady(i + 1, { while: running });
+      await place.timeout.expire(call);
+    }
 
-    await until(() => !place.hanging().some(isAlive), 'both to be ended');
+    const answer = await running;
+
+    await h.assertEnded('hanging orca');
+    const findCall = place.timeout.calls().find((c) => c.argv[0] === 'find');
+    assert.equal(findCall?.duration, 5, 'find is clamped to the remaining 5s after three 1s orca timeouts');
     assertTold(answer);
     assert.deepEqual([answer.look.answer.agents, answer.look.answer.bots], [null, null]);
   });

@@ -571,16 +571,29 @@ describe('the script: remotes, and what cannot be compared', { concurrency: 6 },
     await place.git(repo, 'remote', 'set-url', 'origin', 'ssh://git@github.com/o/r.git');
     const good = await place.clone(address, place.at('workspaces', 'b good'));
     await place.branch(good, 'other');
-    place.ssh(place.HANG);
+    const h = place.hang();
+    place.ssh(h.sh);
 
-    const { answer, ms } = await place.look({ seconds: 10 });
+    const gitDir = path.join(repo, '.git');
+    const running = place.look({ seconds: 10 });
+    const call = await place.timeout.waitForCall(
+      (c) => c.argv.includes('ls-remote') && c.argv.includes(gitDir),
+      'ls-remote on the hanging repo',
+      { while: running },
+    );
+    assert.equal(call.duration, 2, 'ls-remote gets share = 10 / 5 = 2');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
+    await h.waitReady(1, { while: running });
+    await place.timeout.expire(call);
 
-    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    const { answer } = await running;
+
     const repository = assertNotKnown(answer, repo, 'timed-out');
     assert.deepEqual(repository.branches, [{ name: 'topic', commits: 1, checkedOut: false }]);
     assertOnlyThere(repositoryAt(answer, good), { branches: [{ name: 'other', commits: 1, checkedOut: false }] });
-    assert.ok(place.hanging().length > 0, 'it was started');
-    await until(() => !place.hanging().some(isAlive), 'the hanging program to be ended');
+    await h.assertEnded('hanging ssh');
+    const afterCall = place.timeout.calls().find((c) => c.id > call.id && c.argv.includes('for-each-ref') && c.argv.includes(gitDir));
+    assert.equal(afterCall?.duration, 8, 'remaining budget is clamped to 8s after the 2s ls-remote timeout');
   });
 
   test('no time left: every repository that was not compared is named, none is missing', async (t) => {
@@ -592,17 +605,41 @@ describe('the script: remotes, and what cannot be compared', { concurrency: 6 },
       await place.git(repo, 'remote', 'set-url', 'origin', 'ssh://git@github.com/o/r.git');
       repos.push(repo);
     }
-    place.ssh(place.HANG);
+    const h = place.hang();
+    place.ssh(h.sh);
 
-    const { answer, ms } = await place.look({ seconds: 6 });
+    const running = place.look({ seconds: 6 });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+    const expired = new Set();
+    const lsRemoteCalls = [];
+    while (!settled) {
+      const next = await until(() => {
+        const call = place.timeout.calls().find((c) => c.argv.includes('ls-remote') && !expired.has(c.id));
+        if (call) return call;
+        return settled ? 'done' : null;
+      }, 'next ls-remote call or end of core/check.sh');
+      if (next === 'done') break;
+      expired.add(next.id);
+      lsRemoteCalls.push(next);
+      assert.equal(next.duration, 1, 'ls-remote gets share = 6 / 5 = 1');
+      assert.equal(next.grace, 2, 'timeout uses -k 2');
+      await h.waitReady(lsRemoteCalls.length, { while: running });
+      await place.timeout.expire(next);
+    }
 
-    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    const { answer } = await running;
+
+    const findCall = place.timeout.calls().find((c) => c.argv[0] === 'find');
+    assert.equal(findCall?.duration, 6, 'find is clamped to the 6s script budget');
+    assert.equal(lsRemoteCalls.length, 6, 'left < 1 cuts off the remaining repos once the 6s budget runs out');
     for (const repo of repos) {
       const repository = answer.repositories?.find((each) => each.path === repo);
       assert.notEqual(repository?.known, true, `${repo} is not called known`);
       const said = [...reasons(answer, 'commits', repo), ...reasons(answer, 'repository', repo)];
       assert.deepEqual(said, ['timed-out'], `${repo} is named as not seen: ${JSON.stringify(answer.notSeen)}`);
     }
+    await h.assertEnded('hanging ssh');
   });
 });
 
@@ -1685,58 +1722,101 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
   test('an orca that hangs is ended, and the rest is still told', async (t) => {
     const place = await makePlace(t);
     const { repo } = await place.cloned();
-    place.orca({ agents: { sh: place.HANG } });
+    const h = place.hang();
+    place.orca({ agents: { sh: h.sh } });
 
-    const { answer, ms } = await place.look({ seconds: 10 });
+    const running = place.look({ seconds: 10 });
+    const worktreeCall = await place.timeout.waitForCall(
+      (c) => c.argv.includes('worktree') && c.argv.includes('ps'),
+      'orca worktree ps',
+      { while: running },
+    );
+    assert.equal(worktreeCall.duration, 2, 'worktree ps gets share = 10 / 5 = 2');
+    assert.equal(worktreeCall.grace, 2, 'timeout uses -k 2');
+    await h.waitReady(1, { while: running });
+    await place.timeout.expire(worktreeCall);
 
-    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    const listCall = await place.timeout.waitForCall(
+      (c) => c.argv.includes('agent') && c.argv.includes('list'),
+      'orca agent list',
+      { while: running },
+    );
+    assert.equal(listCall.duration, 2, 'agent list gets share = 10 / 5 = 2');
+    assert.equal(listCall.grace, 2, 'timeout uses -k 2');
+    await h.waitReady(2, { while: running });
+    await place.timeout.expire(listCall);
+
+    const { answer } = await running;
+
+    const findCall = place.timeout.calls().find((c) => c.argv[0] === 'find');
+    assert.equal(findCall?.duration, 6, 'find is clamped to the remaining 6s after two 2s orca timeouts');
     assert.equal(answer.agents, null);
     assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
     assert.deepEqual(answer.bots, []);
     assertOnlyThere(repositoryAt(answer, repo), {});
-    assert.ok(place.hanging().length > 0, 'it was started');
-    await until(() => !place.hanging().some(isAlive), 'the hanging orca to be ended');
+    await h.assertEnded('hanging orca');
   });
 
   test('an orca that does not want to end is ended too, and what it started, and the rest is still told', async (t) => {
     const place = await makePlace(t);
     const { repo } = await place.cloned();
-    // It writes both process ids down, so that the check for programs left running sees them.
-    const pids = place.at('pids');
-    const stubborn = `trap '' TERM HUP; sleep 600 & echo "$$" >> '${pids}'; echo "$!" >> '${pids}'; while :; do sleep 1; done`;
+    const stubborn = place.stubborn();
+    const h = place.hang();
     // The second list hangs the plain way, so that only one of the two waits for the KILL.
-    place.orca({ agents: { sh: stubborn }, list: { sh: place.HANG } });
+    place.orca({ agents: { sh: stubborn.sh }, list: { sh: h.sh } });
 
-    const { answer, ms } = await place.look({ seconds: 10 });
+    const running = place.look({ seconds: 10 });
+    const worktreeCall = await place.timeout.waitForCall(
+      (c) => c.argv.includes('worktree') && c.argv.includes('ps'),
+      'orca worktree ps',
+      { while: running },
+    );
+    assert.equal(worktreeCall.duration, 2, 'worktree ps gets share = 10 / 5 = 2');
+    assert.equal(worktreeCall.grace, 2, 'timeout uses -k 2');
+    const proc = await stubborn.waitReady(1, { while: running });
+    await place.timeout.expire(worktreeCall);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn orca ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn orca grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(worktreeCall);
 
-    assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+    const listCall = await place.timeout.waitForCall(
+      (c) => c.argv.includes('agent') && c.argv.includes('list'),
+      'orca agent list',
+      { while: running },
+    );
+    assert.equal(listCall.duration, 2, 'agent list gets share = 10 / 5 = 2');
+    assert.equal(listCall.grace, 2, 'timeout uses -k 2');
+    await h.waitReady(1, { while: running });
+    await place.timeout.expire(listCall);
+
+    const { answer } = await running;
+
     assert.equal(answer.agents, null);
     assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
     assert.deepEqual(answer.bots, []);
     assertOnlyThere(repositoryAt(answer, repo), {});
-    assert.ok(place.hanging().length >= 3, 'it was started, and it started another, and the second list was asked');
-    await until(() => !place.hanging().some(isAlive), 'the stubborn orca, its sleep and the hanging list to be ended');
+    await stubborn.assertEnded('stubborn orca');
+    await h.assertEnded('hanging agent list');
+    const findCall = place.timeout.calls().find((c) => c.argv[0] === 'find');
+    assert.equal(findCall?.duration, 4, 'find is clamped to the remaining 4s after 4s stubborn timeout and 2s list timeout');
   });
 
   test('an orca that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
     const place = await makePlace(t);
-    const kept = (code) => place.at(`kept by ${code}`);
-    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
-    // Ended here at the end of the test, whatever happened.
-    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
     for (const code of [124, 137]) {
       // It leaves a helper behind, with none of its streams, and ends at once with that code.
-      place.orca({ agents: { sh: `sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'; exit ${code}` } });
+      const kept = place.kept(code);
+      place.orca({ agents: { sh: kept.sh } });
 
       const { answer } = await place.look({ seconds: 10 });
 
+      assert.equal(place.timeout.readClock(), 0, `exit code ${code}: timeout did not fire`);
       assert.equal(answer.agents, null, `exit code ${code}`);
       assert.deepEqual(reasons(answer, 'agents'), ['timed-out'], `exit code ${code}`);
       assert.deepEqual(answer.bots, [], `exit code ${code}`);
-      const pids = keptPids(code);
-      assert.equal(pids.length, 2, `exit code ${code}: both lists were asked`);
-      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what it started still runs`);
-      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
+      kept.assertAlive(2, `exit code ${code}: both lists were asked`);
+      kept.kill();
     }
   });
 
@@ -1915,16 +1995,29 @@ describe('the script: agents in workspaces that the sidebar of Orca hides', { co
 
     test(`"${failing}" hangs: it is ended, and the agents of "${other}" and the bots are told`, async (t) => {
       const place = await makePlace(t);
-      place.orca(answers({ sh: place.HANG }));
+      const h = place.hang();
+      place.orca(answers({ sh: h.sh }));
+      const [firstWord, secondWord] = failing.split(' ');
 
-      const { answer, ms } = await place.look({ seconds: 10 });
+      const running = place.look({ seconds: 10 });
+      const call = await place.timeout.waitForCall(
+        (c) => c.argv.includes(firstWord) && c.argv.includes(secondWord),
+        `orca ${failing}`,
+        { while: running },
+      );
+      assert.equal(call.duration, 2, `${failing} gets share = 10 / 5 = 2`);
+      assert.equal(call.grace, 2, 'timeout uses -k 2');
+      await h.waitReady(1, { while: running });
+      await place.timeout.expire(call);
 
-      assert.ok(ms < 20_000, `it keeps its time limit, took ${ms} ms`);
+      const { answer } = await running;
+
+      const findCall = place.timeout.calls().find((c) => c.argv[0] === 'find');
+      assert.equal(findCall?.duration, 8, 'find is clamped to the remaining 8s after the 2s orca timeout');
       assert.deepEqual(statesOf(answer), both[other].states);
       assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
       assert.deepEqual(answer.bots, []);
-      assert.ok(place.hanging().length > 0, 'it was started');
-      await until(() => !place.hanging().some(isAlive), 'the hanging orca to be ended');
+      await h.assertEnded(`hanging orca ${failing}`);
     });
   }
 
@@ -1956,14 +2049,20 @@ describe('the script: terminals', { concurrency: 4 }, () => {
 
   onLinux("Orca's terminals are told with their address, and whether an agent runs in them", async (t) => {
     const place = await makePlace(t);
+    const startedAt = Date.now();
     const [withAgent, plain, other] = [await openTerminal(t, newAddress()), await openTerminal(t, newAddress()), await openTerminal(t)];
     place.orca({ agents: agentsOfOrca([agentIn(withAgent)]) });
 
     const { answer } = await place.look();
+    const endedAt = Date.now();
 
     const shown = (terminal) => {
       const { lastReadAt, ...rest } = terminalOf(answer, terminal);
-      assert.ok(Math.abs(Date.now() - Date.parse(lastReadAt)) < 10 * 60_000, `a time of just now: ${lastReadAt}`);
+      const at = Date.parse(lastReadAt);
+      assert.ok(
+        startedAt - 1000 <= at && at <= endedAt + 1000,
+        `a time between ${new Date(startedAt - 1000).toISOString()} and ${new Date(endedAt + 1000).toISOString()}: ${lastReadAt}`,
+      );
       return rest;
     };
     assert.deepEqual(shown(withAgent), { device: withAgent.device, orca: true, address: withAgent.address, agent: true, tool: 'codex', program: null });

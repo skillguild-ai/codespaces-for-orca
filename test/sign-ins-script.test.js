@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fakeToken, makeScriptPlace, PRIVATE, TOOLS } from './helpers/sign-ins-place.js';
-import { isAlive } from './helpers/world.js';
+import { isAlive, until } from './helpers/world.js';
 
 const test = it;
 const NOT_THERE = { program: null, signedIn: false, how: null, account: null, selected: null, reason: null };
@@ -138,8 +138,7 @@ describe('the script: accounts of Claude Code and Codex', { concurrency: 4 }, ()
       ['claude', 'hang', 'timed-out'], ['codex', 'hang', 'timed-out'],
     ]) {
       const states = [{ active: 'active-one', system: 'in', accounts: [beside, { id: 'active-one', is, createdAt: 1 }] }, { system: is, accounts: [beside] }];
-      // One that hangs takes long, so it hangs once.
-      for (const state of is === 'hang' ? states.slice(tool === 'codex' ? 1 : 0).slice(0, 1) : states) {
+      for (const state of states) {
         place[tool](state);
         const { tools, selects } = await place.run();
         assertTold(tools[tool], { signedIn: null, account: null, reason }, `${tool}: ${is}`);
@@ -222,24 +221,20 @@ describe('the script: Antigravity and GitHub Copilot', { concurrency: 4 }, () =>
 
   test('antigravity: one that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
     const place = await makeScriptPlace(t);
-    const kept = (code) => place.at(`kept by ${code}`);
-    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
-    // Ended here at the end of the test, whatever happened.
-    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
     for (const code of [124, 137]) {
       // Its help leaves a helper behind, such as an updater, with none of its streams, and ends at once with that code.
+      const kept = place.kept(code);
       place.program(path.join(place.at('tools'), 'agy'), `case "$*" in
-"login --help") sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'; exit ${code} ;;
+"login --help") ${kept.sh} ;;
 *) echo "agy $*" >> '${place.at('tools.refused')}'; exit 64 ;;
 esac`);
 
       const { tools } = await place.run();
 
+      assert.equal(place.timeout.readClock(), 0, `exit code ${code}: timeout did not fire`);
       assertTold(tools.antigravity, { signedIn: null, reason: 'timed-out' }, `exit code ${code}`);
-      const pids = keptPids(code);
-      assert.equal(pids.length, 1, `exit code ${code}: its help was asked`);
-      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what it started still runs`);
-      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
+      kept.assertAlive(1, `exit code ${code}: its help was asked`);
+      kept.kill();
     }
   });
 
@@ -325,14 +320,36 @@ describe('the script: all four', { concurrency: 4 }, () => {
       place.antigravity({ status: 0 });
       place.copilot({ config: fakeToken('gho_') });
     };
-    const hang = { claude: () => place.claude({ system: 'hang' }), codex: () => place.codex({ list: 'hang' }), antigravity: () => place.antigravity({ status: 'hang' }) };
-    for (const which of [...Object.keys(hang).map((tool) => [tool]), Object.keys(hang)]) {
+    const match = {
+      claude: (c) => c.argv.includes('auth') && c.argv.includes('status'),
+      codex: (c) => c.argv.includes('account') && c.argv.includes('list') && c.argv.includes('codex'),
+      antigravity: (c) => c.argv.includes('login') && c.argv.includes('--status'),
+    };
+    for (const which of [['claude'], ['codex'], ['antigravity'], ['claude', 'codex', 'antigravity']]) {
       signedIn();
-      for (const tool of which) hang[tool]();
-      const { tools } = await place.run();
+      const hanging = Object.fromEntries(which.map((tool) => [tool, place.hang()]));
+      if (hanging.claude) place.claude({ system: { sh: hanging.claude.sh } });
+      if (hanging.codex) place.codex({ list: { sh: hanging.codex.sh } });
+      if (hanging.antigravity) place.antigravity({ status: { sh: hanging.antigravity.sh } });
+
+      const running = place.run();
+      // Wait for all hanging calls to be running simultaneously before expiring any of them (proves parallelism).
+      const calls = [];
+      for (const tool of which) {
+        const call = await place.timeout.waitForCall(match[tool], `${tool} hanging check`, { while: running });
+        await hanging[tool].waitReady(1, { while: running });
+        assert.equal(call.duration, 15, `${tool} gets 15s`);
+        assert.equal(call.grace, 2, `${tool}: timeout uses -k 2`);
+        calls.push(call);
+      }
+      for (const call of calls) assert.ok(place.timeout.isActive(call), `call #${call.id} runs alongside the others`);
+      for (const call of calls) await place.timeout.expire(call);
+
+      const { tools } = await running;
       for (const tool of TOOLS) {
         assertTold(tools[tool], which.includes(tool) ? { signedIn: null, reason: 'timed-out' } : { signedIn: true, reason: null }, `${tool}, while ${which} hangs`);
       }
+      for (const tool of which) await hanging[tool].assertEnded(`${tool} hanging check`);
     }
   });
 
@@ -361,14 +378,78 @@ describe('the script: all four', { concurrency: 4 }, () => {
   test('a program that does not want to end is ended too, and what it started', async (t) => {
     const place = await makeScriptPlace(t);
     place.claude({ system: 'in' });
-    // It writes both process ids down, so that the check for programs left running sees them.
-    const pids = place.at('pids');
-    const stubborn = `trap '' TERM HUP; sleep 600 & echo "$$" >> '${pids}'; echo "$!" >> '${pids}'; while :; do sleep 1; done`;
-    place.program(path.join(place.at('tools'), 'codex'), stubborn);
-    const { tools } = await place.run();
-    assert.ok(place.hanging().length >= 2, 'it was asked');
+    const stubborn = place.stubborn();
+    place.codex({ system: { sh: stubborn.sh } });
+
+    const running = place.run();
+    const call = await place.timeout.waitForCall(
+      (c) => c.argv.includes('login') && c.argv.includes('status'),
+      'stubborn codex login status',
+      { while: running },
+    );
+    assert.equal(call.duration, 15, 'codex gets 15s');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
+    const proc = await stubborn.waitReady(1, { while: running });
+    await place.timeout.expire(call);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn codex ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn codex grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(call);
+
+    const { tools } = await running;
     assertTold(tools.codex, { signedIn: null, reason: 'timed-out' }, 'codex');
     assertTold(tools.claude, { signedIn: true }, 'claude');
+    await stubborn.assertEnded('stubborn codex');
+  });
+
+  test('the whole-script time limit clamps each check and cuts off further checks when no time is left', async (t) => {
+    const place = await makeScriptPlace(t);
+    const [h1, h2, h3] = [place.hang(), place.hang(), place.hang()];
+    place.claude({
+      active: 'a1',
+      accounts: [
+        { id: 'a1', is: 'out', createdAt: 1 },
+        { id: 'a2', is: { sh: h1.sh }, createdAt: 3 },
+        { id: 'a3', is: { sh: h2.sh }, createdAt: 2 },
+      ],
+      system: { sh: h3.sh },
+    });
+    place.codex({ where: null });
+    place.antigravity({ where: null });
+    place.copilot({ where: null });
+
+    const running = place.run({ env: { SIGN_INS_SECONDS: '20' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+    const handled = new Set();
+    const authCalls = [];
+    const hangers = [null, h1, h2, h3];
+    while (!settled) {
+      const next = await until(() => {
+        const call = place.timeout.calls().find((c) => c.argv.includes('auth') && c.argv.includes('status') && !handled.has(c.id));
+        if (call) return call;
+        return settled ? 'done' : null;
+      }, 'next claude auth status call or end of core/sign-ins.sh');
+      if (next === 'done') break;
+      handled.add(next.id);
+      authCalls.push(next);
+      const hanger = hangers[authCalls.length - 1];
+      if (hanger) {
+        await hanger.waitReady(1, { while: running });
+        await place.timeout.expire(next);
+      }
+    }
+
+    const { tools } = await running;
+    assertTold(tools.claude, { signedIn: null, account: null, reason: 'timed-out' }, 'claude');
+    assert.equal(authCalls.length, 3, 'only a1, a2 and a3 ran; left < 1 stopped system from starting');
+    assert.equal(authCalls[1].duration, 15, 'a2 gets 15s');
+    assert.equal(authCalls[1].grace, 2, 'a2: timeout uses -k 2');
+    assert.equal(authCalls[2].duration, 5, 'a3 is clamped to the remaining 5s of SIGN_INS_SECONDS=20');
+    assert.equal(authCalls[2].grace, 2, 'a3: timeout uses -k 2');
+    assert.equal(h3.count(), 0, 'system check was never started');
+    await h1.assertEnded('a2 hanging check');
+    await h2.assertEnded('a3 hanging check');
   });
 
   test('without jq or timeout there is no answer but an error that names what is missing', async (t) => {
