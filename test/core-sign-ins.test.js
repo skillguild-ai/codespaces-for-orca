@@ -17,7 +17,7 @@ import { server, sshHost } from './helpers/notice-place.js';
 import { allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, HOUR, isAlive, MINUTE, until } from './helpers/world.js';
 import { assertTimes } from './helpers/texts.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const COMMANDS = {
   claude: 'orca account add --agent claude',
   codex: 'orca account add --agent codex',

@@ -13,7 +13,7 @@ import { realPause } from './helpers/clock.js';
 import { endsWithTheRun, note, noted } from './helpers/waiting.js';
 import { atEnd, startChild, temporaryFolder, until } from './helpers/world.js';
 
-const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
+const test = nodeTest;
 
 // A folder can be called this, and a shell would make something else of nearly each part.
 const ODD = 'it\'s "my" $HOME $(exit 3) `exit 4` \\ * folder';

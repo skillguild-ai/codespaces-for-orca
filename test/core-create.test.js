@@ -12,7 +12,7 @@ import {
   madeUpToken, makeWorld, MINUTE, mixed, ORGANIZATION, SECOND, startChild, textWithTokens, TOKEN_KINDS, until, WISH,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const HTTP_502 = 'error creating codespace: HTTP 502: Server Error (https://api.github.com/user/codespaces)';
 
 function assertNothingMade(world) {

@@ -13,7 +13,7 @@ import { everyFile, makePlace, reasons } from './helpers/check-place.js';
 import { FLOCK, inSeconds, onSystem, STATE, utc } from './helpers/template-place.js';
 import { atEnd } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const OFF = { on: false, lastInputAt: null };
 
 /** A place to look at with the state folder of the template in it. */
@@ -167,7 +167,7 @@ describe('the script: somebody at the desktop', { concurrency: 5 }, () => {
     assert.deepEqual(reasons(answer, 'desktop'), []);
   });
 
-  it('a state folder that cannot be read: not known, never "off"', { timeout: 120_000, skip: process.getuid() === 0 && 'root reads everything' }, async (t) => {
+  it('a state folder that cannot be read: not known, never "off"', { skip: process.getuid() === 0 && 'root reads everything' }, async (t) => {
     const { place, state, runs } = await withState(t);
     await runs();
     fs.chmodSync(state, 0o000);

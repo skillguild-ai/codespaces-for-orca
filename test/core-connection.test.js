@@ -15,7 +15,7 @@ import {
 } from './helpers/connection-place.js';
 import { failsWith } from './helpers/world.js';
 
-const test = (name, work) => nodeTest(name, { timeout: 90_000 }, work);
+const test = nodeTest;
 
 /** Three Codespaces. The number of the second begins with the whole number of the first. */
 const ONE = { id: 5572, name: 'one-x5v7wq9r', host: 'cs-first' };

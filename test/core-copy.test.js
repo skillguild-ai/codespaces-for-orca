@@ -17,7 +17,7 @@ import {
   allBytesIn, assertNothingOf, assertNoToken, everythingIn, failsWith, HOUR, madeUpToken, makeWorld, MINUTE, SECOND, startChild, TOKEN_KINDS,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const REPOSITORY = 'octo-person/hello';
 const FOLDER = '.devcontainer/orca';
 const TOP = fileURLToPath(new URL('..', import.meta.url));

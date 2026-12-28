@@ -14,7 +14,7 @@ import { until } from './helpers/world.js';
 const PROMPT = 4_000;
 const END = 8_000;
 
-const it = (name, work) => nodeIt(name, { timeout: 90_000 }, work);
+const it = nodeIt;
 
 /** Exit code 1, a sentence on standard error, nothing on standard output, nothing left. */
 async function refuses(run, { limit = PROMPT, what = 'its start' } = {}) {

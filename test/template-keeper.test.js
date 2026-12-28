@@ -13,8 +13,8 @@ import {
 } from './helpers/terminals.js';
 import { isAlive } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 240_000 }, work);
-const onLinux = (name, work) => it(name, { timeout: 240_000, skip: process.platform !== 'linux' && 'only Linux has /proc and /dev/pts' }, work);
+const test = it;
+const onLinux = (name, work) => it(name, { skip: process.platform !== 'linux' && 'only Linux has /proc and /dev/pts' }, work);
 const NO_ANSWER = 'Orca did not answer; agents: not known';
 /** This agent is in all terminals of other test files (helpers/terminals.js). */
 const elsewhere = agentOfOrca({ address: ELSEWHERE, paneKey: ELSEWHERE, state: 'done', hasLivePty: false });

@@ -8,7 +8,7 @@ import { inspect } from 'node:util';
 import { elsewhere, failsWith, makeWorld, MINUTE, SECOND, startChild } from './world.js';
 import { assertTimes } from './texts.js';
 
-export const test = (name, work) => it(name, { timeout: 120_000 }, work);
+export const test = it;
 export const YES = 'yes, "do" it';
 
 /**

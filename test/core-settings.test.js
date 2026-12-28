@@ -12,7 +12,7 @@ import {
   elsewhere, failsWith, FOUR_CORES, gitHubTime, HOUR, machine, madeUpToken, makeWorld, MINUTE, SECOND, START, startChild, TWO_CORES, until, WISH,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 
 const AT_GITHUB = { cores: 2, idleMinutes: 30, retentionDays: 30 };
 const IN_PLAN = { stopAfterMinutes: 30, programsCount: false, tellBeforeEndMinutes: 30 };

@@ -17,9 +17,9 @@ import {
 } from './helpers/terminals.js';
 import { assertNothingOf, isAlive, madeUpToken, mixed, TOKEN_KINDS, until } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const linux = process.platform === 'linux';
-const onLinux = (name, work) => it(name, { timeout: 60_000, skip: !linux && 'only Linux has /proc and /dev/pts' }, work);
+const onLinux = (name, work) => it(name, { skip: !linux && 'only Linux has /proc and /dev/pts' }, work);
 const isRoot = process.getuid() === 0;
 
 const NO_FILES = { count: 0, names: [] };
@@ -929,7 +929,7 @@ describe('the script: checkouts, files and stashes', { concurrency: 6 }, () => {
     ['broken', (file) => fs.writeFileSync(file, 'not-a-sha\n'), false],
     ['not readable', (file) => fs.chmodSync(file, 0o000), isRoot && 'root reads everything'],
   ]) {
-    it(`a list of stashes that is ${how} is named, never "no stashes"`, { timeout: 60_000, skip }, async (t) => {
+    it(`a list of stashes that is ${how} is named, never "no stashes"`, { skip }, async (t) => {
       const place = await makePlace(t);
       const { repo } = await place.cloned();
       await place.branch(repo, 'topic');
@@ -1154,7 +1154,7 @@ describe('the script: where repositories hide, and what is broken', { concurrenc
     assert.deepEqual(repositoryAt(answer, bare).worktrees, [{ path: outside, branch: 'one', files: { count: 1, names: ['new'] } }]);
   });
 
-  it('a long answer with many branches and many closed folders is one whole JSON object', { timeout: 60_000, skip: isRoot && 'root reads everything' }, async (t) => {
+  it('a long answer with many branches and many closed folders is one whole JSON object', { skip: isRoot && 'root reads everything' }, async (t) => {
     const place = await makePlace(t);
     const { repo } = await place.cloned();
     await place.branch(repo, 'b');
@@ -1297,7 +1297,7 @@ describe('the script: where repositories hide, and what is broken', { concurrenc
     assert.ok(named || branches.includes('topic'), JSON.stringify(answer));
   });
 
-  it('a folder that cannot be read is named, and the rest is still told', { timeout: 60_000, skip: isRoot && 'root reads everything' }, async (t) => {
+  it('a folder that cannot be read is named, and the rest is still told', { skip: isRoot && 'root reads everything' }, async (t) => {
     const place = await makePlace(t);
     const { repo } = await place.cloned();
     const closed = place.at('workspaces', 'closed');
@@ -1940,7 +1940,7 @@ describe('the script: agents in workspaces that the sidebar of Orca hides', { co
 });
 
 describe('the script: terminals', { concurrency: 4 }, () => {
-  it('a system without /proc: terminals are not known, and it is told', { timeout: 60_000, skip: linux && 'this is Linux' }, async (t) => {
+  it('a system without /proc: terminals are not known, and it is told', { skip: linux && 'this is Linux' }, async (t) => {
     const place = await makePlace(t);
     const { answer } = await place.look();
     assert.deepEqual([answer.terminals, answer.lastKeyAt], [null, null]);
@@ -2107,7 +2107,7 @@ describe('the script: terminals', { concurrency: 4 }, () => {
     }
   });
 
-  it('a terminal whose first process does not show its environment: it is not known whose it is', { timeout: 60_000, skip: (!linux && 'only Linux has /proc and /dev/pts') || (isRoot && 'root reads everything') }, async (t) => {
+  it('a terminal whose first process does not show its environment: it is not known whose it is', { skip: (!linux && 'only Linux has /proc and /dev/pts') || (isRoot && 'root reads everything') }, async (t) => {
     const place = await makePlace(t);
     const terminal = await openTerminal(t, newAddress(), { shell: closedShell(place.at('closed')) });
     await terminal.start();

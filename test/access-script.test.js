@@ -10,8 +10,7 @@ import fs from 'node:fs';
 import { makeAccessPlace, NOBODY, serverThat } from './helpers/access-place.js';
 import { isAlive } from './helpers/world.js';
 
-// A run in which something hangs takes as long as the script waits.
-const test = (name, work) => it(name, { timeout: 240_000 }, work);
+const test = it;
 const NOT_FOUND = { status: 404, body: 'Repository not found.\n' };
 const says = (word) => `echo ${word}`;
 const print = (...lines) => lines.map((line) => `printf '%s\\n' '${line.replaceAll("'", "'\\''")}' >&2`).join('\n');

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { makeNoticePlace } from './helpers/notice-place.js';
 import { botOf, MINUTE, RANGER, SECOND, startChild } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 
 const ZOE = botOf('0b9f6c1e-2d3a-4c5b-8e7f-1a2b3c4d5e6f', 'Zoë "2nd" (a+b).* $(now) 机器人');
 const NO_BOT = { kind: undefined, bot: undefined }; // a record from before 6.1

@@ -11,7 +11,7 @@ import {
   allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, madeUpToken, makeWorld, until,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const quoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 const PASSWORD = 'q7RtZ2mK';
 

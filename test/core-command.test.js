@@ -12,7 +12,7 @@ import {
   textWithTokens, TOKEN_KINDS, until,
 } from './helpers/world.js';
 
-const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
+const test = nodeTest;
 
 function program(folder, name, text) {
   const file = path.join(folder, name);
@@ -175,7 +175,7 @@ describe('too much output', { concurrency: 5 }, () => {
     ['from a program that then ends well by itself', { out: 25 * MB, stays: 0 }],
     ['from what a program started that itself ended well', { out: 40 * MB, start: (printer) => `${printer} &\nexit 0` }],
   ]) {
-    it(`${what}: an error that holds none of it, and the program is dead with its group`, { timeout: 60_000 }, async (t) => {
+    it(`${what}: an error that holds none of it, and the program is dead with its group`, async (t) => {
       const folder = await temporaryFolder(t);
       const pidFile = path.join(folder, 'pids');
       const pids = () => (fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8').trim().split(' ').map(Number) : []);
@@ -197,7 +197,7 @@ describe('too much output', { concurrency: 5 }, () => {
     });
   }
 
-  it('from a session of its own, after the program itself ended well: the same error, and at once', { timeout: 60_000 }, async (t) => {
+  it('from a session of its own, after the program itself ended well: the same error, and at once', async (t) => {
     const { leaver, pids } = await makeLeaver(t, { out: 40 * MB, apart: true });
     const error = await failsWith(inTime(runCommand(leaver, [], { timeoutMs: 50_000 })), 'command-too-much-output');
     assert.ok(!everythingIn(error).includes(SAID.trim()), 'nothing that was printed is in the error');
@@ -205,7 +205,7 @@ describe('too much output', { concurrency: 5 }, () => {
   });
 
   // design.md: at most 4 million characters are kept, of both outputs together.
-  it('3 million characters on both outputs together come back whole, and a little over 4 million are too many', { timeout: 60_000 }, async (t) => {
+  it('3 million characters on both outputs together come back whole, and a little over 4 million are too many', async (t) => {
     const folder = await temporaryFolder(t);
     const printer = script(folder, PRINTER);
     const print = (each) => runCommand(process.execPath, [printer, path.join(folder, 'pids'), each, each, 0], { timeoutMs: 20_000 });
@@ -218,7 +218,7 @@ describe('too much output', { concurrency: 5 }, () => {
 
 describe('time limit: a program ended well, and what it started holds its outputs', { concurrency: 2 }, () => {
   for (const [what, apart] of [['in its process group', false], ['in a session of its own', true]]) {
-    it(`${what}: the call fails at the limit, and what came until then is no answer`, { timeout: 60_000 }, async (t) => {
+    it(`${what}: the call fails at the limit, and what came until then is no answer`, async (t) => {
       const { leaver, pids } = await makeLeaver(t, { out: 1, apart });
       await failsWith(inTime(runCommand(leaver, [], { timeoutMs: 5_000 })), 'command-timed-out');
       assert.equal(pids().length, 1, 'it had started');

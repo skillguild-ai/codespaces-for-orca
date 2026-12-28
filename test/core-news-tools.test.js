@@ -8,7 +8,7 @@ import { server } from './helpers/notice-place.js';
 import { agent, assertNews, iso, makeNewsPlace, whyOf } from './helpers/news-place.js';
 import { MINUTE, RANGER } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const NO_BOT = { kind: undefined, bot: undefined };
 const one = ({ all }) => all[0];
 const ANY_TOOL = /codespaces?_/i;

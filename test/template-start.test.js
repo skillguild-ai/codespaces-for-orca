@@ -17,7 +17,7 @@ import { CHROME_PACKAGE, KEPT, makeCodespace, makeTemplatePlace, onSystem, STATE
 import { noted } from './helpers/waiting.js';
 import { isAlive } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 180_000 }, work);
+const test = it;
 const modeOf = (file) => (fs.statSync(file).mode & 0o777).toString(8);
 const keptFolder = (place, ...names) => path.join(place.work, '.orca-home', ...names);
 /** The tools' programs in the home folder, and what they are links to. */
@@ -2308,9 +2308,6 @@ describe('start.sh: the settings of git', { concurrency: 4 }, () => {
 
   // ---- A start that is held in the middle
 
-  // Many starts, one after the other.
-  const long = (name, work) => it(name, { timeout: 600_000 }, work);
-
   /**
    * From now on a start with HOLD_AT=n in its environment stops for good right before its n-th step that
    * can change the settings: a `git config` that does not only read, or another program with one of
@@ -2373,7 +2370,7 @@ exec ${onSystem(name)} "$@"`);
     const first = (place) => ['', inImage(place, 'git-sign-in.sh'), 'built-in'];
     const whole = (place) => [...first(place), ...(prepare ? [{ theirs: 'store' }] : [])];
 
-    long(`${what} is killed in the middle: git never sees half a list, and the next start makes it right`, async (t) => {
+    test(`${what} is killed in the middle: git never sees half a list, and the next start makes it right`, async (t) => {
       await atEachStep(t, prepare, async (place, n) => {
         await place.stop();
 
@@ -2387,7 +2384,7 @@ exec ${onSystem(name)} "$@"`);
     });
   }
 
-  long('two starts at the same time: the settings are as after one', async (t) => {
+  test('two starts at the same time: the settings are as after one', async (t) => {
     await atEachStep(t, null, async (place, n, ended) => {
       const second = place.launch('bash', [place.script('start.sh')]);
       // It comes to its end while the first one stands, or waits for it. Nobody can see which, so it gets a moment.

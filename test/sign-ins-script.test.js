@@ -12,8 +12,7 @@ import path from 'node:path';
 import { fakeToken, makeScriptPlace, PRIVATE, TOOLS } from './helpers/sign-ins-place.js';
 import { isAlive } from './helpers/world.js';
 
-// A run in which something hangs takes as long as the script waits.
-const test = (name, work) => it(name, { timeout: 240_000 }, work);
+const test = it;
 const NOT_THERE = { program: null, signedIn: false, how: null, account: null, selected: null, reason: null };
 const WITH_ACCOUNTS = ['claude', 'codex'];
 const select = (tool, id) => `account select --agent ${tool} --account ${id} --json`;

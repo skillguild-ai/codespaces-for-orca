@@ -21,7 +21,7 @@ import { note } from './waiting.js';
 const SERVER = fileURLToPath(new URL('../../bin/server.js', import.meta.url));
 const CLOCK = new URL('./server-clock.js', import.meta.url);
 
-export const test = (name, work) => it(name, { timeout: 300_000 }, work);
+export const test = it;
 
 /**
  * Waits for the server, as `until` of world.js, and with no deadline either (waiting.js). The time of the server

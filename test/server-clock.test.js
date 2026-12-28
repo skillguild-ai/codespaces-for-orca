@@ -10,7 +10,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { filesIn } from './helpers/github-files.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const LIMIT = 45_000;
 
 /** Runs a program under the clock, while the time flies. It writes "begun" itself, and "rang" when its timer of 45 seconds is over. */

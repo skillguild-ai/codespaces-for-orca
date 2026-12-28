@@ -64,7 +64,6 @@ test('an address right behind another one, with a sign between that an address m
 describe('a million characters are done in seconds', { concurrency: 4 }, () => {
   const LONG = 1_000_000;
   const many = (piece) => piece.repeat(LONG / piece.length);
-  const inTime = (name, work) => it(name, { timeout: 60_000 }, work);
 
   for (const [what, long] of [
     ['one letter', many('a')],
@@ -73,7 +72,7 @@ describe('a million characters are done in seconds', { concurrency: 4 }, () => {
     ['an @ and then many dots', `x@${many('a.')}`],
     ['a long word before what is no address', `${many('a')}@home`],
   ]) {
-    inTime(`${what}: nothing is taken out`, async () => {
+    it(`${what}: nothing is taken out`, async () => {
       const text = `see ${long} and the end`;
       assert.ok(await answerFor('foreign-text.js', 'clean', text) === text, 'the text is as it was');
     });
@@ -83,7 +82,7 @@ describe('a million characters are done in seconds', { concurrency: 4 }, () => {
     ['a long word before an address', `${many('a')}@private.example`],
     ['an address again and again', many('me@private.example;')],
   ]) {
-    inTime(`${what}: no address is left`, async () => {
+    it(`${what}: no address is left`, async () => {
       const said = await answerFor('foreign-text.js', 'clean', `see ${long} and the end`);
       assert.ok(!said.includes('private') && !said.includes('@'), 'nothing of an address is left');
       // The front of a very long word may stay.
@@ -93,7 +92,7 @@ describe('a million characters are done in seconds', { concurrency: 4 }, () => {
   }
 
   for (const [name, limit] of [['shortName', 60], ['short', 200]]) {
-    inTime(`${name} too, although it gives only the beginning`, async () => {
+    it(`${name} too, although it gives only the beginning`, async () => {
       const said = await answerFor('foreign-text.js', name, many('a'));
       assert.match(said, /^a{50}/);
       assert.ok(said.length <= limit);

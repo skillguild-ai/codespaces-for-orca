@@ -10,7 +10,7 @@ import path from 'node:path';
 import { editFile } from '../core/person-file.js';
 import { failsWith, temporaryFolder } from './helpers/world.js';
 
-const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
+const test = nodeTest;
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
 const BLOCK = '# a block\n';

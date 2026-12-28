@@ -12,7 +12,7 @@ import { writeLauncher } from '../core/tool-launcher.js';
 import { assertAnswers, lockFolder, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram, writeSlow } from './helpers/tool-programs.js';
 import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, until } from './helpers/world.js';
 
-const test = (name, work, options) => it(name, { timeout: 120_000, ...options }, work);
+const test = (name, work, options) => it(name, options, work);
 const SCOUT = botOf('0a000000-0000-4000-8000-0000000000b2', 'Scout');
 const FAR = botOf('77777777-0000-4000-8000-0000000000b2', 'Far', { server: { name: 'another computer' } });
 /** Ours, when it is an own one of the bot: `make` puts in the command, which is the path of the launcher. */

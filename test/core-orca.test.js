@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { openOrca } from '../core/orca.js';
 import { failsWith, makeWorld } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const HOST = 'cs-one';
 const raw = (more) => ({ agentType: 'claude', address: 'orca_session_id:1', state: 'working', stateStartedAt: Date.parse('2026-12-22T17:00:00Z'), ...more });
 

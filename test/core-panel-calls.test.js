@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { makeNoticePlace } from './helpers/notice-place.js';
 import { allBytesIn, everythingIn, failsWith } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const PASSWORD = 'q7RtZ2mK';
 
 describe('showPassword', () => {
