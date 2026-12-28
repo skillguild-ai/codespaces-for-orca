@@ -100,8 +100,11 @@ const jobs = {
     const files = filesIn(github);
     const powers = [];
     say({ watching: true });
-    // With no deadline: the test ends this process with it.
+    // With no deadline: the test ends this process with it. When the test process is gone, also when it was
+    // killed alone, nobody marks "watched-enough": this process then ends by itself.
+    const parent = process.ppid;
     for (let over = false; !over; ) {
+      if (process.ppid !== parent) process.exit(0);
       over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
       // A test asks whether it still watches. Only while it watches: one that has stopped never says yes.
       if (!over && files.marked('ping-watch')) files.mark('pong-watch');

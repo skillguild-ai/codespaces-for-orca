@@ -27,8 +27,11 @@ const jobs = {
     const end = fs.readFileSync(ending);
     const seen = { readings: 0, blocks: [], wrong: [] };
     say({ watching: true });
-    // With no deadline: the test ends this process with it.
+    // With no deadline: the test ends this process with it. When the test process is gone, also when it was
+    // killed alone, nobody makes the stop file: this process then ends by itself.
+    const parent = process.ppid;
     while (!fs.existsSync(stop)) {
+      if (process.ppid !== parent) process.exit(0);
       // A test asks whether it still watches (<stop>.ping). Only while it watches: one that has stopped never says yes.
       if (fs.existsSync(`${stop}.ping`) && !fs.existsSync(stop)) fs.writeFileSync(`${stop}.pong`, '');
       for (let i = 0; i < 20; i += 1) {

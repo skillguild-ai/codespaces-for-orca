@@ -313,6 +313,7 @@ export async function makeWorld(t, { repository = {}, codespaces = [], scopes, a
     },
     Date.parse(START),
   );
+  files.own(); // a held stand-in leaves once this process is gone, also when it was killed alone
 
   const gh = path.join(root, 'gh');
   const quoted = [process.execPath, here('gh-stand-in.js'), folder].map((word) => `'${word}'`);
@@ -340,9 +341,12 @@ if mv ${inGitHub('hold-look')} ${inGitHub('held-look')} 2>/dev/null; then
     printf '%s\n' '["a call of ssh held at \\"look\\" until the test lets it go"]' > "$held.new" && mv "$held.new" "$held"
   fi
   : > ${inGitHub('reached-look')}
-  until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do
+  # Also let go once the test process that made the small GitHub is gone: nobody is left to let it go.
+  owner=$(cat ${inGitHub('owner')} 2>/dev/null)
+  letgo() { [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ] || { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; }; }
+  until letgo; do
     # A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
-    if [ -e ${inGitHub('ping-look')} ] && ! { [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; }; then : > ${inGitHub('pong-look')}; fi
+    if [ -e ${inGitHub('ping-look')} ] && ! letgo; then : > ${inGitHub('pong-look')}; fi
     sleep 0.02
   done
   if [ -n "$held" ]; then

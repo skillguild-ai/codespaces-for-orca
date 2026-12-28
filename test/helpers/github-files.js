@@ -81,6 +81,19 @@ export function filesIn(folder) {
         .filter(Boolean)
         .map((line) => JSON.parse(line)),
     mark: (name) => fs.writeFileSync(at(name), ''),
+    /** Notes this process as the owner of the small GitHub: a stand-in that stands still leaves once it is gone. */
+    own: () => fs.writeFileSync(at('owner'), String(process.pid)),
+    /** Whether the process that made the small GitHub is gone, such as a test process that was killed alone. */
+    ownerGone() {
+      const owner = Number(fs.existsSync(at('owner')) ? fs.readFileSync(at('owner'), 'utf8') : 0);
+      if (!owner) return false;
+      try {
+        process.kill(owner, 0);
+        return false;
+      } catch (error) {
+        return error.code === 'ESRCH';
+      }
+    },
     unmark: (name) => fs.rmSync(at(name), { force: true }),
     marked: (name) => fs.existsSync(at(name)),
     /**

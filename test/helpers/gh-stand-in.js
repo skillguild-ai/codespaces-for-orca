@@ -61,7 +61,8 @@ function refuse(why) {
 
 /** Stands still at a named point until the test lets it go on (or is over), with no deadline: the test's processes end with it. */
 function hold(point) {
-  const isLetGo = () => github.marked(`release-${point}`) || github.marked('over');
+  // Also once the test process that made the small GitHub is gone: nobody is left to let it go.
+  const isLetGo = () => github.marked(`release-${point}`) || github.marked('over') || github.ownerGone();
   fs.writeFileSync(path.join(folder, `pid-${point}`), String(process.pid)); // so that a test can ask whether it still stands
   // Before the mark: a test that has seen the mark finds the note there too.
   const leave = github.noteHeld(`a call of gh held at "${point}" until the test lets it go`);

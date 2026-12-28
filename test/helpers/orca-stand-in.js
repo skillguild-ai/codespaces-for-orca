@@ -52,7 +52,8 @@ function holdAt(point) {
   files.mark(`reached-${point}`);
   // With no deadline: the test's processes end with it.
   let isTold = false;
-  const isLetGo = () => files.marked(`release-${point}`) || files.marked('over');
+  // Also once the test process that made the small GitHub is gone: nobody is left to let it go.
+  const isLetGo = () => files.marked(`release-${point}`) || files.marked('over') || files.ownerGone();
   while (!isLetGo()) {
     // Once: it looked for the release, did not find it, and now waits (world.holding).
     if (!isTold) files.mark(`holding-${point}`);
