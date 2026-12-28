@@ -1,0 +1,85 @@
+// A stopped run and the process groups that the template's helpers start. `launch` of template-place.js starts
+// each command in a process group of its own, so a stop of the run does not reach it by itself: `launch` ends that
+// group when the test process is stopped. The run here is `node test/run.js <fixture>` in a process group of its own,
+// stopped with kill(-pid) as the limit around a run stops it, once the fixture has marked that its member is there,
+// never after a time.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { endsWithTheRun, noted, onStop } from './helpers/waiting.js';
+import { atEnd, temporaryFolder, until } from './helpers/world.js';
+
+const REPO = fileURLToPath(new URL('..', import.meta.url));
+const RUN = fileURLToPath(new URL('./run.js', import.meta.url));
+const FIXTURE = fileURLToPath(new URL('./fixtures/template/own-stays.js', import.meta.url));
+const HANG_LINE = 'The run was stopped (SIGTERM) while a test still waited. That is a hang, not a failed check.';
+
+/** Whether a process is there: false when it is gone, or left only as a zombie that macOS will not signal. */
+function isThere(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH' || error.code === 'EPERM') return false;
+    throw error;
+  }
+}
+
+const ps = async (what, pid) => (await promisify(execFile)('ps', ['-o', `${what}=`, '-p', String(pid)])).stdout.trim();
+
+test('a run stopped while place.ends waits for a start.sh own that never ends leaves no living member of its group', async (t) => {
+  const tmp = await temporaryFolder(t);
+  const marks = await temporaryFolder(t);
+  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks };
+  delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
+  delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
+  const run = spawn(process.execPath, [RUN, FIXTURE], { cwd: REPO, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The run's group is apart from that of this one. When this process is stopped, the run is stopped as the limit
+  // would stop it (SIGTERM), so that its test ends what it started; at the end of this test it is killed.
+  const signal = (name) => {
+    try {
+      process.kill(-run.pid, name);
+    } catch {} // it is gone
+  };
+  const disarm = onStop(() => signal('SIGTERM'));
+  const endRun = () => {
+    disarm();
+    signal('SIGKILL');
+  };
+  atEnd(t, endRun);
+  const said = { stdout: '', stderr: '' };
+  for (const stream of ['stdout', 'stderr']) run[stream].setEncoding('utf8').on('data', (text) => (said[stream] += text));
+  let exit = null;
+  const closed = new Promise((resolve) => run.once('close', (code, name) => resolve((exit = { code, signal: name }))));
+  const shown = () => `exit ${JSON.stringify(exit)}\nstdout:\n${said.stdout}\nstderr:\n${said.stderr}`;
+
+  const mark = path.join(marks, 'own.json');
+  await until(() => fs.existsSync(mark) || exit !== null, 'the own commands of the fixture to be there, or the end of the run');
+  assert.ok(fs.existsSync(mark), `the own commands of the fixture began before the run ended\n${shown()}`);
+  const member = JSON.parse(fs.readFileSync(mark, 'utf8'));
+  const group = Number(await ps('pgid', member.pid));
+  // When this test fails, or its run is stopped, nothing of that group outlives it.
+  const endGroup = endsWithTheRun(t, group, atEnd);
+  assert.match(await ps('command', group), /start\.sh own\b/, 'the own commands are in the group of start.sh own, which launch started');
+
+  signal('SIGTERM');
+  await noted(closed, 'the end of node test/run.js with own-stays.js');
+  endRun();
+  assert.equal(exit.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${shown()}`);
+  const lines = said.stderr.split('\n');
+  const after = lines.slice(lines.lastIndexOf(HANG_LINE) + 1);
+  assert.ok(lines.includes(HANG_LINE) && after.some((line) => /^still waiting for: the end of ".*start\.sh own"/.test(line)), `the stop names the wait for start.sh own\n${shown()}`);
+
+  // A living member answers SIGUSR2. One that the stop killed cannot, and is soon gone.
+  const answer = path.join(marks, 'own.alive');
+  if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+  await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} of the group to answer, or to be gone`);
+  const alive = fs.existsSync(answer);
+  endGroup();
+  assert.ok(!alive, `the group of start.sh own still has a living member after the stop: ${alive ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
+});

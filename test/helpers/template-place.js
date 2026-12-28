@@ -91,6 +91,16 @@ async function everyProcess(mark) {
   return found;
 }
 
+/** Whether the process group of this number still has a member. */
+function groupLives(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
 /** These processes and all that they started. */
 function withChildren(all, isFirst) {
   const pids = new Set(all.filter(isFirst).map((each) => each.pid));
@@ -207,15 +217,24 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
     }, 'all processes of the test to end');
   atEnd(t, stop);
 
-  /** Starts a program in a process group of its own. `ended` gives { code, output, ms }. */
+  /**
+   * Starts a program in a process group of its own. `ended` gives { code, output, ms }. From its start on, the group
+   * is ended at once when the run is stopped, and at the end of the test, until nothing of it is left: a program that
+   * the test killed, or that ended, can leave members behind, which stay its own. What leaves the group on purpose,
+   * as the keeper, the setup and the desktop do through `setsid -f`, is not in it.
+   */
   const launch = (command, args, { stdin = 'ignore', env: more = {} } = {}) => {
     const startedAt = Date.now();
     const child = spawn(command, args, { cwd: repo, env: { ...env, ...more }, detached: true, stdio: [stdin, 'pipe', 'pipe'] });
+    const done = endsWithTheRun(t, child.pid, atEnd);
     started.add(child.pid);
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (output += text));
     child.stdin?.on('error', () => {}); // nobody has to read it
-    const ended = once(child, 'close').then(([code]) => ({ code, output, ms: Date.now() - startedAt }));
+    const ended = once(child, 'close').then(([code]) => {
+      if (!groupLives(child.pid)) done(); // nothing of it is left, so its number is no longer ours
+      return { code, output, ms: Date.now() - startedAt };
+    });
     return { pid: child.pid, stdin: child.stdin, ended };
   };
 
