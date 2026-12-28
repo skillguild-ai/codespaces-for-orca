@@ -39,8 +39,11 @@ export function isGroupThere(pgid) {
 export async function startRun(t, name, env) {
   const tmp = await temporaryFolder(t);
   const marks = await temporaryFolder(t);
-  // FIXTURE_OWNER: the fixture stops its own run once this test process is gone (fixtures/stop/owner.js).
-  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, FIXTURE_OWNER: String(process.pid), ...env };
+  // FIXTURE_OWNER: the fixture stops its own run once this test process is gone (fixtures/stop/owner.js); a test
+  // may give a stand-in. FIXTURE_OBSERVER is always this test process, which stays while it asks what the run left.
+  const environment = {
+    ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, FIXTURE_OWNER: String(process.pid), ...env, FIXTURE_OBSERVER: String(process.pid),
+  };
   delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
   delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
   const run = spawn(process.execPath, [RUN, fixture(name)], { cwd: REPO, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });

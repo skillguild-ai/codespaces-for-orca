@@ -237,7 +237,7 @@ for (const [kind, what] of [['watch', 'the watching child of child.js'], ['conne
 }
 
 test('check: once the test process that runs core/check.sh is killed alone, the member of the script\'s group ends by itself, and answers no SIGUSR2', async (t) => {
-  const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: 'check' });
+  const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: 'check', FIXTURE_MEMBER_OWNER: 'self' });
   const member = await run.marked('check');
   const group = await groupOf(member.pid);
   const endGroup = endsWithTheRun(t, group, atEnd);

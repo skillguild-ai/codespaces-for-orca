@@ -12,9 +12,13 @@ const MEMBER = fileURLToPath(new URL('./member.js', import.meta.url));
 const which = process.env.FIXTURE_HELPER;
 const marks = process.env.FIXTURE_MARKS;
 const quoted = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
-/** `name`, first in the PATH of the script, becomes member.js, which ends once this process is gone. */
+// The owner of member.js: the test that observes this run (FIXTURE_OBSERVER), which stays while it asks whether a
+// member lives. So a member ends by itself only once that test is gone, and a stop that leaves it alive is seen.
+// With FIXTURE_MEMBER_OWNER=self it is this process, for the test that kills this process alone.
+const memberOwner = process.env.FIXTURE_MEMBER_OWNER === 'self' ? process.pid : Number(process.env.FIXTURE_OBSERVER) || process.pid;
+/** `name`, first in the PATH of the script, becomes member.js, which ends once its owner is gone. */
 const stays = (folder, name) =>
-  fs.writeFileSync(path.join(folder, name), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(MEMBER)} ${quoted(marks)} ${quoted(which)} ${process.pid}\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(folder, name), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(MEMBER)} ${quoted(marks)} ${quoted(which)} ${memberOwner}\n`, { mode: 0o755 });
 
 test(`${which}: the script never ends`, async (t) => {
   if (which === 'check') {
