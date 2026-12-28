@@ -4,7 +4,7 @@
 // Issue 53: no bot gets the path of a script that is not there or cannot work (at the end).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { inspect } from 'node:util';
@@ -342,5 +342,399 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     const before = fs.readFileSync(launcher, 'utf8');
     assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false });
     assert.equal(fs.readFileSync(launcher, 'utf8'), before);
+  });
+});
+
+// Issue 14: looking at or changing a bot's tools while another change for that same bot is still running.
+describe('the tools of a bot, when calls overlap', { concurrency: 4 }, () => {
+  const orcaSpawnWatchers = new Set();
+  let originalChildSpawn = null;
+
+  const kindOf = (argv) => {
+    const words = argv.slice(0, 3).filter((word) => !word.startsWith('-'));
+    if (words[0] === 'bot' && words[1] === 'tools' && ['add', 'rm'].includes(words[2])) return `bot tools ${words[2]}`;
+    return words.slice(0, 2).join(' ');
+  };
+  const botOfArgv = (argv) => {
+    const i = argv.indexOf('--bot');
+    return i >= 0 ? argv[i + 1] : null;
+  };
+
+  /**
+   * Observes every `orca` child process started and closed by the parent process for this test's
+   * `world.orca`, so ordering is recorded at spawn time even if a child starts logging late.
+   */
+  function watchOrcaSpawns(t, orcaBin) {
+    let seq = 0;
+    const calls = [];
+    const notify = (child, options) => {
+      if (options?.file !== orcaBin) return null;
+      const argv = Array.isArray(options?.args) ? options.args.slice(1) : [];
+      const call = { id: calls.length + 1, argv, kind: kindOf(argv), bot: botOfArgv(argv), startSeq: ++seq, endSeq: null };
+      calls.push(call);
+      return () => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          call.endSeq = ++seq;
+        };
+        child.once('close', finish);
+        child.once('error', finish);
+      };
+    };
+    if (orcaSpawnWatchers.size === 0) {
+      const baseSpawn = ChildProcess.prototype.spawn;
+      originalChildSpawn = baseSpawn;
+      ChildProcess.prototype.spawn = function spawn(options) {
+        const after = [];
+        for (const watcher of orcaSpawnWatchers) {
+          const attach = watcher(this, options);
+          if (attach) after.push(attach);
+        }
+        const result = baseSpawn.call(this, options);
+        for (const attach of after) attach();
+        return result;
+      };
+    }
+    orcaSpawnWatchers.add(notify);
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      orcaSpawnWatchers.delete(notify);
+      if (orcaSpawnWatchers.size === 0 && originalChildSpawn) {
+        ChildProcess.prototype.spawn = originalChildSpawn;
+        originalChildSpawn = null;
+      }
+    };
+    atEnd(t, stop);
+    return { calls, seq: () => seq, stop };
+  }
+
+  /** Controlled hold gate backed by a promise, so the test releases the held `orca` call explicitly. */
+  function holdAt(world, point, trace) {
+    world.change((state) => { state.holdAt = point; });
+    const gate = Promise.withResolvers();
+    let released = false;
+    let releasedSeq = null;
+    const done = gate.promise.then(() => {
+      releasedSeq = trace.seq();
+      world.release(point);
+    });
+    return {
+      reached: (caller) => world.reached(point, caller),
+      release: async () => {
+        if (!released) {
+          released = true;
+          gate.resolve();
+        }
+        await done;
+      },
+      releasedSeq: () => releasedSeq,
+    };
+  }
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  const describeCalls = (calls) =>
+    calls.map((c, i) => `#${i} ${c.kind}${c.bot ? `(${c.bot === RANGER.id ? 'Ranger' : c.bot === SCOUT.id ? 'Scout' : c.bot})` : ''} [${c.startSeq}..${c.endSeq}]`).join(', ');
+
+  function assertStrictOrder(calls, expectedKinds, label) {
+    assert.deepEqual(
+      calls.map((c) => c.kind),
+      expectedKinds,
+      `${label}: orca call order was [${describeCalls(calls)}]`,
+    );
+    for (let i = 0; i < calls.length; i += 1) {
+      assert.ok(calls[i].endSeq !== null, `${label}: call #${i} (${calls[i].kind}) did not close: [${describeCalls(calls)}]`);
+      if (i > 0) {
+        assert.ok(
+          calls[i - 1].endSeq < calls[i].startSeq,
+          `${label}: call #${i} (${calls[i].kind}, start=${calls[i].startSeq}) started before call #${i - 1} (${calls[i - 1].kind}, end=${calls[i - 1].endSeq}) finished: [${describeCalls(calls)}]`,
+        );
+      }
+    }
+  }
+
+  test('while giving the tools is under way, asking for the same bot waits and gives the new state, also across two cores', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools', 'orca bot tools add']) {
+      for (const shareCore of [true, false]) {
+        const label = `${point} (${shareCore ? 'same core' : 'two cores'})`;
+        const { world, core } = await make(t, { own: [OTHER] });
+        const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+        const trace = watchOrcaSpawns(t, world.orca);
+        const hold = holdAt(world, point, trace);
+        const giving = core.giveTools(RANGER.id);
+        let settledBeforeRelease = false;
+        let released = false;
+        let looking;
+        try {
+          await hold.reached(giving);
+          looking = other.botTools(RANGER.id).then((answer) => {
+            if (!released) settledBeforeRelease = true;
+            return answer;
+          });
+          await flush();
+        } finally {
+          released = true;
+          await hold.release();
+        }
+        assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${label}: giveTools`);
+        assert.deepEqual(await looking, { hasTools: true, isOwn: true }, `${label}: botTools`);
+        assert.equal(settledBeforeRelease, false, `${label}: look waited for giveTools to finish`);
+        assertStrictOrder(trace.calls, ['bot list', 'bot tools', 'bot tools add', 'bot tools', 'bot list', 'bot tools'], label);
+        assert.equal(trace.calls[3].bot, RANGER.id, `${label}: giveTools final read is for Ranger`);
+        assert.ok(trace.calls[3].endSeq < trace.calls[4].startSeq, `${label}: giveTools final read ended before look began`);
+        assert.ok(trace.calls[4].startSeq > hold.releasedSeq(), `${label}: look did not start orca before release`);
+        trace.stop();
+      }
+    }
+  });
+
+  test('while taking the tools back is under way, asking for the same bot waits and gives the new state, also across two cores', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools', 'orca bot tools rm']) {
+      for (const shareCore of [true, false]) {
+        const label = `${point} (${shareCore ? 'same core' : 'two cores'})`;
+        const { world, core } = await make(t, { own: [OTHER, OURS] });
+        const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+        const trace = watchOrcaSpawns(t, world.orca);
+        const hold = holdAt(world, point, trace);
+        const taking = core.takeTools(RANGER.id);
+        let settledBeforeRelease = false;
+        let released = false;
+        let looking;
+        try {
+          await hold.reached(taking);
+          looking = other.botTools(RANGER.id).then((answer) => {
+            if (!released) settledBeforeRelease = true;
+            return answer;
+          });
+          await flush();
+        } finally {
+          released = true;
+          await hold.release();
+        }
+        assert.deepEqual(await taking, { hasTools: false, isOwn: false }, `${label}: takeTools`);
+        assert.deepEqual(await looking, { hasTools: false, isOwn: false }, `${label}: botTools`);
+        assert.equal(settledBeforeRelease, false, `${label}: look waited for takeTools to finish`);
+        assertStrictOrder(trace.calls, ['bot list', 'bot tools', 'bot tools rm', 'bot tools', 'bot list', 'bot tools'], label);
+        assert.equal(trace.calls[3].bot, RANGER.id, `${label}: takeTools final read is for Ranger`);
+        assert.ok(trace.calls[3].endSeq < trace.calls[4].startSeq, `${label}: takeTools final read ended before look began`);
+        assert.ok(trace.calls[4].startSeq > hold.releasedSeq(), `${label}: look did not start orca before release`);
+        trace.stop();
+      }
+    }
+  });
+
+  test('when giving fails while another look waits for the same bot, giving fails as before, the look still gives the real state, and later calls work', async (t) => {
+    const cases = [
+      {
+        label: 'name-taken',
+        tools: { own: [OTHER, { ...OURS, detail: '/elsewhere/tools.sh' }] },
+        point: 'orca bot tools',
+        code: 'name-taken',
+        expectedCalls: ['bot list', 'bot tools', 'bot list', 'bot tools'],
+        lookStartsAt: 2,
+        setup: () => {},
+        after: async ({ core }) => {
+          assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false }, 'name-taken: later look');
+        },
+      },
+      {
+        label: 'tools-not-changed',
+        tools: { own: [OTHER] },
+        point: 'orca bot tools add',
+        code: 'tools-not-changed',
+        expectedCalls: ['bot list', 'bot tools', 'bot tools add', 'bot tools', 'bot list', 'bot tools'],
+        lookStartsAt: 4,
+        setup: ({ set }) => set({ fails: 'bot tools add' }),
+        after: async ({ core, set }) => {
+          set({ fails: null });
+          assert.deepEqual(await core.giveTools(RANGER.id), { hasTools: true, isOwn: true }, 'tools-not-changed: later giveTools');
+        },
+      },
+    ];
+    for (const one of cases) {
+      const place = await make(t, one.tools);
+      const { world, core } = place;
+      const other = world.core({ recordsDir: world.recordsDir });
+      one.setup(place);
+      const trace = watchOrcaSpawns(t, world.orca);
+      const hold = holdAt(world, one.point, trace);
+      const giving = core.giveTools(RANGER.id);
+      const givingFailure = failsWith(giving, one.code);
+      let settledBeforeRelease = false;
+      let released = false;
+      let looking;
+      try {
+        await hold.reached(giving.catch(() => {}));
+        looking = other.botTools(RANGER.id).then((answer) => {
+          if (!released) settledBeforeRelease = true;
+          return answer;
+        });
+        await flush();
+      } finally {
+        released = true;
+        await hold.release();
+      }
+      await givingFailure;
+      assert.deepEqual(await looking, { hasTools: false, isOwn: false }, `${one.label}: waiting look resolves cleanly`);
+      assert.equal(settledBeforeRelease, false, `${one.label}: look waited for failing giveTools`);
+      assertStrictOrder(trace.calls, one.expectedCalls, one.label);
+      assert.ok(
+        trace.calls[one.lookStartsAt - 1].endSeq < trace.calls[one.lookStartsAt].startSeq,
+        `${one.label}: failing giveTools finished before waiting look began`,
+      );
+      assert.ok(trace.calls[one.lookStartsAt].startSeq > hold.releasedSeq(), `${one.label}: look did not start orca before release`);
+      trace.stop();
+      await one.after(place);
+    }
+  });
+
+  test('two calls to give the tools to the same bot at the same time do not race and add them once', async (t) => {
+    for (const shareCore of [true, false]) {
+      const label = shareCore ? 'same core' : 'two cores';
+      const { world, core, added, namesOf } = await make(t, { own: [OTHER] });
+      const other = shareCore ? core : world.core({ recordsDir: world.recordsDir });
+      const trace = watchOrcaSpawns(t, world.orca);
+      const hold = holdAt(world, 'orca bot tools add', trace);
+      const first = core.giveTools(RANGER.id);
+      let second;
+      try {
+        await hold.reached(first);
+        second = other.giveTools(RANGER.id);
+        await flush();
+      } finally {
+        await hold.release();
+      }
+      assert.deepEqual(await Promise.all([first, second]), [{ hasTools: true, isOwn: true }, { hasTools: true, isOwn: true }], label);
+      assert.equal(added().length, 1, `${label}: added only once`);
+      assert.deepEqual(namesOf(RANGER), ['something-else', 'codespaces'], label);
+      assertStrictOrder(trace.calls, ['bot list', 'bot tools', 'bot tools add', 'bot tools', 'bot list', 'bot tools'], label);
+      assert.ok(trace.calls[3].endSeq < trace.calls[4].startSeq, `${label}: first giveTools final read ended before second giveTools began`);
+      assert.ok(trace.calls[4].startSeq > hold.releasedSeq(), `${label}: second giveTools did not start orca before release`);
+      trace.stop();
+    }
+  });
+
+  test('giving the tools and then taking them back on the same bot run in order and leave them taken back', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools add']) {
+      const { world, core, namesOf } = await make(t, { own: [OTHER] });
+      const trace = watchOrcaSpawns(t, world.orca);
+      const hold = holdAt(world, point, trace);
+      const giving = core.giveTools(RANGER.id);
+      let takingSettledBeforeRelease = false;
+      let released = false;
+      let taking;
+      try {
+        await hold.reached(giving);
+        taking = core.takeTools(RANGER.id).then((answer) => {
+          if (!released) takingSettledBeforeRelease = true;
+          return answer;
+        });
+        await flush();
+      } finally {
+        released = true;
+        await hold.release();
+      }
+      assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${point}: giveTools`);
+      assert.deepEqual(await taking, { hasTools: false, isOwn: false }, `${point}: takeTools`);
+      assert.equal(takingSettledBeforeRelease, false, `${point}: takeTools waited for giveTools`);
+      assertStrictOrder(
+        trace.calls,
+        ['bot list', 'bot tools', 'bot tools add', 'bot tools', 'bot list', 'bot tools', 'bot tools rm', 'bot tools'],
+        point,
+      );
+      assert.ok(trace.calls[3].endSeq < trace.calls[4].startSeq, `${point}: giveTools final read ended before takeTools began`);
+      assert.ok(trace.calls[4].startSeq > hold.releasedSeq(), `${point}: takeTools did not start orca before release`);
+      trace.stop();
+      assert.deepEqual(await core.botTools(RANGER.id), { hasTools: false, isOwn: false }, `${point}: final botTools`);
+      assert.deepEqual(namesOf(RANGER), ['something-else'], `${point}: final tools`);
+    }
+  });
+
+  test('three overlapping calls on the same bot stay serialized when the first finishes while the second is still running', async (t) => {
+    const { world, core } = await make(t, { own: [OTHER] });
+    const trace = watchOrcaSpawns(t, world.orca);
+    const holdFirst = holdAt(world, 'orca bot tools', trace);
+    let holdSecond = null;
+    const firstLook = core.botTools(RANGER.id);
+    let giving;
+    let thirdLook;
+    let givingSettledEarly = false;
+    let thirdSettledEarly = false;
+    let firstReleased = false;
+    let secondReleased = false;
+    try {
+      await holdFirst.reached(firstLook);
+      giving = core.giveTools(RANGER.id).then((answer) => {
+        if (!firstReleased) givingSettledEarly = true;
+        return answer;
+      });
+      await flush();
+
+      holdSecond = holdAt(world, 'orca bot tools add', trace);
+      firstReleased = true;
+      await holdFirst.release();
+      assert.deepEqual(await firstLook, { hasTools: false, isOwn: false }, 'call 1: initial look');
+
+      await holdSecond.reached(giving);
+      thirdLook = core.botTools(RANGER.id).then((answer) => {
+        if (!secondReleased) thirdSettledEarly = true;
+        return answer;
+      });
+      await flush();
+    } finally {
+      firstReleased = true;
+      secondReleased = true;
+      await holdFirst.release();
+      if (holdSecond) await holdSecond.release();
+    }
+    assert.deepEqual(await giving, { hasTools: true, isOwn: true }, 'call 2: giveTools');
+    assert.deepEqual(await thirdLook, { hasTools: true, isOwn: true }, 'call 3: trailing look');
+    assert.equal(givingSettledEarly, false, 'call 2 waited for call 1');
+    assert.equal(thirdSettledEarly, false, 'call 3 waited for call 2');
+    assertStrictOrder(
+      trace.calls,
+      ['bot list', 'bot tools', 'bot list', 'bot tools', 'bot tools add', 'bot tools', 'bot list', 'bot tools'],
+      'three overlapping calls',
+    );
+    assert.ok(trace.calls[1].endSeq < trace.calls[2].startSeq, 'call 1 finished before call 2 began');
+    assert.ok(trace.calls[2].startSeq > holdFirst.releasedSeq(), 'call 2 did not start orca before call 1 was released');
+    assert.equal(trace.calls[5].bot, RANGER.id, 'call 2 final read is for Ranger');
+    assert.ok(trace.calls[5].endSeq < trace.calls[6].startSeq, 'call 2 final read ended before call 3 began');
+    assert.ok(trace.calls[6].startSeq > holdSecond.releasedSeq(), 'call 3 did not start orca before call 2 was released');
+    trace.stop();
+  });
+
+  test('while giving the tools to one bot is held, asking for another bot answers at once with its own state', async (t) => {
+    for (const point of ['orca bot list', 'orca bot tools add']) {
+      const { world, core, launcher } = await make(t, { own: [OTHER] });
+      world.change(({ orca }) => {
+        orca.tools[SCOUT.id] = { own: [OTHER, { ...OURS, detail: launcher }] };
+      });
+      const trace = watchOrcaSpawns(t, world.orca);
+      const hold = holdAt(world, point, trace);
+      let givingSettled = false;
+      const giving = core.giveTools(RANGER.id).then((answer) => {
+        givingSettled = true;
+        return answer;
+      });
+      try {
+        await hold.reached(giving);
+        const scout = await core.botTools(SCOUT.id);
+        assert.deepEqual(scout, { hasTools: true, isOwn: true }, `${point}: Scout answered with its own state`);
+        assert.equal(givingSettled, false, `${point}: Ranger was still held when Scout answered`);
+      } finally {
+        await hold.release();
+      }
+      assert.deepEqual(await giving, { hasTools: true, isOwn: true }, `${point}: Ranger finished after release`);
+      const heldCall = trace.calls.find((c) => `orca ${c.kind}` === point);
+      const scoutLook = trace.calls.find((c) => c.kind === 'bot tools' && c.bot === SCOUT.id);
+      assert.ok(heldCall && scoutLook, `${point}: both held Ranger call and Scout look were observed`);
+      assert.ok(scoutLook.endSeq < heldCall.endSeq, `${point}: Scout look completed while Ranger was still held`);
+      trace.stop();
+    }
   });
 });
