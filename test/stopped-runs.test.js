@@ -201,8 +201,14 @@ for (const [kind, what] of [['watch', 'the watching child of child.js'], ['conne
     const { pid, holder, ping, pong } = await run.marked(`${kind}+stopped`);
     const endHolder = endsAlone(t, holder);
     // A stopped process ends nothing by itself: this one kills it once this test process is gone, also killed hard.
-    const keeper = spawn(process.execPath, [ENDS_AT_EOF, String(holder)], { stdio: ['pipe', 'ignore', 'ignore'] });
-    atEnd(t, () => keeper.stdin.end());
+    // It has a group of its own, so a kill of the run's group leaves it. At the end it is told "done" once the holder
+    // is ended, so that it sends no kill to a pid that may be another process's by then.
+    const keeper = spawn(process.execPath, [ENDS_AT_EOF, String(holder)], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    keeper.stdin.on('error', () => {}); // gone already: it has killed the holder, or was told "done"
+    atEnd(t, () => {
+      endHolder();
+      keeper.stdin.end('done\n');
+    });
     await killAlone(pid, 'the test process of owned.js');
     fs.writeFileSync(ping, '');
     process.kill(holder, 'SIGCONT');
