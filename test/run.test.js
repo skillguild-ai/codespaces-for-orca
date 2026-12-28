@@ -1,21 +1,16 @@
 // test/run.js, the command that `npm test` runs. It runs `node --test` with the same arguments, passes its
 // output and its exit code on, and when the run is stopped, it tells what the test processes still waited
-// for. Each run here is a process group of its own, stopped as the limit around a run stops it, with
-// `kill(-pid)`. A stop is sent when the fixtures have marked that they wait, never after a time.
+// for. Each run here is a process group of its own (fixtures/run/runs.js), stopped as the limit around a run
+// stops it, with `kill(-pid)`. A stop is sent when the fixtures have marked that they wait, never after a time.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { noted } from './helpers/waiting.js';
+import { endsWithTheRun, runToEnd } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
+import { fixture, start } from './fixtures/run/runs.js';
 
-const REPO = fileURLToPath(new URL('..', import.meta.url));
-const RUN = fileURLToPath(new URL('./run.js', import.meta.url));
-const fixture = (name) => fileURLToPath(new URL(`./fixtures/run/${name}`, import.meta.url));
 const NOTES = 'CODESPACES_FOR_ORCA_NOTES';
 // Set for the run of an empty project below. Should that run reach this file all the same, it must not
 // start these runs again inside it.
@@ -29,70 +24,6 @@ const REPORTERS = [
   `--test-reporter=${fixture('reporter-stderr.js')}`,
   '--test-reporter-destination=stderr',
 ];
-
-function killGroup(pid) {
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch (error) {
-    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
-  }
-}
-
-/**
- * Starts `node test/run.js <args>` (or, with `direct`, `node --test <args>`) in a process group of its own,
- * with a temporary folder of its own as TMPDIR, and its output in pipes or in files.
- */
-async function start(t, { args = [], direct = false, output = 'pipe', cwd = REPO, env = {} } = {}) {
-  const tmp = await temporaryFolder(t);
-  const marks = await temporaryFolder(t);
-  const files = output === 'file' ? { out: path.join(marks, 'stdout.txt'), err: path.join(marks, 'stderr.txt') } : null;
-  const fds = files ? [fs.openSync(files.out, 'w'), fs.openSync(files.err, 'w')] : null;
-  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, ...env };
-  delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
-  delete environment[NOTES]; // the folder of the run around this one
-  const command = direct ? ['--test', ...args] : [RUN, ...args];
-  const run = spawn(process.execPath, command, { cwd, env: environment, detached: true, stdio: ['ignore', ...(fds ?? ['pipe', 'pipe'])] });
-  if (fds) for (const fd of fds) fs.closeSync(fd);
-  atEnd(t, () => killGroup(run.pid));
-  const chunks = { out: [], err: [] };
-  if (!fds) {
-    run.stdout.on('data', (chunk) => chunks.out.push(chunk));
-    run.stderr.on('data', (chunk) => chunks.err.push(chunk));
-  }
-  let exit = null;
-  const exited = new Promise((resolve) => run.once('exit', (code, signal) => resolve((exit = { code, signal }))));
-  const closed = fds ? exited : once(run, 'close');
-  const what = `${direct ? 'node --test' : 'node test/run.js'} ${args.map((arg) => path.basename(arg)).join(' ')}`;
-
-  /** Waits for the end, then kills what is left of the group, and gives the exit and the whole output. */
-  async function end() {
-    await noted(exited, `the end of ${what}`);
-    killGroup(run.pid);
-    await noted(closed, `the output of ${what} to close`);
-    const stdout = files ? fs.readFileSync(files.out, 'utf8') : Buffer.concat(chunks.out).toString('utf8');
-    const stderr = files ? fs.readFileSync(files.err, 'utf8') : Buffer.concat(chunks.err).toString('utf8');
-    return { ...exit, stdout, stderr };
-  }
-
-  /** Waits until the fixtures have marked that they wait; fails when the run ends first. Gives the marks. */
-  async function marked(...names) {
-    const markFiles = names.map((name) => path.join(marks, `${name}.json`));
-    const all = () => markFiles.every((file) => fs.existsSync(file));
-    await until(() => all() || exit !== null, `the marks of ${names.join(', ')} in ${what}, or its end`);
-    if (!all()) {
-      const ended = await end();
-      assert.fail(`${what} ended (${JSON.stringify({ code: ended.code, signal: ended.signal })}) before ${names.join(', ')} marked that it waits\nstdout:\n${ended.stdout}\nstderr:\n${ended.stderr}`);
-    }
-    return Object.fromEntries(names.map((name, i) => [name, JSON.parse(fs.readFileSync(markFiles[i], 'utf8'))]));
-  }
-
-  const markOf = (name) => {
-    const file = path.join(marks, `${name}.json`);
-    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  };
-
-  return { run, tmp, end, marked, markOf, stop: (signal) => process.kill(-run.pid, signal) };
-}
 
 const shown = (ended) => `exit ${JSON.stringify({ code: ended.code, signal: ended.signal })}\nstdout:\n${ended.stdout}\nstderr:\n${ended.stderr}`;
 
@@ -253,7 +184,8 @@ if (process.env[INNER]) {
   });
 
   test('the open waits of every test process are told, each once', async (t) => {
-    const wrapped = await start(t, { args: [fixture('waits.js'), fixture('blocks.js')] });
+    // Both files must run at once, also where node would give the run one slot on a small computer.
+    const wrapped = await start(t, { args: ['--test-concurrency=2', fixture('waits.js'), fixture('blocks.js')] });
     await wrapped.marked('waits', 'blocks');
     wrapped.stop('SIGTERM');
     const ended = await wrapped.end();
@@ -285,4 +217,71 @@ if (process.env[INNER]) {
     assertExit(ended, codeOf('SIGKILL'));
     assertNothingLeft(wrapped.tmp, ended);
   });
+
+  test('a stop report larger than a pipe holds reaches a reader that begins late, the last line too, and the exit stays 143', async (t) => {
+    const wrapped = await start(t, { args: [fixture('big-notes.js')], holdStderr: true });
+    const marks = await wrapped.marked('big-notes');
+    wrapped.stop('SIGTERM');
+    // run.js removes its notes folder right before it writes its report: from then on it writes into a pipe
+    // that nobody reads, until here the reading begins.
+    await until(() => !fs.existsSync(marks['big-notes'].notes) || wrapped.exited() !== null, 'test/run.js to remove its notes folder, before its report');
+    wrapped.readStderr();
+    const ended = await wrapped.end();
+
+    assertExit(ended, codeOf('SIGTERM'));
+    const waits = [
+      `a large note of big-notes.js: ${'a'.repeat(300_000)} the end of the first`,
+      `a second large note of big-notes.js: ${'b'.repeat(300_000)} the end of the second`,
+      'the last note of big-notes.js',
+    ];
+    assert.ok(ended.stderr.endsWith('still waiting for: the last note of big-notes.js\n'), `the last line arrived, and is the last (stderr has ${ended.stderr.length} characters, ends with ${JSON.stringify(ended.stderr.slice(-80))})`);
+    assertHangTold(ended, 'SIGTERM', waits);
+  });
+
+  test('an interrupt of the outer run, while an inner run of its test is blocked, leaves no member of the inner group alive', async (t) => {
+    const pipes = await temporaryFolder(t);
+    const fifo = path.join(pipes, 'member.fifo');
+    const made = await runToEnd('mkfifo', [fifo]);
+    assert.equal(made.status, 0, made.stderr);
+    const member = readFifo(t, fifo);
+    const outer = await start(t, { args: [fixture('nests.js')], env: { FIXTURE_FIFO: fifo } });
+    const { nests } = await outer.marked('nests');
+    const endInner = endsWithTheRun(t, nests.inner, atEnd); // in case this test is stopped itself
+    await until(() => member.text.includes('ready\n') || member.ended, 'the member of the inner group to say that it is ready');
+    assert.ok(member.text.includes('ready\n'), 'the member of the inner group was ready');
+    outer.stop('SIGTERM');
+    const ended = await outer.end();
+
+    assertExit(ended, codeOf('SIGTERM'));
+    assertHangTold(ended, 'SIGTERM', ['the end of node test/run.js blocks-with-member.js']);
+    // The kill of the inner group, if any, came before the outer run ended: a member killed then cannot
+    // answer, and its pipe ends.
+    try {
+      process.kill(-nests.inner, 'SIGUSR2');
+    } catch (error) {
+      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
+    }
+    await until(() => member.ended || member.text.includes('alive\n'), 'the member of the inner group to answer, or its pipe to end');
+    endInner();
+    assert.ok(!member.text.includes('alive\n'), 'no member of the inner group answered: it was killed at the stop');
+    assert.ok(member.ended, 'the pipe of the member ended');
+  });
+}
+
+/** Reads the named pipe as it comes. Once the test is over, a pipe that nobody opened for writing is let go. */
+function readFifo(t, fifo) {
+  const seen = { text: '', ended: false };
+  const stream = fs.createReadStream(fifo, { encoding: 'utf8' });
+  stream.on('data', (text) => (seen.text += text));
+  stream.on('end', () => (seen.ended = true));
+  stream.on('error', () => (seen.ended = true));
+  atEnd(t, async () => {
+    if (!seen.ended) {
+      try {
+        fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); // ends a read that still waits to open
+      } catch {} // ENXIO: the read has not begun to open, or has ended
+    }
+    stream.destroy();
+  });
+  return seen;
 }

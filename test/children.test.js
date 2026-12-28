@@ -7,8 +7,8 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { trackChildren } from './helpers/children.js';
-import { noted } from './helpers/waiting.js';
-import { until } from './helpers/world.js';
+import { endsWithTheRun, noted } from './helpers/waiting.js';
+import { atEnd, until } from './helpers/world.js';
 import { startWithExecFile, startWithSpawn } from './fixtures/children/start-by-name.js';
 
 const STAYS = fileURLToPath(new URL('./fixtures/children/stays.js', import.meta.url));
@@ -164,16 +164,21 @@ async function startArming(t, mode) {
   let exit = null;
   const exited = new Promise((resolve) => runner.once('exit', (code, signal) => resolve((exit = { code, signal }))));
   let group = null;
-  t.after(async () => {
-    killGroup(runner.pid);
-    if (group) killGroup(group);
+  let endMember = () => {};
+  // Last at the end of the test: once both groups were killed and the pipe ended, the arms are taken back.
+  atEnd(t, async () => {
     await noted(pipeEnded, 'the pipe of the group member to end');
+    endRunner();
+    endMember();
   });
+  // Armed at once: a stop of this process kills each group synchronously, also while the test still waits.
+  const endRunner = endsWithTheRun(t, runner.pid, atEnd);
   const shown = () => `exit ${JSON.stringify(exit)}\nstdout:\n${out}\nstderr:\n${err}\nmember:\n${member}`;
 
   await until(() => exit !== null || (out.includes('\n') && member.includes('ready\n')), 'arms-on-stop.js to arm its work and its member to be ready, or its end');
   assert.equal(exit, null, `arms-on-stop.js stays until it is stopped\n${shown()}`);
   ({ group } = JSON.parse(out.split('\n')[0]));
+  endMember = endsWithTheRun(t, group, atEnd);
 
   return {
     group,
