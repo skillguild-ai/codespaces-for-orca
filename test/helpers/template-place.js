@@ -21,6 +21,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bothLists, SCRIPT as CHECK } from './check-place.js';
+import { endsWithTheRun, note, noted, onStop } from './waiting.js';
 import { atEnd, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
@@ -44,23 +45,30 @@ export const STATE = '.orca-keeper';
 export const KEPT = ['.orca', '.orca-remote', '.claude', '.codex', '.copilot', '.gemini', 'orca'];
 export const NOTIFY = '/Codespaces.Grpc.CodespaceHostService.v1.CodespaceHost/NotifyCodespaceOfClientActivity';
 
-/** Waits for a condition, never for a fixed time. */
-export async function waitFor(condition, what, limit = 40_000) {
-  const giveUpAt = Date.now() + limit;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${typeof what === 'function' ? what() : what}`);
-    await pause(50);
+/** Waits for a condition, never for a fixed time, and with no deadline: see waiting.js. */
+export async function waitFor(condition, what) {
+  const done = note(what);
+  try {
+    for (;;) {
+      const value = await condition();
+      if (value) return value;
+      await pause(50);
+    }
+  } finally {
+    done();
   }
 }
 
-/** All processes of this computer that are not dead: { pid, parent, group, command, marked }. */
+/**
+ * All processes of this computer that are not dead: { pid, parent, group, command, marked, state, wchan }. `state` is
+ * the letter of the system (S: it sleeps until something comes, such as the end of a child). `wchan`, only on Linux
+ * and only where it can be read, names what it sleeps in, such as do_wait; elsewhere it is ''.
+ */
 async function everyProcess(mark) {
   if (process.platform !== 'linux') {
     const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,ppid=,pgid=,stat=,command='], { maxBuffer: 64 * 1024 ** 2 });
     return stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line)).filter((found) => found && !found[4].startsWith('Z'))
-      .map(([, pid, parent, group, , command]) => ({ pid: +pid, parent: +parent, group: +group, command, marked: command.includes(mark) }));
+      .map(([, pid, parent, group, stat, command]) => ({ pid: +pid, parent: +parent, group: +group, command, marked: command.includes(mark), state: stat[0], wchan: '' }));
   }
   const found = [];
   for (const pid of fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
@@ -73,10 +81,80 @@ async function everyProcess(mark) {
       try {
         marked ||= read('environ').includes(mark);
       } catch {} // it belongs to somebody else
-      found.push({ pid: +pid, parent: +parent, group: +group, command, marked });
+      let wchan = '';
+      try {
+        wchan = read('wchan').trim().replace(/^0$/, ''); // 0: the system does not say
+      } catch {} // it cannot be read here
+      found.push({ pid: +pid, parent: +parent, group: +group, command, marked, state, wchan });
     } catch {} // it ended meanwhile
   }
   return found;
+}
+
+/** Whether the process group of this number still has a member. */
+function groupLives(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A detached process group is ended by the stop work of the test that started it (`endsWithTheRun`), and also when
+// that test is gone with no stop work at all, as after a SIGKILL: a guard apart from both groups reads a pipe whose
+// other end only the test holds. When that pipe ends without "done", the guard kills the group. The scripts of the
+// template cannot watch such a pipe themselves. A gate in front of the command lets it run only once the guard is
+// there: until then the command waits for "go" on its fd 3, which also only the test holds, and ends if that pipe
+// ends first. So nothing of the group runs unguarded. The command keeps the pid and the group of the gate (exec).
+const GATE = 'read -r word <&3 && [ "$word" = go ] || exit 125; exec 3<&-; exec "$@"';
+const GUARD = 'read -r word; [ "$word" = done ] || kill -s KILL -- "-$1" 2>/dev/null; exit 0';
+const GUARD_NAME = 'guard-of-group';
+
+/** The guards that watch the process group `group` for the test that started it: their pids. */
+export async function guardsOf(group) {
+  const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,command='], { maxBuffer: 64 * 1024 ** 2 });
+  const guard = new RegExp(`^\\s*(\\d+)\\s.*\\s${GUARD_NAME} ${group}$`);
+  return stdout.split('\n').map((line) => guard.exec(line)).filter(Boolean).map(([, pid]) => Number(pid));
+}
+
+/**
+ * Spawns `command` as a process group of its own that ends with the test (t), at a stop of the run, and when this
+ * process is gone without any stop work. Gives { child, done }: `done` ends what is left of the group and takes all
+ * three back, for when the group is over. `options` are those of spawn, `stdio` with three entries at most.
+ */
+function startOwned(t, command, args, { stdio = ['ignore', 'pipe', 'pipe'], ...options } = {}) {
+  const child = spawn('/bin/sh', ['-c', GATE, 'gate', command, ...args], { ...options, detached: true, stdio: [...stdio, 'pipe'] });
+  const gate = child.stdio[3];
+  gate.on('error', () => {}); // the command can be gone already
+  let guard = null;
+  try {
+    guard = spawn('/bin/sh', ['-c', GUARD, GUARD_NAME, String(child.pid)], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: SYSTEM } });
+  } catch {} // no guard: the gate ends the command below
+  guard?.on('error', () => {}).unref();
+  guard?.stdin.on('error', () => {}).unref();
+  // Once the test has ended the group itself, the guard goes, so that it kills no number that another group has
+  // taken since. atEnd runs its work last first: this comes after the kill at the end, and so it does at a stop.
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    guard?.stdin.end('done\n');
+  };
+  atEnd(t, release);
+  const ends = endsWithTheRun(t, child.pid, atEnd);
+  const disarm = onStop(release);
+  // Only once the guard is there does the command run. Without one, it ends at the gate (exit 125).
+  if (guard?.pid) gate.end('go\n');
+  else gate.end();
+  return {
+    child,
+    done: () => {
+      ends();
+      disarm();
+      release();
+    },
+  };
 }
 
 /** These processes and all that they started. */
@@ -181,7 +259,7 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
     waitFor(async () => {
       const all = await keepers();
       return all.length === 1 && all[0];
-    }, 'exactly one keeper to run', 20_000);
+    }, 'exactly one keeper to run');
   /** As when the Codespace stops: every process is gone at once. */
   const stop = () =>
     waitFor(async () => {
@@ -195,15 +273,24 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
     }, 'all processes of the test to end');
   atEnd(t, stop);
 
-  /** Starts a program in a process group of its own. `ended` gives { code, output, ms }. */
+  /**
+   * Starts a program in a process group of its own. `ended` gives { code, output, ms }. From its start on, the group
+   * is ended at once when the run is stopped, at the end of the test, and when this process is gone without any stop
+   * work (startOwned), until nothing of it is left: a program that the test killed, or that ended, can leave members
+   * behind, which stay its own. What leaves the group on purpose, as the keeper, the setup and the desktop do through
+   * `setsid -f`, is not in it: the place ends those with the test, but not after a SIGKILL of this process.
+   */
   const launch = (command, args, { stdin = 'ignore', env: more = {} } = {}) => {
     const startedAt = Date.now();
-    const child = spawn(command, args, { cwd: repo, env: { ...env, ...more }, detached: true, stdio: [stdin, 'pipe', 'pipe'] });
+    const { child, done } = startOwned(t, command, args, { cwd: repo, env: { ...env, ...more }, stdio: [stdin, 'pipe', 'pipe'] });
     started.add(child.pid);
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (output += text));
     child.stdin?.on('error', () => {}); // nobody has to read it
-    const ended = once(child, 'close').then(([code]) => ({ code, output, ms: Date.now() - startedAt }));
+    const ended = once(child, 'close').then(([code]) => {
+      if (!groupLives(child.pid)) done(); // nothing of it is left, so its number is no longer ours
+      return { code, output, ms: Date.now() - startedAt };
+    });
     return { pid: child.pid, stdin: child.stdin, ended };
   };
 
@@ -298,7 +385,15 @@ exec ${onSystem('curl')} "\${words[@]}"
   }
   // When nobody tests any more, a keeper or a desktop.sh that was left over ends here.
   const minute = write(at('said', 'minute'), '0.3\n');
+  // With a file hold-sleep-<its words>, it waits at its entry until the test lets it go (holdSleeps).
   program(path.join(bin, 'sleep'), `
+if [ -e ${quoted(said)}/hold-sleep-"$*" ]; then
+  echo "$$" >> ${quoted(said)}/held-sleep-"$*"
+  while [ ! -e ${quoted(said)}/go-sleep-$$ ]; do
+    kill -0 ${process.pid} 2>/dev/null || exit 1
+    ${onSystem('sleep')} 0.1
+  done
+fi
 [ "$*" != 60 ] || echo 60 >> ${quoted(at('said', 'sleeps'))}
 case "$*" in *m) seconds=$((\${1%m} * 60)) ;; *) seconds=\${1%s} ;; esac
 case $seconds in '' | *[!0-9]*) seconds=0 ;; esac
@@ -493,6 +588,35 @@ ${last}
     waitsFor: (name) => `while [ ! -e ${quoted(at('said', name))} ]; do ${onSystem('sleep')} 0.1; done`,
     letGo: (name) => write(at('said', name), ''),
     /**
+     * From now on each `sleep <words>` waits at its entry, before it does anything, until the test lets it go.
+     * `held()` gives the pids of those that came there, in their order. `letGo()` lets them go, and holds no more.
+     */
+    holdSleeps(words) {
+      const hold = at('said', `hold-sleep-${words}`);
+      const held = () => linesOf(at('said', `held-sleep-${words}`)).map(Number);
+      write(hold, '');
+      return {
+        held,
+        letGo() {
+          fs.rmSync(hold, { force: true });
+          for (const pid of held()) write(at('said', `go-sleep-${pid}`), '');
+        },
+      };
+    },
+    /**
+     * A trace for the shells of a run: bash writes each command, as it names it, just before it runs it. `env` goes into
+     * the environment of the run (BASH_ENV, which every bash reads first), `commands()` gives the lines so far.
+     */
+    traced() {
+      texts += 1;
+      const file = at('said', `trace-${texts}`);
+      const first = write(at('said', `trace-${texts}.sh`), `codespaces_for_orca_trace=${quoted(file)}
+set -o functrace
+trap 'printf "%s\\n" "$BASH_COMMAND" >> "$codespaces_for_orca_trace" 2>/dev/null || :' DEBUG
+`);
+      return { env: { BASH_ENV: first }, commands: () => linesOf(file) };
+    },
+    /**
      * For a stand-in that never ends. The time of the command `timeout` that it runs under is over at
      * once: SIGALRM tells that to `timeout`, which then does all the rest as it does it later. With
      * no such command it hangs. `stubborn` does not listen to the first signal, so it must be killed.
@@ -527,6 +651,12 @@ ${place.timeIsUp()}`;
     /** For a stand-in that leaves a program running in the background, tied to nothing but what it inherits. */
     LEAVES: `${onSystem('sleep')} 600 </dev/null >/dev/null 2>&1 & echo $! >> ${quoted(at('said', 'left'))}`,
     leftRunning,
+    /**
+     * Spawns a process group outside `launch`, with spawn's options: it ends at once when the run is stopped, when the
+     * test ends, and when this process is gone without any stop work. Gives { child, done }; call `done` once the
+     * group is over, which ends what is left of it and takes all that back.
+     */
+    startOwned: (command, args, options) => startOwned(t, command, args, options),
     /** For a stand-in that prints this text. */
     prints(text) {
       const file = at('said', `text-${(texts += 1)}`);
@@ -542,13 +672,15 @@ ${place.timeIsUp()}`;
       assert.ok(fs.existsSync(file), `template/${name} is there`);
       return file;
     },
-    /** Runs a command to its end. It must not wait for what goes on in the background. */
+    /**
+     * Runs a command to its end. It must not wait for what goes on in the background, such as the keeper, which
+     * runs until the test ends it: one that waits for it never ends, and the guard of the run names it (waiting.js).
+     */
     async ends(command, args, { stdin, ...options } = {}) {
       const child = launch(command, args, { ...options, stdin: stdin === undefined ? 'ignore' : 'pipe' });
       if (stdin !== undefined) child.stdin.write(stdin); // and it stays open
-      const ended = await Promise.race([child.ended, pause(20_000, null, { ref: false })]);
+      const ended = await noted(child.ended, `the end of "${args.join(' ')}" and of its output, which must not wait for what goes on in the background`);
       child.stdin?.destroy();
-      assert.ok(ended, `"${args.join(' ')}" returns within a few seconds, and so does whoever reads its output`);
       assert.equal(ended.code, 0, `"${args.join(' ')}" ends with exit code 0: ${ended.output}`);
       return { ...ended, pid: child.pid };
     },
@@ -682,10 +814,23 @@ esac`);
       return launch('bash', [place.script('keeper.sh'), state], options);
     },
     log: () => linesOf(path.join(state, 'keeper.log')),
-    /** The next `count` lines of the log. The round that is under way now does not count: it may have begun before a change. */
-    async next(count = 1, limit) {
+    /**
+     * The next `count` lines of the log. The round that is under way now does not count: it may have begun before a change.
+     * Each round writes its line and only then begins its minute (`sleeps`). So once enough rounds began their minute
+     * since, a line that is still missing never comes, and that fails here.
+     */
+    async next(count = 1) {
       const from = place.log().length + 1;
-      await waitFor(() => place.log().length >= from + count, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`, limit);
+      // Counted after the log was read. The first minute that begins from now on can be that of a line read just now.
+      const rounds = place.sleeps();
+      const enough = rounds + count + 2;
+      await waitFor(() => {
+        if (place.log().length >= from + count) return true;
+        if (place.sleeps() < enough) return false;
+        const log = place.log(); // read again: its lines were written before these minutes began
+        assert.ok(log.length >= from + count, `${place.sleeps() - rounds} rounds of the keeper began their minute, but only ${Math.max(0, log.length - from + 1)} of the ${count + 1} lines that they write came into the log, which ends with: ${log.slice(-3).join(' | ')}`);
+        return true;
+      }, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`);
       return place.log().slice(from, from + count).map((line) => {
         assert.match(line, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ./, 'each line begins with a time');
         return line.slice(21);

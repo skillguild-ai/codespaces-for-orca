@@ -16,25 +16,27 @@ import { MARK, markFor, templateFiles } from '../../core/template.js';
 import { openGit } from './git-objects.js';
 import { assertNoToken, atEnd, botOf, elsewhere, makeWorld, RANGER, START } from './world.js';
 import { assertTimes } from './texts.js';
+import { note } from './waiting.js';
 
 const SERVER = fileURLToPath(new URL('../../bin/server.js', import.meta.url));
 const CLOCK = new URL('./server-clock.js', import.meta.url);
-/**
- * So long, in real time, may one wait for the server take before the test gives up. The time of the server goes
- * faster, but each round of it starts a real program: 36 of them take half a minute on a busy machine.
- */
-const PATIENCE_MS = 100_000;
 
 export const test = (name, work) => it(name, { timeout: 300_000 }, work);
 
-/** As `until` of world.js, which gives up after 20 seconds, with the patience that a server needs. */
+/**
+ * Waits for the server, as `until` of world.js, and with no deadline either (waiting.js). The time of the server
+ * goes faster, but each round of it starts a real program: 36 of them take half a minute on a busy machine.
+ */
 export async function patiently(condition, what) {
-  const giveUpAt = Date.now() + PATIENCE_MS;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${typeof what === 'function' ? what() : what}`);
-    await pause(5);
+  const done = note(what);
+  try {
+    for (;;) {
+      const value = await condition();
+      if (value) return value;
+      await pause(5);
+    }
+  } finally {
+    done();
   }
 }
 
@@ -171,7 +173,11 @@ function startServer(t, place, session) {
   clock.searchParams.set('folder', path.join(world.root, 'small github'));
   const child = spawn(process.execPath, ['--import', clock.href, SERVER], {
     cwd: world.root,
-    env: { HOME: place.home, PATH: place.PATH, TMPDIR: os.tmpdir(), ...(session && { ORCA_AGENT_SESSION_ID: session }) },
+    // The notes folder of test/run.js too: a held stand-in of a call of the server notes its hold there.
+    env: {
+      HOME: place.home, PATH: place.PATH, TMPDIR: os.tmpdir(), ...(session && { ORCA_AGENT_SESSION_ID: session }),
+      ...(process.env.CODESPACES_FOR_ORCA_NOTES && { CODESPACES_FOR_ORCA_NOTES: process.env.CODESPACES_FOR_ORCA_NOTES }),
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let errors = '';

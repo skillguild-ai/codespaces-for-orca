@@ -10,7 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { everyFile, makePlace } from './check-place.js';
 import { makeNoticePlace } from './notice-place.js';
-import { allBytesIn, assertNothingOf, atEnd, isAlive, startChild, until } from './world.js';
+import { watchOwnSleep } from './own-sleep.js';
+import { endsWithTheRun, noted } from './waiting.js';
+import { allBytesIn, assertNothingOf, atEnd, isAlive, startChild, temporaryFolder, until } from './world.js';
 
 export const SCRIPT = fileURLToPath(new URL('../../core/sign-ins.sh', import.meta.url));
 export const LABELS = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', copilot: 'GitHub Copilot' };
@@ -48,6 +50,8 @@ export async function makeScriptPlace(t) {
   const [bin, log, refused, state] = [at('tools'), at('tools.log'), at('tools.refused'), at('state of orca')];
   for (const folder of [bin, state]) fs.mkdirSync(folder);
   atEnd(t, () => hanging().filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+  // A sleep of the script itself is noted, and does not hold it up (own-sleep.js).
+  const ownSleep = watchOwnSleep(bin, at('pids'), await temporaryFolder(t));
 
   const names = [...Object.values(PROGRAMS), 'orca'];
   const isHere = names.some((name) => ['/usr/bin', '/bin'].some((folder) => fs.existsSync(path.join(folder, name))));
@@ -177,16 +181,16 @@ esac`);
     /** Runs the script as the plugin does, on the standard input of bash, and gives how it ended. */
     async raw({ env = {}, path: PATHS = PATH } = {}) {
       fs.writeFileSync(log, '');
-      const child = spawn('/bin/bash', ['-s'], { env: { ...place.env, PATH: PATHS, ...env }, cwd: at(), detached: true });
-      const end = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
-      const timer = setTimeout(end, 115_000); // the core ends a look at a Codespace after 120 seconds
+      const { child, ended } = ownSleep.run(() => spawn('/bin/bash', ['-s'], { env: { ...place.env, PATH: PATHS, ...env }, cwd: at(), detached: true }));
+      const end = endsWithTheRun(t, child.pid, atEnd); // also when the close never comes
       let [stdout, stderr] = ['', ''];
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
       child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
       child.stdin.on('error', () => {});
       child.stdin.end(fs.readFileSync(SCRIPT));
-      const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
-      clearTimeout(timer);
+      const code = await noted(new Promise((resolve, reject) => child.once('error', reject).once('close', resolve)), 'the end of core/sign-ins.sh');
+      ended();
+      ownSleep.assertNone('core/sign-ins.sh');
       await until(() => !hanging().some(isAlive), 'no program to be left running');
       end();
       const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => {

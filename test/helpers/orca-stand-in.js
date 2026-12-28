@@ -47,12 +47,22 @@ function holdAt(point) {
     return true;
   });
   if (!isHere) return;
+  // Before the mark: a test that has seen the mark finds the note there too.
+  const leave = files.noteHeld(`a call of orca held at "${point.replace(/^orca /, '')}" until the test lets it go`);
   files.mark(`reached-${point}`);
-  const giveUpAt = Date.now() + 60_000;
-  while (!files.marked(`release-${point}`) && !files.marked('over')) {
-    if (Date.now() > giveUpAt) refuse('held and never let go');
+  // With no deadline: the test's processes end with it.
+  let isTold = false;
+  // Also once the test process that made the small GitHub is gone: nobody is left to let it go.
+  const isLetGo = () => files.marked(`release-${point}`) || files.marked('over') || files.ownerGone();
+  while (!isLetGo()) {
+    // Once: it looked for the release, did not find it, and now waits (world.holding).
+    if (!isTold) files.mark(`holding-${point}`);
+    isTold = true;
+    // A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if (files.marked(`ping-${point}`) && !isLetGo()) files.mark(`pong-${point}`);
     sleepSync(5);
   }
+  leave();
 }
 holdAt(`orca ${command}`);
 

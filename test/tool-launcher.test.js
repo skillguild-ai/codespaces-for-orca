@@ -4,35 +4,50 @@
 // command means is found out by a real shell, in which `orca` is a program of the test.
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { toolCommands, writeLauncher } from '../core/tool-launcher.js';
-import { atEnd, startChild, temporaryFolder } from './helpers/world.js';
+import { realPause } from './helpers/clock.js';
+import { endsWithTheRun, note, noted } from './helpers/waiting.js';
+import { atEnd, startChild, temporaryFolder, until } from './helpers/world.js';
 
 const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
 
 // A folder can be called this, and a shell would make something else of nearly each part.
 const ODD = 'it\'s "my" $HOME $(exit 3) `exit 4` \\ * folder';
 
+/** Commands that the trace of the first test showed the script run before its exec, besides its own: null for none. */
+let ownCommands = null;
+
 /** Starts a program without a shell. `ended` gives its exit code, its signal and what it wrote. */
 function start(t, file, args = [], env = {}) {
-  const child = spawn(file, args, { env: { PATH: '/usr/bin:/bin', ...env }, timeout: 20_000, killSignal: 'SIGKILL' });
+  if (path.basename(file) === 'tools.sh') {
+    assert.equal(ownCommands, null, `the trace in the first test showed the script run commands of its own before its exec: ${JSON.stringify(ownCommands)}`);
+  }
+  const child = spawn(file, args, { env: { PATH: '/usr/bin:/bin', ...env } });
   const said = { stdout: '', stderr: '' };
   for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (text) => (said[name] += text));
   child.stdin.on('error', () => {}); // it may end without reading
   child.on('exit', () => child.stdin.end()); // for a program that outlived the script: it ends with its input
-  const ended = new Promise((resolve, reject) => {
+  const ended = noted(new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', (code, signal) => resolve({ code, signal, ...said }));
-  });
+  }), `the end of ${[file, ...args].join(' ')}`);
   ended.catch(() => {}); // whoever waits for it gets the error
   atEnd(t, async () => {
     child.kill('SIGKILL');
     await ended.catch(() => {});
   });
   return { child, ended };
+}
+
+/** The processes whose parent is `pid`, as ps lists them at this moment: [{ pid, command }]. */
+async function childrenOf(pid) {
+  const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid=,command=']);
+  return stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .filter(([, , parent]) => Number(parent) === pid).map(([, own, , command]) => ({ pid: Number(own), command }));
 }
 
 function run(t, file, { args, env, input = '' } = {}) {
@@ -74,6 +89,47 @@ async function write({ dir, program, server }) {
   return file;
 }
 
+/** What `sh -x` writes for a command that the launcher may run: its variables, its test, the export and the exec. */
+const ALLOWED = /^(program=|server=|ELECTRON_RUN_AS_NODE=|\[ |'\[' |export ELECTRON_RUN_AS_NODE$|exec )/;
+
+// This test comes first: when the trace shows a command of the script's own, the tests below that run the script
+// fail at once and name it, instead of waiting for a script that a sleeper keeps from its end.
+test('the script runs no program of its own before the program takes its place: the trace of the shell names each command', async (t) => {
+  const place = await makePlace(t);
+  fs.writeFileSync(place.server, `
+    process.stdin.on('end', () => process.exit(3)).resume();
+    console.log(process.pid);
+  `);
+  const file = await write({ ...place, program: process.execPath });
+  // The same shell, with each command that it runs written on the error output before it runs it: a lasting
+  // record, also of a command that ends at once. A group of its own, so that a program that it left is ended too.
+  const child = spawn('/bin/sh', ['-x', file], { env: { PATH: '/usr/bin:/bin' }, detached: true });
+  const endGroup = endsWithTheRun(t, child.pid, atEnd);
+  let [stderr, stdout, over] = ['', '', false];
+  child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
+  child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
+  child.stdin.on('error', () => {});
+  const ended = new Promise((resolve, reject) => child.once('error', reject).once('close', (code, signal) => resolve({ code, signal })));
+  ended.then(() => (over = true), () => (over = true));
+  const commands = () => stderr.split('\n').slice(0, -1).filter((line) => /^\++ /.test(line)).map((line) => line.replace(/^\++ /, ''));
+  const others = () => commands().filter((command) => !ALLOWED.test(command));
+
+  // The verdict comes from the record: a command that it may not run, or the exec, or the end.
+  await until(() => over || others().length > 0 || commands().some((command) => command.startsWith('exec ')), `the trace of ${file} to reach its exec, or a command of its own, or its end`);
+  if (others().length > 0) {
+    ownCommands = others(); // the tests below do not run such a script: a sleeper in it would keep them waiting
+    endGroup(); // it is named below
+  }
+  else child.stdin.end(); // the server ends with its input
+  const { code } = await noted(ended, `the end of ${file}`);
+  endGroup();
+  assert.deepEqual(others(), [], `the script ran a command of its own before its exec: ${JSON.stringify(commands())}`);
+  const execs = commands().filter((command) => command.startsWith('exec '));
+  assert.deepEqual([execs.length, commands().at(-1)], [1, execs[0]], `one exec, and nothing after it: ${JSON.stringify(commands())}`);
+  assert.ok(execs[0].includes(process.execPath) && execs[0].includes(place.server), `the exec runs the program with the server: ${execs[0]}`);
+  assert.deepEqual([code, stdout.trim()], [3, String(child.pid)], 'the server has the process of the script, and ends with its input');
+});
+
 for (const name of ['plain', ODD]) {
   test(`the script runs the program with the server, and passes all through, in a folder called ${name}`, async (t) => {
     const place = await makePlace(t, name);
@@ -94,7 +150,32 @@ test('the program takes the place of the script: it has its process, and gets it
   `);
   const file = await write({ ...place, program: process.execPath });
   const { child, ended } = start(t, file);
-  await Promise.race([once(child.stdout, 'data'), ended]);
+  // The script has only commands of the shell before its exec, so it never has a child of its own. A child that
+  // shows up in the process tree before the server says a word is kept as seen, whatever a later look shows.
+  // A child that ends between two looks can be missed here: the trace in the first test is the lasting record.
+  let [said, over] = [false, false];
+  const seen = new Map();
+  const look = async () => {
+    for (const each of await childrenOf(child.pid)) seen.set(each.pid, each);
+  };
+  child.stdout.once('data', () => (said = true));
+  ended.then(() => (over = true), () => (over = true));
+  const done = note(`the first word of the server, the end of ${file}, or a program that the script starts`);
+  try {
+    while (!said && !over && seen.size === 0) {
+      await look();
+      if (seen.size === 0) await realPause(20);
+    }
+  } finally {
+    done();
+  }
+  if (!over) await look(); // the server, in the place of the script: no child either
+  for (const { pid } of seen.values()) {
+    try {
+      process.kill(pid, 'SIGKILL'); // ended here, as it outlives the script
+    } catch {} // it ended by itself
+  }
+  assert.deepEqual([...seen.values()].map(({ command }) => command), [], 'the script ran a program before the server took its place');
   child.kill('SIGTERM');
   const { code, signal, stdout } = await ended;
   assert.deepEqual([code, signal, stdout], [9, null, `${child.pid}\ntold to end`]);

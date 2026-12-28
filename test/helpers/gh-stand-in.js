@@ -59,14 +59,24 @@ function refuse(why) {
   finish(1, '', `gh stand-in: ${why}: gh ${argv.join(' ')}\n`);
 }
 
-/** Stands still at a named point until the test lets it go on (or is over). */
+/** Stands still at a named point until the test lets it go on (or is over), with no deadline: the test's processes end with it. */
 function hold(point) {
+  // Also once the test process that made the small GitHub is gone: nobody is left to let it go.
+  const isLetGo = () => github.marked(`release-${point}`) || github.marked('over') || github.ownerGone();
+  fs.writeFileSync(path.join(folder, `pid-${point}`), String(process.pid)); // so that a test can ask whether it still stands
+  // Before the mark: a test that has seen the mark finds the note there too.
+  const leave = github.noteHeld(`a call of gh held at "${point}" until the test lets it go`);
   github.mark(`reached-${point}`);
-  const giveUpAt = Date.now() + 60_000;
-  while (!github.marked(`release-${point}`) && !github.marked('over')) {
-    if (Date.now() > giveUpAt) refuse(`held at ${point} and never let go`);
+  let isTold = false;
+  while (!isLetGo()) {
+    // Once: it looked for the release, did not find it, and now waits (world.holding).
+    if (!isTold) github.mark(`holding-${point}`);
+    isTold = true;
+    // A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if (github.marked(`ping-${point}`) && !isLetGo()) github.mark(`pong-${point}`);
     sleepSync(5);
   }
+  leave();
 }
 
 /** Stands still when a test set `holdAt` to this point, the first time that a call comes there. */

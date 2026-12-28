@@ -140,18 +140,18 @@ describe('keeper.sh: when it calls', { concurrency: 5 }, () => {
     const place = await makeTemplatePlace(t);
     place.orca({ sh: place.HANG });
     place.keeper();
-    await waitFor(() => place.log().length === 2, 'the first round to end', 60_000);
+    await waitFor(() => place.log().length === 2, 'the first round to end');
     assert.equal(place.log()[1].slice(21), NO_ANSWER);
     assert.equal(place.calls.length, 0);
 
     const until = inSeconds(3);
     place.stayOn(until);
-    assert.deepEqual(await place.next(1, 150_000), [`call ok; agents: not known; stay on until ${utc(until)}`]);
+    assert.deepEqual(await place.next(1), [`call ok; agents: not known; stay on until ${utc(until)}`]);
     const [first] = place.hanging();
     await waitFor(() => !isAlive(first), 'the hanging Orca to be ended');
 
     place.orca(agents([]));
-    await waitFor(() => place.log().at(-1).includes('agents: none; stay on until'), 'Orca to be asked again', 60_000);
+    await waitFor(() => place.log().at(-1).includes('agents: none; stay on until'), 'Orca to be asked again');
   });
 
   test('a set time: it calls without an agent at work, and follows each change of the settings', async (t) => {
@@ -333,11 +333,11 @@ describe('keeper.sh: agents in workspaces that the sidebar hides', { concurrency
     const place = await makeTemplatePlace(t);
     place.orca(agents(['working']), { sh: place.HANG });
     place.keeper();
-    await waitFor(() => place.log().length === 2, 'the first round to end', 60_000);
+    await waitFor(() => place.log().length === 2, 'the first round to end');
     assert.equal(place.log()[1].slice(21), 'call ok; agents: working=1', '"agent list" hangs');
 
     place.orca({ sh: place.HANG }, agentList([hidden('working')]));
-    assert.deepEqual(await place.next(1, 90_000), ['call ok; agents: working=1'], '"worktree ps" hangs');
+    assert.deepEqual(await place.next(1), ['call ok; agents: working=1'], '"worktree ps" hangs');
     const [first] = place.hanging();
     await waitFor(() => !isAlive(first), 'the hanging Orca to be ended');
   });
@@ -703,11 +703,11 @@ describe('keeper.sh: the call', { concurrency: 3 }, () => {
     place.orca(agents(['working']));
     place.keeper();
 
-    await waitFor(() => place.log().length > 1, 'the call to be given up', 90_000);
+    await waitFor(() => place.log().length > 1, 'the call to be given up');
     assert.match(place.log()[1], /^\S+ call failed \(.+\); agents: working=1$/);
 
     place.github.silent = false;
-    await waitFor(() => place.log().at(-1).endsWith(' call ok; agents: working=1'), 'a good call after it', 90_000);
+    await waitFor(() => place.log().at(-1).endsWith(' call ok; agents: working=1'), 'a good call after it');
   });
 });
 
@@ -719,7 +719,7 @@ describe('keeper.sh: one at a time', { concurrency: 3 }, () => {
     await says(place, 'call ok; agents: working=1', 'the first one runs');
 
     const second = place.keeper();
-    await waitFor(() => !isAlive(second.pid), 'the second one to end', 20_000);
+    await waitFor(() => !isAlive(second.pid), 'the second one to end');
 
     assert.ok(isAlive(first.pid), 'the first one runs on');
     await says(place, 'call ok; agents: working=1', 'and works on');
@@ -746,7 +746,7 @@ describe('keeper.sh: one at a time', { concurrency: 3 }, () => {
       place.orca(agents(['working']));
       place.keeper();
 
-      await waitFor(() => place.log().length >= lines.length + 2, 'the new one to work', 15_000);
+      await waitFor(() => place.log().length >= lines.length + 2, 'the new one to work');
       assert.deepEqual(place.log().slice(0, lines.length), lines, 'the log lives through it');
       assert.match(place.log().at(-2), / keeper starts$/);
       assert.match(place.log().at(-1), / call ok; agents: working=1$/);
@@ -784,13 +784,14 @@ describe('keeper.sh: its log', { concurrency: 2 }, () => {
         // The first round may still find the old length.
         if (place.sleeps() > 1) longest = Math.max(longest, place.log().length);
         return place.sleeps() >= 40;
-      }, '40 rounds', 120_000);
+      }, '40 rounds');
       await place.stop();
 
       assert.ok(longest > 0 && longest <= 3100, `at most about 3000 lines, there were ${longest}`);
       const log = place.log();
       assert.ok(log.length >= 1000, `not everything is thrown away: ${log.length} lines are left`);
       const fresh = log.filter((line) => !line.includes('old='));
+      assert.ok(fresh.length > 0, `the keeper wrote new lines into its log: it has ${log.length} lines, all of them old`);
       assert.match(fresh[0], / keeper starts$/);
       assert.ok(fresh.length >= 40, `every new line is there: ${fresh.length}`);
       const kept = log.slice(0, log.length - fresh.length);

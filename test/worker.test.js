@@ -10,13 +10,14 @@
 // Issue 65: a start renews an older copy of bin/connect.sh in the records folder once, under the lock of the connection.
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { trackChildren } from './helpers/children.js';
 import { programRuns, realPause, stopTimers, untilAtRest } from './helpers/clock.js';
 import { addRepository, LISTS, makeNoticePlace } from './helpers/notice-place.js';
+import { note, runToEnd } from './helpers/waiting.js';
 import { assertAnswers, BAD, lockFolder, makeOrca, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram } from './helpers/tool-programs.js';
 import { atEnd, lockRefused, RANGER, temporaryFolder, until } from './helpers/world.js';
 import { takeLock } from '../core/store.js';
@@ -93,6 +94,8 @@ async function start({ platform, stored = {}, answers = {}, before = () => {}, m
   process.on('unhandledRejection', onUnhandled);
   Object.defineProperty(process, 'platform', { ...realPlatform, value: platform });
   let isWell = false;
+  let failure;
+  const children = trackChildren();
   try {
     let rejectedWith = null;
     const starting = (async () => activate(orca))().catch((error) => {
@@ -112,12 +115,30 @@ async function start({ platform, stored = {}, answers = {}, before = () => {}, m
     for (let turn = 0; turn < 5; turn += 1) await nextTurn();
     isWell = true;
     return result;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     worker.deactivate?.();
     Object.defineProperty(process, 'platform', realPlatform);
     // What is at work by then goes on to its end. The next test has the same home folder and the same PATH.
-    // After a failure that one is what the test tells.
-    await untilAtRest().catch((error) => { if (isWell) throw error; });
+    // After a failure the programs that the start began are ended, so that its work ends too and the
+    // failure stays the one that the test tells. A stop while this waits names that failure.
+    if (isWell) await untilAtRest();
+    else {
+      const first = String(failure?.message ?? failure).split('\n')[0];
+      const done = note(`the work that a failed start left, ended before the next test (it failed with: ${first})`);
+      let reaping = null;
+      try {
+        await untilAtRest(() => {
+          reaping ??= children.reap().finally(() => (reaping = null));
+        });
+        await reaping;
+      } finally {
+        done();
+      }
+    }
+    children.stop();
     process.off('unhandledRejection', onUnhandled);
   }
 }
@@ -245,11 +266,17 @@ async function makeHome(t) {
 /**
  * Waits for a condition while the timers stand still. Their time goes on by itself, slower than the real
  * one: something may wait for a lock, and no program may reach its time limit sooner than it really would.
+ * With no deadline: see helpers/waiting.js.
  */
-async function untilStill(clock, condition, what, patienceMs = 60_000) {
-  for (const giveUpAt = Date.now() + patienceMs; !(await condition()); clock.tick(5)) {
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${what}`);
-    await realPause(20);
+async function untilStill(clock, condition, what) {
+  const done = note(what);
+  try {
+    while (!(await condition())) {
+      await realPause(20);
+      clock.tick(5);
+    }
+  } finally {
+    done();
   }
 }
 
@@ -558,12 +585,12 @@ test('launcher: after activate it is in the home folder, and runs the server bes
     const { execPath, argv, env } = process;
     writeFileSync(${JSON.stringify(report)}, JSON.stringify([execPath, argv.slice(1), env.ELECTRON_RUN_AS_NODE]));
   `);
-  const { status, stdout, stderr } = spawnSync(launcher, [], {
-    input: '', encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL',
+  const { status, stdout, stderr } = await runToEnd(launcher, [], {
     env: { HOME, PATH: '/usr/bin:/bin', NODE_OPTIONS: `--import=${pathToFileURL(probe)}` },
   });
   assert.deepEqual([status, stdout], [0, ''], stderr);
-  assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), [process.execPath, [fileURLToPath(new URL('../bin/server.js', import.meta.url))], '1']);
+  assert.deepEqual(JSON.parse(readFileSync(report, 'utf8')), [process.execPath, [fileURLToPath(new URL('../bin/server.js', import.meta.url))], '1'],
+    'the program of the worker runs the server, with ELECTRON_RUN_AS_NODE');
 });
 
 test('launcher: when it cannot be written, activate logs that and goes through, and the watch still adds the project', async (t) => {
@@ -610,7 +637,7 @@ async function keepGoing(clock, writing) {
   let isOver = false;
   const done = writing.finally(() => { isOver = true; });
   done.catch(() => {}); // whoever waits for it below gets the error
-  await untilStill(clock, () => isOver, 'the script that the test writes', 20_000);
+  await untilStill(clock, () => isOver, 'the script that the test writes');
   return done;
 }
 /**
@@ -618,7 +645,7 @@ async function keepGoing(clock, writing) {
  * its lock is free. Writing the same script once more waits for that lock and changes nothing.
  */
 async function untilOurs(clock, what) {
-  await untilStill(clock, isOurs, what, 20_000);
+  await untilStill(clock, isOurs, what);
   await keepGoing(clock, writeLauncher({ dir: RECORDS, ...namedIn(LAUNCHER) }));
   await untilAtRest(() => clock.tick(5));
 }
@@ -635,7 +662,7 @@ for (const [layout, platform] of [['mac', 'darwin'], ['linux', 'linux']]) {
     assert.deepEqual([rejectedWith, unhandled], [null, []]);
     const { program } = namedIn(LAUNCHER);
     assert.ok(orca.programs.includes(program), `Orca's own program, and not ${program}`);
-    assertAnswers(LAUNCHER, join(folder, 'home'));
+    await assertAnswers(LAUNCHER, join(folder, 'home'));
     assert.deepEqual(orca.opened(), [], 'Orca was never opened as an app');
   });
 }
@@ -651,7 +678,7 @@ for (const kind of [null, ...BAD]) {
     pretendBun(t);
     await start({ platform: 'darwin', meanwhile: () => until(isOurs, 'the script') });
     assert.equal(namedIn(LAUNCHER).program, second);
-    assertAnswers(LAUNCHER, join(folder, 'home'));
+    await assertAnswers(LAUNCHER, join(folder, 'home'));
   });
 }
 
@@ -666,7 +693,7 @@ test('launcher: in Bun with no program that can run the server, activate goes th
     log: (text) => logged.push(String(text)),
     async meanwhile() {
       const lines = () => logged.filter((line) => /tools/i.test(line));
-      await untilStill(clock, () => lines().length > 0, 'a line in the log', 20_000);
+      await untilStill(clock, () => lines().length > 0, 'a line in the log');
       for (let round = 0; round < 3; round += 1) {
         clock.tick(60_000);
         await untilAtRest(() => clock.tick(5));
@@ -676,8 +703,8 @@ test('launcher: in Bun with no program that can run the server, activate goes th
 
       writeProgram(node, 'node');
       clock.tick(60_000);
-      await untilStill(clock, isOurs, 'the script, now that there is a program', 20_000);
-      assert.equal(namedIn(LAUNCHER).program, node);
+      await untilStill(clock, isOurs, 'the script, now that there is a program');
+      assert.equal(namedIn(LAUNCHER).program, node, 'the script names the program that is there now');
     },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
@@ -762,7 +789,7 @@ test('launcher: when its folder cannot be written, the log says it once however 
     log: (text) => logged.push(String(text)),
     async meanwhile() {
       const lines = () => logged.filter((line) => line.includes('EACCES'));
-      await untilStill(clock, () => lines().length > 0, 'a line in the log', 20_000);
+      await untilStill(clock, () => lines().length > 0, 'a line in the log');
       for (let round = 0; round < 3; round += 1) {
         clock.tick(60_000);
         await untilAtRest(() => clock.tick(5));
@@ -841,7 +868,7 @@ for (const engine of ['Node', 'Bun']) {
 
       rmSync(other.server);
       clock.tick(60_000);
-      await untilStill(clock, isOurs, 'the script, now that the other copy is gone', 20_000);
+      await untilStill(clock, isOurs, 'the script, now that the other copy is gone');
     });
   });
 }
@@ -861,10 +888,16 @@ function writeCopy(content) {
   writeFileSync(COPY, content, { mode: 0o700 });
 }
 
-/** Real time, and short: the watch and the news look first after 15 seconds. */
-async function within(ms, condition, what) {
-  for (const giveUpAt = Date.now() + ms; !(await condition()); await realPause(10)) {
-    assert.ok(Date.now() < giveUpAt, `waited ${ms} ms in vain for: ${what}`);
+/**
+ * Waits in real time while the timers stand still, with no deadline (helpers/waiting.js). The watch and the
+ * news look first after 15 seconds of the timers: while they stand still, what comes can only come from the start.
+ */
+async function whileStill(condition, what) {
+  const done = note(what);
+  try {
+    while (!(await condition())) await realPause(10);
+  } finally {
+    done();
   }
 }
 
@@ -875,11 +908,23 @@ const noPrograms = async (t) => onlyThere(t, { PATH: [await temporaryFolder(t)] 
 test('connection script: with no Codespace at all, a start renews a copy from an older version, a few seconds at the most after activate', async (t) => {
   await noPrograms(t);
   writeCopy(OLDER);
+  stopTimers(t);
+  // No program can be found and the timers stand still: the start has nothing to run. One that it starts all the
+  // same, such as a sleeper, would keep this process from being at rest; here it is named, and then ended.
+  const children = trackChildren(t);
+  atEnd(t, () => children.reap());
+  const noChild = () => assert.deepEqual(children.started(), [], 'the start ran no program');
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
-    meanwhile: () => within(5_000, copyIsNew, 'the copy to be the same as bin/connect.sh'),
+    async meanwhile() {
+      noChild();
+      // The timers stand still, so after the start nothing else comes that could renew it: no watch, no news.
+      await untilAtRest(noChild);
+      assert.ok(copyIsNew(), 'the copy is the same as bin/connect.sh once the start is at rest');
+    },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
+  assert.deepEqual([children.started(), children.alive()], [[], []], 'nothing was started by the start or its end, and nothing is left');
   assert.ok(readFileSync(COPY).equals(SCRIPT), 'the copy is bin/connect.sh, byte for byte');
   assert.equal((statSync(COPY).mode & 0o777).toString(8), '700');
 });
@@ -909,16 +954,27 @@ test('connection script: the start renews the old copy only under the lock of th
   const lock = await takeLock(CONNECTION_LOCK, 0);
   atEnd(t, () => { if (lock.isOpen) lock.close(); });
   const asked = lockRefused(t, CONNECTION_LOCK);
+  const { ino, mtimeMs } = statSync(COPY);
+  const clock = stopTimers(t);
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
     // While `activate` may still wait for the lock: it must not wait until the test lets go of it.
     async before() {
-      await within(5_000, asked, 'the worker to ask for the lock of the connection');
-      await realPause(300); // time in which a renewal that does not wait for the lock would be done
+      // A renewal that does not ask for the lock ends this wait too, and the next line fails.
+      await whileStill(() => asked() || copyIsNew(), 'the worker to ask for the lock of the connection');
+      // Refused, the worker waits for its next try on the timers, which stand still. Once nothing is under way,
+      // a write that does not wait for the lock is done, and one that waits has not begun.
+      await untilAtRest();
       assert.ok(readFileSync(COPY).equals(OLDER), 'the old copy stays while somebody else has the lock');
+      const now = statSync(COPY);
+      assert.deepEqual([now.ino, now.mtimeMs], [ino, mtimeMs], 'nothing was written to the copy before the lock is free');
       lock.close();
+      clock.tick(25); // the longest pause between two tries for a lock (core/store.js)
     },
-    meanwhile: () => within(5_000, copyIsNew, 'the copy to be renewed once the lock is free'),
+    async meanwhile() {
+      await untilAtRest();
+      assert.ok(copyIsNew(), 'the copy is renewed once the lock is free');
+    },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
 });

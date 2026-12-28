@@ -21,8 +21,6 @@ import { makeTemplatePlace, waitFor } from './template-place.js';
 
 export const SERVER = 'Xtigervnc';
 export const THREE = [SERVER, 'websockify', 'jwm'];
-/** This Mac and the runner are shared: the programs can need long to start. */
-const LONG = 90_000;
 const MAC = process.platform !== 'linux';
 const NOW = MAC ? `perl -MTime::HiRes=time -e 'printf "%d", time * 1000'` : 'date +%s%3N';
 
@@ -178,14 +176,14 @@ for my $file (@files) {
       await waitFor(async () => {
         now = await running();
         return THREE.every((name) => now[name].length === 1 && !before.includes(now[name][0])) && answers(now[SERVER][0]) > 0;
-      }, () => `one of each of the three programs to run and to answer; these run: ${JSON.stringify(now)}`, LONG);
+      }, () => `one of each of the three programs to run and to answer; these run: ${JSON.stringify(now)}`);
       return Object.fromEntries(THREE.map((name) => [name, now[name][0]]));
     },
     /** Waits until the server that runs now was asked so many times more and has answered. */
     async looks(count = 3) {
       const pid = Number(serverNow()[0]);
       const from = answers(pid);
-      await waitFor(() => answers(pid) >= from + count, `${count} more answers of xprintidle`, LONG);
+      await waitFor(() => answers(pid) >= from + count, `${count} more answers of xprintidle`);
     },
     /** When the server that runs now was started, in milliseconds. */
     began: () => Number(serverNow()[1]),

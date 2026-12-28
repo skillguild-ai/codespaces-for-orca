@@ -49,7 +49,7 @@ async function startServer(t, env = {}, prepare = () => {}) {
     fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${journal}'\necho "${name} \${ELECTRON_RUN_AS_NODE-without it}" >> '${modes}'\necho 'no answer from here' >&2\nexit 1\n`, { mode: 0o755 });
   }
 
-  const child = spawn(process.execPath, [SERVER], { cwd: home, env: { ...env, HOME: home, PATH: bin }, timeout: 90_000, killSignal: 'SIGKILL' });
+  const child = spawn(process.execPath, [SERVER], { cwd: home, env: { ...env, HOME: home, PATH: bin } });
   let [out, errors, end] = ['', '', null];
   child.stdout.setEncoding('utf8').on('data', (text) => (out += text));
   child.stderr.setEncoding('utf8').on('data', (text) => (errors += text));
@@ -326,7 +326,7 @@ test('the end of the input: what was asked is still answered, then the program e
   server.send(initialize(1, VERSIONS[0]));
   server.send(call(2, 'codespaces_look', {}));
   assert.deepEqual(await server.ends(), { code: 0, signal: null });
-  assert.deepEqual(server.answers().map(({ id }) => id).sort(), [1, 2]);
+  assert.deepEqual(server.answers().map(({ id }) => id).sort(), [1, 2], 'both requests have their answer before the end');
   assert.ok(server.answers().every(({ result }) => result), `results, not errors: ${JSON.stringify(server.answers())}`);
 
   const unused = await startServer(t);
@@ -353,7 +353,7 @@ test('nobody reads the answers any more during a creation: the work goes to its 
   const clock = new URL('./helpers/server-clock.js', import.meta.url);
   clock.searchParams.set('folder', path.join(world.root, 'small github'));
   const child = spawn(process.execPath, ['--import', clock.href, SERVER], {
-    cwd: world.root, env: { HOME: place.home, PATH: place.PATH, ORCA_AGENT_SESSION_ID: session }, timeout: 90_000, killSignal: 'SIGKILL',
+    cwd: world.root, env: { HOME: place.home, PATH: place.PATH, ORCA_AGENT_SESSION_ID: session },
   });
   let [errors, end] = ['', null];
   child.stderr.setEncoding('utf8').on('data', (text) => (errors += text));

@@ -5,7 +5,7 @@
 // server of the test, and the packages are made up (helpers/template-place.js).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { everyFile } from './helpers/check-place.js';
 import { makeDesktopPlace } from './helpers/desktop-place.js';
 import { CHROME_PACKAGE, KEPT, makeCodespace, makeTemplatePlace, onSystem, STATE, TOOLS, waitFor } from './helpers/template-place.js';
+import { noted } from './helpers/waiting.js';
 import { isAlive } from './helpers/world.js';
 
 const test = (name, work) => it(name, { timeout: 180_000 }, work);
@@ -737,7 +738,7 @@ describe('start.sh: the agent tools', { concurrency: 4 }, () => {
     place.own(`echo ran >> ${place.mark('own')}`);
     place.sites.claude.body = place.installer('claude', { first: place.waitsFor('go on') });
 
-    await place.start(); // it checks that this takes a few seconds only
+    await place.start(); // it ends while the installer of claude still waits: the start does not wait for the setup
     await waitFor(() => place.states().claude === 'running' && place.did().includes('claude install'), 'the note that claude is being installed');
     await waitFor(async () => !place.states().codex && (await place.version('codex')), 'codex to be ready beside it');
     assert.deepEqual(place.marks('own'), [], 'the own commands come after the tools');
@@ -914,22 +915,35 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
   const git = async (place, ...args) =>
     (await promisify(execFile)('git', ['-c', 'user.name=Octo Person', '-c', 'user.email=octo@example.com', ...args], { env: place.env, cwd: place.root })).stdout;
   const gitStatusOf = (place, folder) => git(place, '-C', folder, 'status', '--porcelain', '--ignored', '--untracked-files=all');
-  async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0 } = {}) {
-    const child = spawn('bash', args, { cwd, env: { ...place.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'] });
+  /**
+   * Runs bash with these words in `cwd` to its end, in a process group of its own that ends with the test and with a
+   * stop of the run. Its shells are traced (place.traced()), and a `sleep` in the trace fails the test: one that lasts
+   * as soon as the trace has it, before it has even begun, and one that ended by itself when the run is over. So the
+   * verdict is the same, however long the sleep. start.sh own, start.sh home and the own commands of these tests wait
+   * for nothing. `sleepsNot: false` for a plain start, which rightly sleeps while it waits for the keeper.
+   */
+  async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0, sleepsNot = true } = {}) {
+    const trace = sleepsNot ? place.traced() : { env: {}, commands: () => [] };
+    const { child, done } = place.startOwned('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
     child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
-    const ended = await Promise.race([
-      once(child, 'close').then(([code]) => ({ code, stdout, stderr })),
-      pause(20_000, null, { ref: false }),
-    ]);
-    if (!ended) {
+    let end = null;
+    const closed = once(child, 'close').then(([code]) => (end = { code, stdout, stderr }));
+    const sleeps = () => trace.commands().filter((line) => /^(exec\s+)?(\S*\/)?sleep(\s|$)/.test(line));
+    const what = `the end of "${args.join(' ')}" in ${cwd}`;
+    const first = await waitFor(() => end ?? (sleeps().length > 0 && 'a sleep'), sleepsNot ? `${what}, or a sleep in it` : what);
+    if (first === 'a sleep') {
       try {
-        child.kill('SIGKILL');
-      } catch {}
-      assert.fail(`"${args.join(' ')}" in ${cwd} did not return within 20s`);
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {} // it ended just now
     }
+    const ended = await closed;
+    done();
+    // The whole trace, also when the run ended between two looks at it.
+    const slept = sleeps();
+    assert.deepEqual(slept, [], `"${args.join(' ')}" in ${cwd} sleeps: ${slept.join(' | ')}`);
     assert.equal(ended.code, expectedCode, `"${args.join(' ')}" in ${cwd} ended with exit code ${ended.code}: ${ended.stdout}${ended.stderr}`);
     return ended;
   }
@@ -1072,7 +1086,8 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     assert.deepEqual(place.notes(), {});
     assert.equal(await gitStatusOf(place, otherRepo), '', 'clean after start.sh home');
 
-    await runIn(place, otherRepo, ['.devcontainer/orca/start.sh']);
+    // It waits for the keeper's lock with `sleep 0.2`, and what it starts inherits the trace: the keeper sleeps its minute.
+    await runIn(place, otherRepo, ['.devcontainer/orca/start.sh'], { sleepsNot: false });
     await place.settled();
     await place.oneKeeper();
     assert.deepEqual(place.states(), {});
@@ -1344,6 +1359,32 @@ describe('start.sh: the keeper', { concurrency: 4 }, () => {
 
     assert.equal((await place.oneKeeper()).pid, keeper.pid);
     assert.equal(place.log().filter((line) => line.endsWith(' keeper starts')).length, 1);
+    assert.deepEqual(place.notes(), {});
+  });
+
+  test('it is started apart from the start, in a group of its own, and the start with both its outputs ends while it lives', async (t) => {
+    const place = await makeCodespace(t);
+    // Its first minute waits at its entry: by then it has its lock and has made its first round.
+    const minute = place.holdSleeps('60');
+    const start = place.launch('bash', [place.script('start.sh')]);
+
+    const [held] = await waitFor(() => minute.held().length > 0 && minute.held(), 'the keeper to take its lock and to begin its first minute');
+    const all = await place.processes();
+    const keeper = all.find((each) => each.pid === all.find((other) => other.pid === held)?.parent);
+    assert.match(keeper?.command ?? '', /keeper\.sh/, `the minute is the keeper's: ${JSON.stringify(all)}`);
+    // As `setsid -f` leaves it. One that runs in the foreground of the start has its group, and the start for its parent.
+    assert.equal(keeper.group, keeper.pid, `the keeper leads a group of its own, not that of the start (${start.pid}): ${JSON.stringify(keeper)}`);
+    assert.notEqual(keeper.parent, start.pid, 'the start is not its parent');
+    assert.equal(place.log().filter((line) => line.endsWith(' keeper starts')).length, 1);
+
+    const ended = await noted(start.ended, 'the end of start.sh and of both its outputs, while the keeper waits in its minute');
+    assert.equal(ended.code, 0, `start.sh ends with exit code 0: ${ended.output}`);
+    assert.ok(isAlive(keeper.pid), 'the keeper lives');
+    assert.deepEqual(minute.held(), [held], 'and is still in its first minute');
+
+    minute.letGo();
+    await place.settled();
+    assert.equal((await place.oneKeeper()).pid, keeper.pid);
     assert.deepEqual(place.notes(), {});
   });
 
@@ -1652,6 +1693,34 @@ async function withChrome(t) {
   return place;
 }
 
+/** This process of `all`, and all that it started. */
+function withTheirOwn(all, first) {
+  const pids = new Set([first.pid]);
+  for (let before = 0; before !== pids.size; ) {
+    before = pids.size;
+    for (const each of all) if (pids.has(each.parent)) pids.add(each.pid);
+  }
+  return all.filter((each) => pids.has(each.pid));
+}
+
+/**
+ * Waits until the shell of `start.sh setup` itself (not one of its subshells) sleeps until something comes, as it does
+ * while it waits for a child to end, or until it is gone. The system says which: its state S (or I, on macOS after
+ * 20 seconds), and on Linux, where it can be read, the place in the kernel where it waits. Gives the processes as they
+ * were then, and the setup, which is missing when it has ended.
+ */
+async function setupWhileOwnRuns(place) {
+  let all = [];
+  let setup;
+  await waitFor(async () => {
+    all = await place.processes();
+    const setups = all.filter((each) => /start\.sh setup\s*$/.test(each.command));
+    setup = setups.find((each) => !setups.some((other) => other.pid === each.parent));
+    return !setup || (/^[SI]$/.test(setup.state) && (setup.wchan === '' || /wait/.test(setup.wchan)));
+  }, () => `the shell of the setup to wait for a child, or to end; now it is ${JSON.stringify(setup)}`);
+  return { setup, all };
+}
+
 describe("start.sh: Chrome's profile", () => {
   test('its folder is made in the kept folder, for the person only, and the link leads there', async (t) => {
     const place = await withChrome(t);
@@ -1792,7 +1861,13 @@ describe('start.sh: Chrome is brought up to date', { concurrency: 4 }, () => {
 
       await place.start();
       await waitFor(() => place.marks('order').includes('own began'), 'the own commands to run');
-      await waitFor(() => place.apt().length > 0, 'an update of Chrome that does not wait', 3_000).catch(() => {}); // none is right
+      // While they wait, the setup waits for them and has begun nothing else: no update that could come late.
+      const { setup, all } = await setupWhileOwnRuns(place);
+      assert.ok(setup, `the setup waits for the own commands, and does not end before them: ${JSON.stringify(all)}`);
+      const besideIt = all.filter((each) => each.parent === setup.pid);
+      assert.equal(besideIt.length, 1, `the setup runs nothing beside the own commands: ${JSON.stringify(besideIt)}`);
+      assert.ok(withTheirOwn(all, besideIt[0]).some((each) => /own\.sh/.test(each.command)), `what it waits for is the own commands: ${JSON.stringify(withTheirOwn(all, besideIt[0]))}`);
+      assert.deepEqual([place.apt(), place.marks('sudo'), place.states().chrome], [[], [], undefined], 'nothing of the update of Chrome has begun');
       place.letGo('own may end');
       await place.settled();
 
@@ -2279,7 +2354,7 @@ exec ${onSystem(name)} "$@"`);
       const { held, ended } = start(n);
       let over = false;
       ended.then(async () => { await place.settled(); over = true; }).catch(() => {});
-      await waitFor(() => held() || over, `the start to come to step ${n} or to its end`, 60_000);
+      await waitFor(() => held() || over, `the start to come to step ${n} or to its end`);
       if (!held()) {
         assert.ok(n > 1, 'a start that writes the settings has a step where it can be held');
         return;

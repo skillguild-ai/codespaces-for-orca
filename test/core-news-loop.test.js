@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { settle, stopTimers } from './helpers/clock.js';
+import { noted } from './helpers/waiting.js';
+import { timersOf } from './helpers/loop-timers.js';
 
 // Only the tests fail when the module cannot be loaded, each with the reason.
 const { startNews } = await import('../core/news.js').catch((error) => ({ startNews() { throw error; } }));
@@ -141,12 +143,20 @@ test('log: when the log itself throws, nothing is left unhandled, and the next p
   assert.equal(seen.passes, 3);
 });
 
-test('its timer keeps no process alive, before the first pass and after it', async () => {
+test('its timer keeps no process alive, before the first pass and after it', async (t) => {
   const module = JSON.stringify(new URL('../core/news.js', import.meta.url));
+  // Each timer by itself: the first one, and the one set after a pass that the test drives by hand.
+  await timersOf(t, {
+    everyMs: 60_000,
+    what: 'the news',
+    start: `const { startNews } = await import(${module});
+      startNews({ core: { async tellNews() { return { told: [], problems: [] }; } }, host: { async call() {} }, log() {}, everyMs: 60000 });`,
+  });
   // The first has nothing but the timer. The second lives by an interval of its own until the first pass.
   for (const [everyMs, before, pass] of [[60_000, '', ''], [50, 'const own = setInterval(() => {}, 1000);', 'clearInterval(own);']]) {
     const code = `import { startNews } from ${module}; ${before}
       startNews({ core: { async tellNews() { ${pass} return { told: [], problems: [] }; } }, host: { async call() {} }, log() {}, everyMs: ${everyMs} });`;
-    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code], { timeout: 20_000, killSignal: 'SIGKILL' });
+    // A process that the timer keeps alive never ends: a hang (helpers/waiting.js).
+    await noted(promisify(execFile)(process.execPath, ['--input-type=module', '-e', code]), `the end of a process with nothing but the news, every ${everyMs} ms`);
   }
 });

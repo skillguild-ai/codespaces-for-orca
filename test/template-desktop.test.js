@@ -12,7 +12,6 @@ import { isAlive } from './helpers/world.js';
 
 const test = (name, work) => it(name, { timeout: 240_000 }, work);
 const onLinux = (name, work) => it(name, { timeout: 240_000, skip: process.platform !== 'linux' && 'only Linux tells a program that its parent died' }, work);
-const LONG = 90_000;
 const modeOf = (file) => (fs.statSync(file).mode & 0o777).toString(8);
 const passwordFile = (place) => path.join(place.home, '.local/state/orca-template/desktop/password');
 const passwordOf = (place) => fs.readFileSync(passwordFile(place), 'utf8').replace(/\n$/, '');
@@ -45,7 +44,7 @@ describe('desktop.sh: only one, for as long as it lives', { concurrency: 3 }, ()
     const before = await place.up();
     assert.equal(await place.lockIsFree(), false);
 
-    await place.ends('bash', [place.script('desktop.sh'), place.state]); // it checks the code and the time
+    await place.ends('bash', [place.script('desktop.sh'), place.state]); // it ends by itself, with exit code 0
 
     await place.looks();
     assert.ok(isAlive(first.pid), 'the first one runs on');
@@ -56,21 +55,24 @@ describe('desktop.sh: only one, for as long as it lives', { concurrency: 3 }, ()
   test('killed: the lock is free at once, while what it started and a program in the desktop still run', async (t) => {
     const place = await makeDesktopPlace(t);
     place.does('jwm', place.LEAVES);
+    // Its pause between two looks (`sleep 10` in desktop.sh) waits at its entry: it is killed in the middle of it.
+    const pause = place.holdSleeps('10');
     const { pid } = place.desktop();
     await place.up();
     // jwm counts as running from its first line on, before it has started the program.
-    await waitFor(() => place.leftRunning().length > 0, 'the program in the desktop to be started', LONG);
+    await waitFor(() => place.leftRunning().length > 0, 'the program in the desktop to be started');
     const [left] = place.leftRunning();
-    // Now a pause of it is long: a `sleep` that holds the lock would show too.
-    place.minuteIs(20);
-    const pauses = place.starts('sleep').length;
-    await waitFor(() => place.starts('sleep').length > pauses, 'its next pause', 5_000).catch(() => {}); // it may wait in another way
+    const [held] = await waitFor(() => pause.held().length > 0 && pause.held(), 'the pause after its first look to begin');
+    const sleeper = (await place.processes()).find((each) => each.pid === held);
+    assert.equal(sleeper?.parent, pid, `what runs now for desktop.sh is its pause: ${JSON.stringify(sleeper)}`);
     assert.equal(await place.lockIsFree(), false);
 
     await place.end(pid);
 
     assert.ok(isAlive(left), 'the program in the desktop runs');
-    assert.equal(await place.lockIsFree(), true);
+    assert.ok(isAlive(held), 'its pause still waits');
+    assert.equal(await place.lockIsFree(), true, 'the lock is free, though the pause that desktop.sh began still runs');
+    pause.letGo();
   });
 
   for (const signal of ['SIGTERM', 'SIGKILL']) {
@@ -81,7 +83,7 @@ describe('desktop.sh: only one, for as long as it lives', { concurrency: 3 }, ()
 
       await place.end(pid, signal);
 
-      await waitFor(() => !isAlive(server), 'the server to end', 10_000);
+      await waitFor(() => !isAlive(server), 'the server to end');
     });
   }
 });
@@ -153,7 +155,7 @@ describe('desktop.sh: the password', { concurrency: 3 }, () => {
     const place = await makeDesktopPlace(t);
     place.does('server', `[ -e ${place.mark('better')} ] || { echo "no server yet: $*" >&2; exit 1; }`);
     place.desktop();
-    await waitFor(() => place.notes().desktop, 'the note that the server does not start', LONG);
+    await waitFor(() => place.notes().desktop, 'the note that the server does not start');
     const looked = [JSON.stringify(place.notes())];
     place.letGo('better');
     await place.up();
@@ -236,7 +238,7 @@ describe('desktop.sh: the three programs', { concurrency: 3 }, () => {
       place.does(name, `echo tried >> ${place.mark('tries')}; [ $(wc -l < ${place.mark('tries')}) -gt 4 ] || exit 1`);
       place.desktop();
 
-      await waitFor(() => place.marks('tries').length >= 5, 'the fifth try', LONG);
+      await waitFor(() => place.marks('tries').length >= 5, 'the fifth try');
       await place.up();
 
       assert.equal(place.marks('tries').length, 5);
@@ -292,7 +294,7 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
 
       place.does(name, fails(place, 'tries'));
       await place.end(first); // the first time
-      await waitFor(() => place.notes().desktop, 'the note', LONG);
+      await waitFor(() => place.notes().desktop, 'the note');
       assert.deepEqual(place.marks('tries').slice(0, 2), ['none', 'none'], 'no note after one and after two ends');
       assert.equal(place.notes().desktop.state, 'failed');
       assert.match(place.notes().desktop.text, new RegExp(name));
@@ -300,12 +302,12 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
 
       place.does(name, null);
       const { [name]: second, ...stayed } = await place.up([first]);
-      await waitFor(() => !place.notes().desktop, 'the note to go', LONG);
+      await waitFor(() => !place.notes().desktop, 'the note to go');
       assert.deepEqual(stayed, others);
 
       place.does(name, fails(place, 'later tries', 2));
       await place.end(second);
-      await waitFor(() => place.marks('later tries').length === 2, 'the second try, which runs', LONG);
+      await waitFor(() => place.marks('later tries').length === 2, 'the second try, which runs');
       await place.up([second]);
       await place.looks();
       assert.deepEqual([place.marks('later tries'), place.notes()], [['none', 'none'], {}], 'no note after two ends');
@@ -320,10 +322,10 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
       place.does(name, fails(place, name));
       await place.end(before[name]);
     }
-    await waitFor(() => ['websockify', 'jwm'].every((name) => place.marks(name).length >= 3) && place.notes().desktop, 'both to fail three times, and a note', LONG);
+    await waitFor(() => ['websockify', 'jwm'].every((name) => place.marks(name).length >= 3) && place.notes().desktop, 'both to fail three times, and a note');
 
     place.does('websockify', null);
-    await waitFor(async () => (await place.running()).websockify.length === 1, 'websockify to run', LONG);
+    await waitFor(async () => (await place.running()).websockify.length === 1, 'websockify to run');
     await place.looks(4);
     assert.equal((await place.running()).websockify.length, 1, 'it still runs');
     assert.equal(place.states().desktop, 'failed');
@@ -331,7 +333,7 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
 
     place.does('jwm', null);
     await place.up();
-    await waitFor(() => !place.notes().desktop, 'the note to go', LONG);
+    await waitFor(() => !place.notes().desktop, 'the note to go');
   });
 
   test('websockify never runs: the pauses grow up to 5 minutes, the rest goes on, and an input is still noted', async (t) => {
@@ -343,11 +345,11 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
       const { [SERVER]: server, jwm } = await place.running();
       return server.length === 1 && jwm.length === 1 && [server[0], jwm[0]];
     };
-    const before = await waitFor(others, 'the server and jwm to run', LONG);
+    const before = await waitFor(others, 'the server and jwm to run');
     const tried = () => pauses(place, 'websockify');
 
     // Two of them: it is still tried when the longest pause is reached.
-    await waitFor(() => tried().filter((each) => each >= 240).length >= 2, () => `two pauses of about 5 minutes, after these: ${tried()}`, 180_000);
+    await waitFor(() => tried().filter((each) => each >= 240).length >= 2, () => `two pauses of about 5 minutes, after these: ${tried()}`);
 
     const all = tried();
     assert.ok(all[0] <= 30, `the second try comes soon: ${all}`);
@@ -388,7 +390,7 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
     await place.hasRun(6);
     const moment = Date.now();
     place.inputAt(moment);
-    await waitFor(() => place.seenInput() > old, 'the input', LONG);
+    await waitFor(() => place.seenInput() > old, 'the input');
     assertMoment(place, moment, 'the input');
   });
 
@@ -402,7 +404,7 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
     // One that was ended before it answered does not count: the next one is slow again.
     const slow = place.mark('was slow');
     place.does('answer', `if [ ! -e ${slow} ]; then ${place.SLEEP} 4; : > ${slow}; fi`);
-    await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer', LONG);
+    await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer');
     await place.looks();
 
     assert.equal(place.seenInput(), old);
@@ -423,7 +425,7 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
 fi`);
     const moment = Date.now();
     place.inputAt(moment);
-    await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer', LONG);
+    await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer');
     await place.looks(); // the time never goes back, so a wrong one would still be there
 
     assertMoment(place, moment, 'the input');
@@ -437,7 +439,7 @@ fi`);
     const moment = place.began() + 5000;
 
     place.inputAt(moment);
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input', LONG);
+    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
     assertMoment(place, moment, 'at the first look');
 
     await place.looks(10);
@@ -450,14 +452,14 @@ fi`);
     await place.up();
     await place.hasRun(5);
     place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input', LONG);
+    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
     const first = place.seenInput();
     await waitFor(() => Date.now() > first + 6000, 'some time without an input');
 
     const moment = Date.now();
     place.inputAt(moment);
 
-    await waitFor(() => place.seenInput() > first + 3000, 'the later time', LONG);
+    await waitFor(() => place.seenInput() > first + 3000, 'the later time');
     assertMoment(place, moment, 'the later input');
   });
 
@@ -470,7 +472,7 @@ fi`);
     assert.equal(place.seenInput(), null);
 
     place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() !== null, 'the file after an input', LONG);
+    await waitFor(() => place.seenInput() !== null, 'the file after an input');
   });
 
   test('an old file stays as it is through a start and a new start of the server, until somebody touches it', async (t) => {
@@ -488,7 +490,7 @@ fi`);
     assert.equal(place.seenInput(), old, 'after the new start of the server');
 
     place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() > old, 'the new time', LONG);
+    await waitFor(() => place.seenInput() > old, 'the new time');
   });
 
   test('the file never goes back in time', async (t) => {
@@ -507,7 +509,7 @@ fi`);
 
     await waitFor(() => Date.now() > before + 4000, 'some time to pass');
     place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() > before, 'an input after it to count', LONG);
+    await waitFor(() => place.seenInput() > before, 'an input after it to count');
   });
 });
 
@@ -572,7 +574,7 @@ describe('desktop.sh: a server that cannot start', { concurrency: 3 }, () => {
     };
     place.desktop();
 
-    await waitFor(() => pauses().some((each) => each >= 240), () => `a pause of about 5 minutes, after these: ${pauses()}`, 120_000);
+    await waitFor(() => pauses().some((each) => each >= 240), () => `a pause of about 5 minutes, after these: ${pauses()}`);
 
     const all = pauses();
     assert.ok(all.length >= 4, `several tries before it: ${all}`);
@@ -590,7 +592,7 @@ describe('desktop.sh: a server that cannot start', { concurrency: 3 }, () => {
     place.does('server', `echo "before"; echo ${'x'.repeat(1001)} >&2; echo "${'y'.repeat(1000)}"; echo "there is no room for display 1" >&2; exit 1`);
     place.desktop();
 
-    await waitFor(() => place.notes().desktop?.text.includes('there is no room for display 1'), 'the note that the server does not start', LONG);
+    await waitFor(() => place.notes().desktop?.text.includes('there is no room for display 1'), 'the note that the server does not start');
 
     const lines = place.notes().desktop.text.split('\n');
     assert.ok(lines.every((each) => each.length <= 1000), `no line longer than 1000 characters: ${lines.map((each) => each.length)}`);
@@ -606,7 +608,7 @@ describe('desktop.sh: a server that cannot start', { concurrency: 3 }, () => {
     const place = await makeDesktopPlace(t);
     place.does('server', TAKEN);
     place.desktop();
-    await waitFor(() => place.states().desktop === 'failed' && place.starts(SERVER).length >= 3, 'the third try, with a note', LONG);
+    await waitFor(() => place.states().desktop === 'failed' && place.starts(SERVER).length >= 3, 'the third try, with a note');
 
     place.does('server', null);
 
@@ -623,7 +625,7 @@ describe('desktop.sh: a server that cannot start', { concurrency: 3 }, () => {
     const tries = place.starts(SERVER).length;
 
     await place.end(before[SERVER]);
-    await waitFor(() => place.starts(SERVER).length >= tries + 3, 'three tries', LONG);
+    await waitFor(() => place.starts(SERVER).length >= tries + 3, 'three tries');
 
     assert.equal(place.states().desktop, 'failed');
     assert.equal(place.seenInput(), old);

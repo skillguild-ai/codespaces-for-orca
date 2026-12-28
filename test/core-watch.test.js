@@ -9,6 +9,8 @@ import { promisify } from 'node:util';
 import { PluginError } from '../core/errors.js';
 import { watch } from '../core/watch.js';
 import { settle, stopTimers } from './helpers/clock.js';
+import { noted } from './helpers/waiting.js';
+import { timersOf } from './helpers/loop-timers.js';
 
 const EVERY = 1_000;
 const ready = (n) => ({ id: n, name: `made-${n}-x5v7`, host: `cs-${n}`, repository: `octo-person/hello-${n}`, status: 'ready', path: `/workspaces/hello-${n}` });
@@ -652,12 +654,20 @@ for (const [name, end] of [
   });
 }
 
-test('its timer keeps no process alive, before the first look and after it', async () => {
+test('its timer keeps no process alive, before the first look and after it', async (t) => {
   const module = JSON.stringify(new URL('../core/watch.js', import.meta.url));
+  // Each timer by itself: the first one, and the one set after a look that the test drives by hand.
+  await timersOf(t, {
+    everyMs: 60_000,
+    what: 'the watch',
+    start: `const { watch } = await import(${module});
+      watch({ core: { async newConnections() { return []; }, async checkPorts() { return { looks: [], on: [] }; } }, host: { async call() {} }, log() {}, everyMs: 60000 });`,
+  });
   // The first has nothing but the timer. The second lives by an interval of its own until the first look.
   for (const [everyMs, before, look] of [[60_000, '', ''], [50, 'const own = setInterval(() => {}, 1000);', 'clearInterval(own);']]) {
     const code = `import { watch } from ${module}; ${before}
       watch({ core: { async newConnections() { ${look} return []; }, async checkPorts() { return { looks: [], on: [] }; } }, host: { async call() {} }, log() {}, everyMs: ${everyMs} });`;
-    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code], { timeout: 20_000, killSignal: 'SIGKILL' });
+    // A process that the timer keeps alive never ends: a hang (helpers/waiting.js).
+    await noted(promisify(execFile)(process.execPath, ['--input-type=module', '-e', code]), `the end of a process with nothing but the watch, every ${everyMs} ms`);
   }
 });

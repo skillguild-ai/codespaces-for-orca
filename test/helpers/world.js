@@ -15,6 +15,7 @@ import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
 import { codespaceJson, filesIn, gitHubTime, passTime, stopNow } from './github-files.js';
 import { assertTimes } from './texts.js';
+import { note, onStop } from './waiting.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 
@@ -88,14 +89,17 @@ export function machine(name, cores, storageGb = 32) {
 export const TWO_CORES = machine('basicLinux32gb', 2);
 export const FOUR_CORES = machine('standardLinux32gb', 4);
 
-/** Waits for a condition, never for a fixed time. */
+/** Waits for a condition, never for a fixed time, and with no deadline: see waiting.js. */
 export async function until(condition, what) {
-  const giveUpAt = Date.now() + 20_000;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${what}`);
-    await pause(5);
+  const done = note(what);
+  try {
+    for (;;) {
+      const value = await condition();
+      if (value) return value;
+      await pause(5);
+    }
+  } finally {
+    done();
   }
 }
 
@@ -212,7 +216,7 @@ export function allBytesIn(folder) {
 
 /** Starts helpers/child.js, with `env` added to its environment. It works after `go()`, at the moment given. `said(key)` waits for a line with that key. */
 export async function startChild(t, job, options, env = {}) {
-  const child = spawn(process.execPath, [here('child.js'), job, JSON.stringify(options)], {
+  const child = spawn(process.execPath, [here('child.js'), job, JSON.stringify(options), String(process.pid)], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, ...env },
   });
@@ -223,6 +227,11 @@ export async function startChild(t, job, options, env = {}) {
   });
   readline.createInterface({ input: child.stdout }).on('line', (line) => lines.push(JSON.parse(line)));
   child.stdin.on('error', () => {}); // it may be dead already
+  // What this child waits for by itself, beside the "done" that the test may wait for.
+  if (job === 'watch') {
+    const done = note(`the watching child, which reads ${options.file} until the test marks "watched-enough"`);
+    gone.then(done);
+  }
   const kill = async () => {
     child.kill('SIGKILL');
     await gone;
@@ -304,6 +313,7 @@ export async function makeWorld(t, { repository = {}, codespaces = [], scopes, a
     },
     Date.parse(START),
   );
+  files.own(); // a held stand-in leaves once this process is gone, also when it was killed alone
 
   const gh = path.join(root, 'gh');
   const quoted = [process.execPath, here('gh-stand-in.js'), folder].map((word) => `'${word}'`);
@@ -323,16 +333,53 @@ echo "$*" >> '${forLook('arguments')}'
 printf '{"event":"look","pid":%s,"at":%s}\\n' $$ "$(cat ${inGitHub('clock')})" >> ${inGitHub('calls.jsonl')}
 cat > '${forLook('input')}'
 if mv ${inGitHub('hold-look')} ${inGitHub('held-look')} 2>/dev/null; then
+  # Its note for a stop of the run, as noteHeld of github-files.js writes it for gh and orca.
+  held=
+  if [ -n "$CODESPACES_FOR_ORCA_NOTES" ] && [ -d "$CODESPACES_FOR_ORCA_NOTES" ]; then
+    held="$CODESPACES_FOR_ORCA_NOTES/held-$$.json"
+    echo "$held" >> ${inGitHub('held notes')}
+    printf '%s\n' '["a call of ssh held at \\"look\\" until the test lets it go"]' > "$held.new" && mv "$held.new" "$held"
+  fi
   : > ${inGitHub('reached-look')}
-  until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do sleep 0.02; done
+  # Also let go once the test process that made the small GitHub is gone: nobody is left to let it go.
+  owner=$(cat ${inGitHub('owner')} 2>/dev/null)
+  letgo() { [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ] || { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; }; }
+  until letgo; do
+    # A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if [ -e ${inGitHub('ping-look')} ] && ! letgo; then : > ${inGitHub('pong-look')}; fi
+    sleep 0.02
+  done
+  if [ -n "$held" ]; then
+    if [ -e ${inGitHub('stopped')} ]; then mv "$held" "$CODESPACES_FOR_ORCA_NOTES/kept-$$.json" 2>/dev/null; else rm -f "$held"; fi
+  fi
 fi
 cat '${forLook('says')}' || exit 255
 `, { mode: 0o755 });
 
   const calls = () => files.lines().filter((line) => line.event === 'call');
 
-  atEnd(t, async () => {
+  // What the test holds: a call that stands at a point until the test lets it go. Under test/run.js the
+  // held program notes that itself (noteHeld), whoever waits for it. Without it, as in a plain
+  // `node --test` of one file, `reached` notes it here, in the test process, which tells its own notes.
+  const held = new Map();
+  const selfNoted = Boolean(process.env.CODESPACES_FOR_ORCA_NOTES);
+  const letGo = (point) => {
+    held.get(point)?.();
+    held.delete(point);
+  };
+
+  // A stop of the run never reaches the end of the test: a held call, which runs apart from this process
+  // group, is let go then too. `stopped` first: so its note stays, to be told.
+  const disarmStop = onStop(() => {
+    files.mark('stopped');
     files.mark('over');
+  });
+
+  atEnd(t, async () => {
+    disarmStop();
+    files.mark('over');
+    for (const point of [...held.keys()]) letGo(point);
+    files.forgetHeld();
     // A call whose caller was killed may still run. One that was killed itself says no "end".
     await until(() => {
       const lines = files.lines();
@@ -453,11 +500,33 @@ cat '${forLook('says')}' || exit 255
         assert.ok(!settled, `it ended before gh was asked to ${point}`);
         return false;
       }, `gh to be asked to ${point}`);
+      if (!selfNoted && !held.has(point) && !files.marked(`release-${point}`)) {
+        held.set(point, note(point.startsWith('orca ') ? `a call of orca held at "${point.slice(5)}" until the test lets it go` : `a call of gh held at "${point}" until the test lets it go`));
+      }
+    },
+    /**
+     * After `reached`: waits until the call of gh that stands at this point has looked for its release and waits for
+     * it. A call that ends first, though it should stand still there, fails the test. The gh and orca stand-ins say it.
+     */
+    async holding(point, caller) {
+      let settled = false;
+      Promise.resolve(caller).then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      await until(() => {
+        if (files.marked(`holding-${point}`)) return true;
+        assert.ok(!settled, `the call ended while ${point.startsWith('orca ') ? 'orca' : 'gh'} was to stand still at ${point.replace(/^orca /, '')}`);
+        return false;
+      }, `gh to stand still at ${point} until the test lets it go`);
     },
     mark: files.mark,
     unmark: files.unmark,
     letClockRun: files.letClockRun,
-    release: (point) => files.mark(`release-${point}`),
+    release: (point) => {
+      files.mark(`release-${point}`);
+      letGo(point);
+    },
 
     async plan(wish = {}) {
       const plan = await world

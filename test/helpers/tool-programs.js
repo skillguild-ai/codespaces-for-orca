@@ -1,10 +1,12 @@
 // Issue 53: what the tests of the start script of the tools share. Programs that can run the tool server and
 // some that cannot, in made-up layouts of Orca and on a made-up PATH, and a start of the script as a bot's chat does it.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { blockingProbe } from './blocking.js';
+import { runToEnd } from './waiting.js';
 import { atEnd, until } from './world.js';
 
 /** The server of this copy of the plugin. */
@@ -108,14 +110,34 @@ export function lockFolder(t, folder) {
   fs.chmodSync(folder, 0o500);
 }
 
-/** Runs the script with an empty home folder, as a bot's chat does, and has the answer of the tool server to `initialize`. */
-export function assertAnswers(script, home) {
+/**
+ * Runs the script with an empty home folder, as a bot's chat does, and has the answer of the tool server to
+ * `initialize`. Its input is closed after the question, so a server that works answers and ends. A server
+ * that blocks in a call such as Atomics.wait fails, named by the probe (blocking.js). One that waits in any
+ * other way and never ends is a hang that only the guard of the run stops (waiting.js).
+ */
+export async function assertAnswers(script, home) {
   fs.mkdirSync(home, { recursive: true });
-  const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'a test', version: '1' } };
-  const { status, stdout, stderr } = spawnSync(script, [], {
-    input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params })}\n`,
-    encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL', env: { HOME: home, PATH: '/usr/bin:/bin' },
-  });
-  assert.equal(status, 0, stderr);
-  assert.equal(JSON.parse(stdout).result?.serverInfo?.name, 'codespaces', stdout);
+  const notes = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'codespaces-for-orca-answers-'));
+  try {
+    const probe = blockingProbe(notes);
+    const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'a test', version: '1' } };
+    const { status, stdout, stderr } = await runToEnd(script, [], {
+      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params })}\n`,
+      env: { HOME: home, PATH: '/usr/bin:/bin', ...probe.env },
+    });
+    probe.assertNone(`the tool server started by ${script}`);
+    assert.equal(status, 0, stderr);
+    const lines = stdout.split('\n').filter(Boolean);
+    assert.equal(lines.length, 1, `the server gave one answer, to initialize, before its input ended: ${JSON.stringify(stdout)}\n${stderr}`);
+    let answer;
+    try {
+      answer = JSON.parse(lines[0]);
+    } catch {
+      assert.fail(`the answer to initialize is JSON: ${lines[0]}`);
+    }
+    assert.deepEqual([answer.id, answer.result?.serverInfo?.name], [1, 'codespaces'], `the answer to initialize: ${lines[0]}`);
+  } finally {
+    fs.rmSync(notes, { recursive: true, force: true });
+  }
 }
