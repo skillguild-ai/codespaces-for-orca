@@ -51,7 +51,13 @@ function holdAt(point) {
   const leave = files.noteHeld(`a call of orca held at "${point.replace(/^orca /, '')}" until the test lets it go`);
   files.mark(`reached-${point}`);
   // With no deadline: the test's processes end with it.
-  while (!files.marked(`release-${point}`) && !files.marked('over')) sleepSync(5);
+  let isTold = false;
+  while (!files.marked(`release-${point}`) && !files.marked('over')) {
+    // Once: it looked for the release, did not find it, and now waits (world.holding).
+    if (!isTold) files.mark(`holding-${point}`);
+    isTold = true;
+    sleepSync(5);
+  }
   leave();
 }
 holdAt(`orca ${command}`);

@@ -491,12 +491,12 @@ cat '${forLook('says')}' || exit 255
         return false;
       }, `gh to be asked to ${point}`);
       if (!selfNoted && !held.has(point) && !files.marked(`release-${point}`)) {
-        held.set(point, note(`a call of gh held at "${point}" until the test lets it go`));
+        held.set(point, note(point.startsWith('orca ') ? `a call of orca held at "${point.slice(5)}" until the test lets it go` : `a call of gh held at "${point}" until the test lets it go`));
       }
     },
     /**
      * After `reached`: waits until the call of gh that stands at this point has looked for its release and waits for
-     * it. A call that ends first, though it should stand still there, fails the test. Only the gh stand-in says it.
+     * it. A call that ends first, though it should stand still there, fails the test. The gh and orca stand-ins say it.
      */
     async holding(point, caller) {
       let settled = false;
@@ -506,7 +506,7 @@ cat '${forLook('says')}' || exit 255
       );
       await until(() => {
         if (files.marked(`holding-${point}`)) return true;
-        assert.ok(!settled, `the call ended while gh was to stand still at ${point}`);
+        assert.ok(!settled, `the call ended while ${point.startsWith('orca ') ? 'orca' : 'gh'} was to stand still at ${point.replace(/^orca /, '')}`);
         return false;
       }, `gh to stand still at ${point} until the test lets it go`);
     },
