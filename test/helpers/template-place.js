@@ -21,7 +21,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bothLists, SCRIPT as CHECK } from './check-place.js';
-import { note, noted } from './waiting.js';
+import { endsWithTheRun, note, noted } from './waiting.js';
 import { atEnd, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
@@ -576,6 +576,11 @@ ${place.timeIsUp()}`;
     /** For a stand-in that leaves a program running in the background, tied to nothing but what it inherits. */
     LEAVES: `${onSystem('sleep')} 600 </dev/null >/dev/null 2>&1 & echo $! >> ${quoted(at('said', 'left'))}`,
     leftRunning,
+    /**
+     * A process group that the test started itself, outside `launch`: it is ended at once when the run is stopped and
+     * when the test ends. Gives the function to call once the group is done, which ends what is left and takes both back.
+     */
+    owns: (pid) => endsWithTheRun(t, pid, atEnd),
     /** For a stand-in that prints this text. */
     prints(text) {
       const file = at('said', `text-${(texts += 1)}`);

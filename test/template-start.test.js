@@ -916,34 +916,35 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     (await promisify(execFile)('git', ['-c', 'user.name=Octo Person', '-c', 'user.email=octo@example.com', ...args], { env: place.env, cwd: place.root })).stdout;
   const gitStatusOf = (place, folder) => git(place, '-C', folder, 'status', '--porcelain', '--ignored', '--untracked-files=all');
   /**
-   * Runs bash with these words in `cwd` to its end. Its shells are traced (place.traced()), and a `sleep` in the trace
-   * fails the test at once, before that sleep has even begun: start.sh own, start.sh home and the own commands of these
-   * tests wait for nothing. `sleepsNot: false` for a plain start, which rightly sleeps while it waits for the keeper.
+   * Runs bash with these words in `cwd` to its end, in a process group of its own that ends with the test and with a
+   * stop of the run. Its shells are traced (place.traced()), and a `sleep` in the trace fails the test: one that lasts
+   * as soon as the trace has it, before it has even begun, and one that ended by itself when the run is over. So the
+   * verdict is the same, however long the sleep. start.sh own, start.sh home and the own commands of these tests wait
+   * for nothing. `sleepsNot: false` for a plain start, which rightly sleeps while it waits for the keeper.
    */
   async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0, sleepsNot = true } = {}) {
-    const trace = sleepsNot ? place.traced() : { env: {} };
-    const child = spawn('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'], detached: sleepsNot });
+    const trace = sleepsNot ? place.traced() : { env: {}, commands: () => [] };
+    const child = spawn('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const done = place.owns(child.pid);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
     child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
-    const closed = once(child, 'close').then(([code]) => ({ code, stdout, stderr }));
+    let end = null;
+    const closed = once(child, 'close').then(([code]) => (end = { code, stdout, stderr }));
+    const sleeps = () => trace.commands().filter((line) => /^(exec\s+)?(\S*\/)?sleep(\s|$)/.test(line));
     const what = `the end of "${args.join(' ')}" in ${cwd}`;
-    let ended;
-    if (!sleepsNot) ended = await noted(closed, what);
-    else {
-      let end = null;
-      closed.then((result) => (end = result));
-      const sleeps = () => trace.commands().filter((line) => /^(exec\s+)?(\S*\/)?sleep(\s|$)/.test(line));
-      ended = await waitFor(() => end ?? (sleeps().length > 0 && { sleeps: sleeps() }), `${what}, or a sleep in it`);
-      if (ended.sleeps) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {} // it ended just now
-        await closed;
-        assert.fail(`"${args.join(' ')}" in ${cwd} sleeps: ${ended.sleeps.join(' | ')}`);
-      }
+    const first = await waitFor(() => end ?? (sleeps().length > 0 && 'a sleep'), sleepsNot ? `${what}, or a sleep in it` : what);
+    if (first === 'a sleep') {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {} // it ended just now
     }
+    const ended = await closed;
+    done();
+    // The whole trace, also when the run ended between two looks at it.
+    const slept = sleeps();
+    assert.deepEqual(slept, [], `"${args.join(' ')}" in ${cwd} sleeps: ${slept.join(' | ')}`);
     assert.equal(ended.code, expectedCode, `"${args.join(' ')}" in ${cwd} ended with exit code ${ended.code}: ${ended.stdout}${ended.stderr}`);
     return ended;
   }
