@@ -67,13 +67,32 @@ async function ask<T>(name: string, input: object = {}): Promise<T & { error?: T
   }
 }
 
+// Each look has a number, in the order in which they began. An answer is shown when it is newer than the one that
+// is shown, also when a later look is under way: when each answer takes longer than the minute, they still come.
 let looks = 0;
+let shown = 0; // the look whose answer is shown
+let fence = 0; // a look with a lower number began before a change that the panel made itself
+// The worker takes its time after GitHub's list came, so a look that began later can bring an older moment. Among
+// looks that were under way together, the moment decides; a look that began after the list shown came is taken
+// as it is, also when the clock of this computer was put back meanwhile.
+let shownAt = -Infinity; // the moment of the list shown
+let begunBefore = 0; // the looks with a number up to this one were under way when it came
+/** An answer that is on its way now is from before this change, and must not undo it. */
+function fenceOff() {
+  fence = ++looks;
+}
 async function look() {
   const mine = ++looks;
   const answer = await ask<Overview>('overview');
-  if (mine !== looks) return; // a newer look is under way
+  if (mine < fence || mine < shown) return; // from before a change here, or older than the one shown
+  const at = answer.error ? NaN : Date.parse(answer.at);
+  if (mine <= begunBefore && at < shownAt) return; // under way with the one shown, and it saw an older moment
+  shown = mine;
   set(trouble, answer.error ?? null);
-  if (!answer.error) set(overview, answer);
+  if (answer.error) return;
+  shownAt = at;
+  begunBefore = looks;
+  set(overview, answer);
 }
 
 const patch = (name: string, change: Partial<Codespace>) =>
@@ -81,7 +100,7 @@ const patch = (name: string, change: Partial<Codespace>) =>
 const setTrouble = (name: string, error?: Trouble) => update(troubles, (all) => ({ ...all, [name]: error }));
 
 async function act(name: string, what: What, despite?: string[]) {
-  looks += 1; // an answer that is on its way is from before this click
+  fenceOff(); // an answer that is on its way is from before this click
   setTrouble(name);
   patch(name, { outcome: null });
   update(overview, (all) => all && { ...all, busy: { ...all.busy, [name]: what } });
@@ -91,7 +110,7 @@ async function act(name: string, what: What, despite?: string[]) {
   await look();
 }
 async function leaveOn(name: string) {
-  looks += 1;
+  fenceOff();
   patch(name, { outcome: null });
   await ask('dismiss', { name });
   await look();
@@ -164,6 +183,7 @@ export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(
     plugin.on('acted', (payload) => {
       const { name, address, notices, error, agents } = payload as { name: string; address?: string } & Omit<Note, 'at'>;
+      fenceOff();
       update(overview, (all) => {
         if (!all) return all;
         const { [name]: done, ...busy } = all.busy;
@@ -173,6 +193,7 @@ export function setup(ctx: PanelContext) {
       void look();
     }),
     plugin.on('desktop-ended', (payload) => {
+      fenceOff();
       patch((payload as { name: string }).name, { desktop: null });
       void look();
     }),
