@@ -3,11 +3,14 @@
 // - direct: the same call, seen only through the stand-in's own `holding-create` mark; it stays there.
 // - orca: a call of orca at "orca bot list", seen only through the stand-in's own `reached-orca bot list` mark;
 //   it stays there.
+// - ssh: a look over ssh that a round makes, held with holdLook, seen only through the `reached-look` mark; it
+//   stays there.
 // - released: the gh call, let go after world.reached; it waits for its end, and then stays in a second wait.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { makeNewsPlace } from '../../helpers/news-place.js';
 import { makeNoticePlace } from '../../helpers/notice-place.js';
 import { makeWorld, RANGER, until } from '../../helpers/world.js';
 import { mark } from '../run/mark.js';
@@ -32,6 +35,15 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
     return stays();
   }
 
+  if (how === 'ssh') {
+    const place = await makeNewsPlace(t);
+    place.world.holdLook();
+    place.round(0).catch(() => {}); // its look stays held
+    await until(() => fs.existsSync(markIn(place.world, 'reached-look')), 'the look over ssh to stand held');
+    mark('ssh', { held: heldPids() });
+    return stays();
+  }
+
   const world = await makeWorld(t);
   const plan = await world.plan();
   world.nextCreation({ hold: 'request' });
@@ -47,7 +59,7 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
     mark('held', { github: world.childOptions.github }); // the folder of the small GitHub, with the pid of the held call
     return stays();
   }
-  assert.equal(how, 'released', `FIXTURE_HOLD is held, direct, orca or released, not ${how}`);
+  assert.equal(how, 'released', `FIXTURE_HOLD is held, direct, orca, ssh or released, not ${how}`);
   world.release('create');
   assert.equal((await creating)?.status, 'made');
   await until(() => {

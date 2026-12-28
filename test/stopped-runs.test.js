@@ -4,7 +4,7 @@
 // - check-place.js `look()`, access-place.js `raw()` and sign-ins-place.js `raw()` start their script as a
 //   detached process group, and end that group also when the test process is stopped (waiting.js
 //   `endsWithTheRun`), though the script never closes. Each has its own call, so each is tested.
-// - a call of gh or orca that stands held is noted until it is let go: a stop while it stands names it, and the
+// - a call of gh, orca or ssh that stands held is noted until it is let go: a stop while it stands names it, and the
 //   stop lets it go.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -154,6 +154,7 @@ test('a run stopped while a call of gh stands held names that call after the han
 for (const [how, line] of [
   ['direct', HELD],
   ['orca', 'a call of orca held at "bot list" until the test lets it go'],
+  ['ssh', 'a call of ssh held at "look" until the test lets it go'],
 ]) {
   test(`a run stopped while a call stands held, seen only through the stand-in's mark (${how}), names that call after the hang line`, async (t) => {
     const run = await startRun(t, 'held.js', { FIXTURE_HOLD: how });
