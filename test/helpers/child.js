@@ -23,15 +23,19 @@ const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 /**
  * A hook for a test of the watch: with FIXTURE_WATCH_PAUSE, the path of a FIFO, the watch stops once, in its first
  * round, just after it looked at its parent: it says {"paused":true}, then reads one byte from that FIFO and goes
- * on. So a test can let the parent die, and ask, while the watch has looked already. The read ends at a byte, or
- * at the end of the input once no process holds the FIFO for writing: the test that sets it holds the only writer.
+ * on. So a test can let the parent die, and ask, while the watch has looked already. Its read end is open before it
+ * says so: for a moment it writes to the FIFO itself, so that the open never waits for a writer. Then the read ends
+ * at a byte, or at the end of the input once no process holds the FIFO for writing, also when the test that sets it,
+ * which holds the only writer, was gone before.
  * Gives true, so that it is done once. With no FIFO named, it does nothing.
  */
 function pauseOnce() {
   const fifo = process.env.FIXTURE_WATCH_PAUSE;
   if (!fifo) return true;
-  fs.writeSync(1, `${JSON.stringify({ paused: true })}\n`);
+  const own = fs.openSync(fifo, 'r+');
   const fd = fs.openSync(fifo, 'r');
+  fs.closeSync(own);
+  fs.writeSync(1, `${JSON.stringify({ paused: true })}\n`);
   try {
     fs.readSync(fd, Buffer.alloc(1), 0, 1, null);
   } finally {
