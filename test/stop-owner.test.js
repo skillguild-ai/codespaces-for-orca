@@ -275,3 +275,29 @@ test('own-stays.js: a stop of its run holds its stop work, and once the test tha
   await it.run.end({ responsive: true });
   assert.equal(await it.ownLives(), false, 'the member of start.sh own did not answer: the stop work ended it');
 });
+
+// ends-at-eof.js (fixtures/stop): node ends-at-eof.js <pid>, detached, its input a pipe that only the test holds. When
+// that input ends with no "done", it kills <pid> (SIGKILL) and ends; with the line "done" it ends and kills nothing,
+// also when the input ends after it. The target here is a child of this test that stays until its own input ends: once
+// the keeper has ended, any kill of it was sent, so the target's end tells which came. A target that lives ends with
+// code 0 once its input ends; one that was killed ends by SIGKILL.
+const ENDS_AT_EOF = here('./fixtures/stop/ends-at-eof.js');
+for (const [what, input, expected] of [
+  ['the line "done" and then the end of its input leave', 'done\n', { code: 0, signal: null }],
+  ['the end of its input with no "done" kills', '', { code: null, signal: 'SIGKILL' }],
+]) {
+  test(`ends-at-eof.js: ${what} its process`, async (t) => {
+    const target = spawn(process.execPath, [STAYS], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const targetEnded = new Promise((resolve) => target.once('exit', (code, signal) => resolve({ code, signal })));
+    const keeper = spawn(process.execPath, [ENDS_AT_EOF, String(target.pid)], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const keeperEnded = new Promise((resolve) => keeper.once('exit', (code, signal) => resolve({ code, signal })));
+    keeper.stdin.on('error', () => {});
+    // Last first: the keeper's input ends while the target is still ours, then the target's.
+    atEnd(t, () => target.stdin.destroy());
+    atEnd(t, () => keeper.stdin.destroy());
+    keeper.stdin.end(input);
+    assert.deepEqual(await noted(keeperEnded, 'ends-at-eof.js to end'), { code: 0, signal: null }, 'the keeper ended by itself');
+    target.stdin.end();
+    assert.deepEqual(await noted(targetEnded, 'the target of ends-at-eof.js to end'), expected, 'how the target ended');
+  });
+}
