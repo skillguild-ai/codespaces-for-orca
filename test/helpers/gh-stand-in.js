@@ -61,12 +61,16 @@ function refuse(why) {
 
 /** Stands still at a named point until the test lets it go on (or is over), with no deadline: the test's processes end with it. */
 function hold(point) {
+  const isLetGo = () => github.marked(`release-${point}`) || github.marked('over');
+  fs.writeFileSync(path.join(folder, `pid-${point}`), String(process.pid)); // so that a test can ask whether it still stands
   github.mark(`reached-${point}`);
   let isTold = false;
-  while (!github.marked(`release-${point}`) && !github.marked('over')) {
+  while (!isLetGo()) {
     // Once: it looked for the release, did not find it, and now waits (world.holding).
     if (!isTold) github.mark(`holding-${point}`);
     isTold = true;
+    // A test asks whether it still stands here. Only while it is not let go: one that is let go never says yes.
+    if (github.marked(`ping-${point}`) && !isLetGo()) github.mark(`pong-${point}`);
     sleepSync(5);
   }
 }

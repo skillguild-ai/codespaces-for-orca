@@ -1,0 +1,145 @@
+// What a stopped run leaves, for two parts of the harness. Each run is `node test/run.js <fixture>` in a process
+// group of its own, stopped with kill(-pid) as the limit around a run stops it. A stop is sent once the
+// fixture has marked that it is there, never after a time.
+// - check-place.js `look()`, access-place.js `raw()` and sign-ins-place.js `raw()` start their script as a
+//   detached process group, and end that group also when the test process is stopped (waiting.js
+//   `endsWithTheRun`), though the script never closes. Each has its own call, so each is tested.
+// - world.js `reached` notes a call of gh that stands held, until `release`: a stop while it stands names it.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { noted } from './helpers/waiting.js';
+import { atEnd, temporaryFolder, until } from './helpers/world.js';
+
+const REPO = fileURLToPath(new URL('..', import.meta.url));
+const RUN = fileURLToPath(new URL('./run.js', import.meta.url));
+const fixture = (name) => fileURLToPath(new URL(`./fixtures/stop/${name}`, import.meta.url));
+const HANG_LINE = 'The run was stopped (SIGTERM) while a test still waited. That is a hang, not a failed check.';
+const HELD = 'a call of gh held at "create" until the test lets it go';
+
+function killGroup(pid) {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (error) {
+    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
+  }
+}
+
+/** Whether a process is there: false when it is gone, or left only as a zombie that macOS will not signal. */
+function isThere(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH' || error.code === 'EPERM') return false;
+    throw error;
+  }
+}
+
+/** `node test/run.js <fixture>` in a process group of its own, with `env`. */
+async function startRun(t, name, env) {
+  const tmp = await temporaryFolder(t);
+  const marks = await temporaryFolder(t);
+  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, ...env };
+  delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
+  delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
+  const run = spawn(process.execPath, [RUN, fixture(name)], { cwd: REPO, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  atEnd(t, () => killGroup(run.pid));
+  const said = { stdout: '', stderr: '' };
+  for (const stream of ['stdout', 'stderr']) run[stream].setEncoding('utf8').on('data', (text) => (said[stream] += text));
+  let exit = null;
+  const closed = new Promise((resolve) => run.once('close', (code, signal) => resolve((exit = { code, signal }))));
+  const shown = () => `exit ${JSON.stringify(exit)}\nstdout:\n${said.stdout}\nstderr:\n${said.stderr}`;
+  const markFile = (mark) => path.join(marks, `${mark}.json`);
+  return {
+    marks,
+    shown,
+    /** Waits until the fixture marked `mark`; fails when the run ends first. Gives the mark. */
+    async marked(mark) {
+      await until(() => fs.existsSync(markFile(mark)) || exit !== null, `the mark ${mark} of ${name}, or the end of the run`);
+      assert.ok(fs.existsSync(markFile(mark)), `${name} marked ${mark} before the run ended\n${shown()}`);
+      return JSON.parse(fs.readFileSync(markFile(mark), 'utf8'));
+    },
+    stop: () => process.kill(-run.pid, 'SIGTERM'),
+    /** Waits for the end of the run and of its output; what is left of its own group is then killed. */
+    async end() {
+      await noted(closed, `the end of node test/run.js ${name}`);
+      killGroup(run.pid);
+      return { ...exit, ...said };
+    },
+  };
+}
+
+/** The process group of a process, as ps tells it. */
+async function groupOf(pid) {
+  const { stdout } = await promisify(execFile)('ps', ['-o', 'pgid=', '-p', String(pid)]);
+  return Number(stdout.trim());
+}
+
+/** The command of a process, as ps tells it. */
+async function commandOf(pid) {
+  const { stdout } = await promisify(execFile)('ps', ['-o', 'command=', '-p', String(pid)]);
+  return stdout.trim();
+}
+
+/** The lines on stderr after the last hang line, or null when there is none. */
+function afterHangLine(stderr) {
+  const lines = stderr.split('\n').filter((line) => line !== '');
+  const at = lines.lastIndexOf(HANG_LINE);
+  return at === -1 ? null : lines.slice(at + 1);
+}
+
+for (const [which, script] of [['check', 'core/check.sh'], ['access', 'core/access.sh'], ['sign-ins', 'core/sign-ins.sh']]) {
+  test(`${which}: a run stopped while ${script} never ends leaves no living member of the script's process group`, async (t) => {
+    const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: which });
+    const member = await run.marked(which);
+    const group = await groupOf(member.pid);
+    atEnd(t, () => killGroup(group)); // when the test fails: nothing of it outlives the test
+    // The helper starts the script as `bash -s`, detached, so the script leads the group; the member may be a child of a subshell of it.
+    const leader = await commandOf(group);
+    assert.match(leader, /^(\/bin\/)?bash -s\b/, `the program that stays is in the group that ${script} leads, not in that of ${leader}`);
+
+    run.stop();
+    const ended = await run.end();
+    assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+    assert.ok(afterHangLine(ended.stderr)?.includes(`still waiting for: the end of ${script}`), `the stop names the wait for the script\n${run.shown()}`);
+
+    // A living member answers SIGUSR2. One that the stop killed cannot, and is soon gone.
+    const answer = path.join(run.marks, `${which}.alive`);
+    if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+    await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} of the group to answer, or to be gone`);
+    assert.ok(!fs.existsSync(answer), `the group of ${script} still has a living member after the stop: ${fs.existsSync(answer) ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
+  });
+}
+
+test('a run stopped while a call of gh stands held names that call after the hang line', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'held' });
+  const { github } = await run.marked('held');
+  const at = (name) => path.join(github, name);
+  const pid = Number(fs.readFileSync(at('pid-create'), 'utf8'));
+  atEnd(t, () => isThere(pid) && process.kill(pid, 'SIGKILL')); // when the test fails: it does not outlive the test
+  run.stop();
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  assert.deepEqual(afterHangLine(ended.stderr), [`still waiting for: ${HELD}`], `after the hang line, the held call and nothing else\n${run.shown()}`);
+
+  // The stand-in runs apart from the run's process group. One that still stands held answers the ping;
+  // one that the stop let go never does, and ends.
+  fs.writeFileSync(at('ping-create'), '');
+  await until(() => fs.existsSync(at('pong-create')) || !isThere(pid), `the held gh stand-in ${pid} to answer, or to end`);
+  assert.ok(!fs.existsSync(at('pong-create')), `the gh stand-in ${pid} still stands held at "create" after the stop`);
+});
+
+test('once the held call is let go, a stop no longer names it', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'released' });
+  await run.marked('released');
+  run.stop();
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  assert.deepEqual(afterHangLine(ended.stderr), ['still waiting for: the second wait of held.js'], `after the hang line, the second wait alone\n${run.shown()}`);
+});
