@@ -12,6 +12,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { askMember } from './helpers/stopped-run.js';
 import { guardsOf } from './helpers/template-place.js';
 import { endsWithTheRun, groupEnds, noted, onStop, stillWaitingFor } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
@@ -157,7 +158,7 @@ async function startRun(t, { holdsStop = false } = {}) {
   /** Whether the member of the group of start.sh own is still alive: a living one answers SIGUSR2, a dead one is soon gone. */
   const memberLives = async () => {
     const answer = path.join(marks, 'own.alive');
-    if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+    askMember(member.pid); // one that is gone, also just now, cannot answer
     await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} of the group to answer, or to be gone`);
     const alive = fs.existsSync(answer);
     endGroup();

@@ -15,6 +15,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { holdsRelease } from './fixtures/run/hold-stop.js';
+import { askMember } from './helpers/stopped-run.js';
 import { groupEnds, noted, onStop } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
 
@@ -91,7 +92,8 @@ async function ownPipe(t, folder, name) {
 async function startFixture(t, name, args, env = {}) {
   const marks = await temporaryFolder(t);
   const lifetime = await ownPipe(t, marks, 'lifetime');
-  const environment = { ...process.env, ...env, FIXTURE_MARKS: marks, FIXTURE_LIFETIME: lifetime.pipe };
+  // Its temporary folders go into the marks, which this test removes: a fixture that is killed removes none itself.
+  const environment = { ...process.env, ...env, TMPDIR: marks, FIXTURE_MARKS: marks, FIXTURE_LIFETIME: lifetime.pipe };
   delete environment.NODE_TEST_CONTEXT; // a test file of its own, not one of this run
   delete environment.CODESPACES_FOR_ORCA_NOTES;
   const child = spawn(process.execPath, [fixture(name), ...args], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -138,7 +140,7 @@ function endsAnyway(t, group) {
 async function memberLives(marks, name) {
   const member = JSON.parse(fs.readFileSync(path.join(marks, `${name}.json`), 'utf8')).pid;
   const answer = path.join(marks, `${name}.alive`);
-  if (isThere(member)) process.kill(member, 'SIGUSR2');
+  askMember(member); // one that is gone, also just now, cannot answer
   await until(() => fs.existsSync(answer) || !isThere(member), `the member ${member} to answer, or to be gone`);
   return fs.existsSync(answer);
 }
@@ -213,9 +215,9 @@ test('hold.js with holdsRelease of hold-stop.js: the hold ends once its releaser
   const marked = (name) => path.join(marks, `${name}.json`);
   await until(() => fs.existsSync(marked('stop-holding')) || exit !== null, 'the hold to hold, or to end');
   assert.ok(fs.existsSync(marked('stop-holding')), `the hold holds (${JSON.stringify(exit)}): ${said}`);
-  // The releaser's is then the only end for writing, so that its end ends the hold. This looks at the hold's open
-  // files, not with SIGUSR2: a look of the hold reads the pipe, and on macOS a read that finds the end of a pipe takes
-  // that end from the read that already waits in the hold's worker.
+  // The releaser's is then the only end for writing, so that its end ends the hold, which looks at the pipe again and
+  // again without waiting. Whether the hold holds an end for writing itself is read from its open files, so that this
+  // check is no look of the hold.
   assert.equal(await writesInto(hold.pid, pipe), false, 'the hold holds no end of the pipe for writing itself');
   releaser.kill();
   await noted(releaser.closed, 'the end of the releaser');
