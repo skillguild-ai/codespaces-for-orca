@@ -232,6 +232,8 @@ test('a run whose test is gone without any stop work ends by itself, and with it
   assert.ok(isRead(it.pipes.lifetime),'the fixture reads the pipe whose only writer is its test, from before its own commands began');
   it.gone();
   await groupEnds(it.run.pid, 'each process of the group of node test/run.js with own-stays.js to end, once its test is gone');
+  // The group can be gone before node has told the close of the run's pipes, which gives the exit code.
+  await noted(it.closed, 'the end of node test/run.js with own-stays.js');
   assert.equal(it.exit().code, 1, `the run ends as one whose test failed, not as a stopped one\n${it.shown()}`);
   const alive = await it.memberLives();
   assert.ok(!alive, `the group of start.sh own still has a living member after its test was gone: ${alive}`);
