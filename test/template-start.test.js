@@ -916,11 +916,11 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     (await promisify(execFile)('git', ['-c', 'user.name=Octo Person', '-c', 'user.email=octo@example.com', ...args], { env: place.env, cwd: place.root })).stdout;
   const gitStatusOf = (place, folder) => git(place, '-C', folder, 'status', '--porcelain', '--ignored', '--untracked-files=all');
   /**
-   * Runs bash with these words in `cwd` to its end. With `sleepsNot`, its shells are traced (place.traced()), and a
-   * `sleep` in the trace fails the test at once, before that sleep has even begun: start.sh own and the own commands of
-   * these tests wait for nothing.
+   * Runs bash with these words in `cwd` to its end. Its shells are traced (place.traced()), and a `sleep` in the trace
+   * fails the test at once, before that sleep has even begun: start.sh own, start.sh home and the own commands of these
+   * tests wait for nothing. `sleepsNot: false` for a plain start, which rightly sleeps while it waits for the keeper.
    */
-  async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0, sleepsNot = false } = {}) {
+  async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0, sleepsNot = true } = {}) {
     const trace = sleepsNot ? place.traced() : { env: {} };
     const child = spawn('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'], detached: sleepsNot });
     let stdout = '';
@@ -978,7 +978,7 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     await git(place, '-C', place.repo, 'worktree', 'add', '-q', '-b', 'trial', workspace);
     place.write(path.join(workspace, '.devcontainer/orca/own.sh'), `echo "from-worktree $PWD" >> ${place.mark('own')}\n`);
 
-    const { stdout, stderr } = await runIn(place, workspace, ['.devcontainer/orca/start.sh', 'own'], { sleepsNot: true });
+    const { stdout, stderr } = await runIn(place, workspace, ['.devcontainer/orca/start.sh', 'own']);
 
     const [first, second, ...more] = place.marks('own');
     assert.equal(first, 'first');
@@ -1086,7 +1086,8 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     assert.deepEqual(place.notes(), {});
     assert.equal(await gitStatusOf(place, otherRepo), '', 'clean after start.sh home');
 
-    await runIn(place, otherRepo, ['.devcontainer/orca/start.sh']);
+    // It waits for the keeper's lock with `sleep 0.2`, and what it starts inherits the trace: the keeper sleeps its minute.
+    await runIn(place, otherRepo, ['.devcontainer/orca/start.sh'], { sleepsNot: false });
     await place.settled();
     await place.oneKeeper();
     assert.deepEqual(place.states(), {});
