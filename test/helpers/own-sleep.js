@@ -24,8 +24,10 @@ export function watchOwnSleep(folder, hanging, notes) {
   fs.writeFileSync(runs, '');
   fs.rmSync(own, { force: true });
   // While a script is being started its pid is not known yet: "starting" stands for it, for a few instructions.
+  // Only this process replaces it: once this process is gone, nobody will, and the stand-in ends.
   fs.writeFileSync(path.join(folder, 'sleep'), `#!/bin/sh
-while grep -qx starting ${quoted(runs)}; do :; done
+while kill -0 ${process.pid} 2>/dev/null && grep -qx starting ${quoted(runs)}; do :; done
+kill -0 ${process.pid} 2>/dev/null || exit 0
 if grep -qx "$PPID" ${quoted(runs)} && ! grep -qx "$$" ${quoted(hanging)} 2>/dev/null; then
   printf 'sleep %s\\n' "$*" >> ${quoted(own)}
   exit 0
