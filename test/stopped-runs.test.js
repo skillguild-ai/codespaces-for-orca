@@ -4,7 +4,8 @@
 // - check-place.js `look()`, access-place.js `raw()` and sign-ins-place.js `raw()` start their script as a
 //   detached process group, and end that group also when the test process is stopped (waiting.js
 //   `endsWithTheRun`), though the script never closes. Each has its own call, so each is tested.
-// - world.js `reached` notes a call of gh that stands held, until `release`: a stop while it stands names it.
+// - a call of gh or orca that stands held is noted until it is let go: a stop while it stands names it, and the
+//   stop lets it go.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,7 +14,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { noted } from './helpers/waiting.js';
+import { endsWithTheRun, noted, onStop } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
@@ -21,14 +22,6 @@ const RUN = fileURLToPath(new URL('./run.js', import.meta.url));
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/stop/${name}`, import.meta.url));
 const HANG_LINE = 'The run was stopped (SIGTERM) while a test still waited. That is a hang, not a failed check.';
 const HELD = 'a call of gh held at "create" until the test lets it go';
-
-function killGroup(pid) {
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch (error) {
-    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
-  }
-}
 
 /** Whether a process is there: false when it is gone, or left only as a zombie that macOS will not signal. */
 function isThere(pid) {
@@ -49,7 +42,20 @@ async function startRun(t, name, env) {
   delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
   delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
   const run = spawn(process.execPath, [RUN, fixture(name)], { cwd: REPO, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  atEnd(t, () => killGroup(run.pid));
+  // The group is no member of that of the run around this one, so a stop of that run does not reach it, nor the
+  // end of this test. At once when this process is stopped, the group is stopped as the limit would stop it
+  // (SIGTERM), so that the tests in it end what they started apart. At the end of this test it is killed.
+  const kill = (signal) => {
+    try {
+      process.kill(-run.pid, signal);
+    } catch {} // it is gone
+  };
+  const disarm = onStop(() => kill('SIGTERM'));
+  const endRun = () => {
+    disarm();
+    kill('SIGKILL');
+  };
+  atEnd(t, endRun);
   const said = { stdout: '', stderr: '' };
   for (const stream of ['stdout', 'stderr']) run[stream].setEncoding('utf8').on('data', (text) => (said[stream] += text));
   let exit = null;
@@ -69,7 +75,7 @@ async function startRun(t, name, env) {
     /** Waits for the end of the run and of its output; what is left of its own group is then killed. */
     async end() {
       await noted(closed, `the end of node test/run.js ${name}`);
-      killGroup(run.pid);
+      endRun(); // what is left of its group, and no stop cleanup any more
       return { ...exit, ...said };
     },
   };
@@ -99,7 +105,8 @@ for (const [which, script] of [['check', 'core/check.sh'], ['access', 'core/acce
     const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: which });
     const member = await run.marked(which);
     const group = await groupOf(member.pid);
-    atEnd(t, () => killGroup(group)); // when the test fails: nothing of it outlives the test
+    // When this test fails, or this run is stopped, nothing of that group outlives it.
+    const endGroup = endsWithTheRun(t, group, atEnd);
     // The helper starts the script as `bash -s`, detached, so the script leads the group; the member may be a child of a subshell of it.
     const leader = await commandOf(group);
     assert.match(leader, /^(\/bin\/)?bash -s\b/, `the program that stays is in the group that ${script} leads, not in that of ${leader}`);
@@ -113,7 +120,9 @@ for (const [which, script] of [['check', 'core/check.sh'], ['access', 'core/acce
     const answer = path.join(run.marks, `${which}.alive`);
     if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
     await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} of the group to answer, or to be gone`);
-    assert.ok(!fs.existsSync(answer), `the group of ${script} still has a living member after the stop: ${fs.existsSync(answer) ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
+    const alive = fs.existsSync(answer);
+    endGroup();
+    assert.ok(!alive, `the group of ${script} still has a living member after the stop: ${alive ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
   });
 }
 
@@ -122,7 +131,9 @@ test('a run stopped while a call of gh stands held names that call after the han
   const { github } = await run.marked('held');
   const at = (name) => path.join(github, name);
   const pid = Number(fs.readFileSync(at('pid-create'), 'utf8'));
-  atEnd(t, () => isThere(pid) && process.kill(pid, 'SIGKILL')); // when the test fails: it does not outlive the test
+  // The core starts gh detached, so the stand-in leads a group of its own: when this test fails, or this run is
+  // stopped, it does not outlive it.
+  const endStandIn = endsWithTheRun(t, pid, atEnd);
   run.stop();
   const ended = await run.end();
   assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
@@ -132,8 +143,31 @@ test('a run stopped while a call of gh stands held names that call after the han
   // one that the stop let go never does, and ends.
   fs.writeFileSync(at('ping-create'), '');
   await until(() => fs.existsSync(at('pong-create')) || !isThere(pid), `the held gh stand-in ${pid} to answer, or to end`);
-  assert.ok(!fs.existsSync(at('pong-create')), `the gh stand-in ${pid} still stands held at "create" after the stop`);
+  const answered = fs.existsSync(at('pong-create'));
+  endStandIn();
+  assert.ok(!answered, `the gh stand-in ${pid} still stands held at "create" after the stop`);
 });
+
+// The stand-in itself tells that it stands held: also when the test looks at its marks only, and not through
+// world.reached, and for orca with the command that it stands at. The stop comes as soon as the call stands,
+// long before the notice after a minute, so the line can only come from the stop.
+for (const [how, line] of [
+  ['direct', HELD],
+  ['orca', 'a call of orca held at "bot list" until the test lets it go'],
+]) {
+  test(`a run stopped while a call stands held, seen only through the stand-in's mark (${how}), names that call after the hang line`, async (t) => {
+    const run = await startRun(t, 'held.js', { FIXTURE_HOLD: how });
+    const { held } = await run.marked(how);
+    // Each held call leads a group of its own, apart from the run's: when this test fails, or this run is stopped,
+    // it does not outlive it.
+    const ends = held.map((pid) => endsWithTheRun(t, pid, atEnd));
+    run.stop();
+    const ended = await run.end();
+    for (const end of ends) end();
+    assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+    assert.deepEqual(afterHangLine(ended.stderr), [`still waiting for: ${line}`], `after the hang line, the held call and nothing else\n${run.shown()}`);
+  });
+}
 
 test('once the held call is let go, a stop no longer names it', async (t) => {
   const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'released' });

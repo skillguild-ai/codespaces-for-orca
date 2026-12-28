@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { makeNoticePlace } from './helpers/notice-place.js';
+import { noted } from './helpers/waiting.js';
 import {
   allBytesIn, assertNothingOf, botOf, elsewhere, everythingIn, failsWith, HOUR, madeUpToken, makeWorld, ORGANIZATION, RANGER, TOKEN_KINDS, WISH,
 } from './helpers/world.js';
@@ -315,9 +316,11 @@ describe('attached or standalone', { concurrency: 6 }, () => {
     world.change((state) => { state.holdAt = 'orca bot list'; });
     const naming = world.core().nameBot(one.name, { bot: ZOE.id });
     await world.reached('orca bot list', naming);
+    // The call of orca looked for its release and waits for it: it has not ended, and the naming cannot either.
+    await world.holding('orca bot list', naming);
     await place.note(one, { kind: 'standalone' }); // it was attached
     world.release('orca bot list');
-    const { kind, bot, text } = await naming;
+    const { kind, bot, text } = await noted(naming, 'the naming, once the call of orca is let go');
     const record = await place.record(one);
     assert.deepEqual([record.kind, record.bot], ['standalone', named(ZOE)]);
     assert.deepEqual([kind, bot], ['standalone', named(ZOE)]);
