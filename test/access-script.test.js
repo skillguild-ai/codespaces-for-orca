@@ -457,11 +457,73 @@ exit 128`;
       const kept = place.kept(code);
       for (const command of ['ls-remote', 'push']) place.doesInstead(command, kept.sh);
 
-      assertTold(await place.run(), { read: false, push: false, reason: 'not-reached' }, `exit code ${code}`);
-      assert.equal(place.timeout.readClock(), 0, `exit code ${code}: timeout did not fire`);
+      // Real-clock path (same as a Codespace when CODESPACES_FOR_ORCA_CLOCK is empty) with the default budget.
+      assertTold(await place.run({ env: { CODESPACES_FOR_ORCA_CLOCK: '' } }), { read: false, push: false, reason: 'not-reached' }, `exit code ${code}`);
+      const calls = place.timeout.calls();
+      assert.ok(calls.length > 0 && calls.every((c) => !c.termed && !c.killed), `exit code ${code}: timeout did not fire`);
+      assert.equal(place.timeout.readClock(), 0, `exit code ${code}: timeout did not advance clock`);
       kept.assertAlive(2, `exit code ${code}: both were tried`);
       kept.kill();
     }
+  });
+
+  // Real-clock wait (lower bound only): exercises core/access.sh's SECONDS/EPOCHREALTIME path
+  // for group kill and whole-script deadline under a 2s limit set by this test; a slower machine
+  // only elapses more real time, never flipping the result.
+  test('real clock: a stubborn ls-remote is ended with its grandchild and push stops once the 2s limit passes', async (t) => {
+    const place = await makeAccessPlace(t);
+    await place.repository();
+    const stubbornRead = place.stubborn();
+    const nextHang = place.hang();
+    place.gitHubIs(place.folder);
+    place.doesInstead('ls-remote', stubbornRead.sh);
+    place.doesInstead('push', nextHang.sh);
+    place.settings({ helpers: [place.helper(says('valid'))] });
+
+    const launchedAt = Date.now();
+    const running = place.run({ seconds: 2, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const lsCall = await place.timeout.waitForCall(
+      (c) => c.argv.includes('ls-remote'),
+      'stubborn ls-remote',
+      { while: running },
+    );
+    const callStartedAt = Date.now();
+    assert.ok(lsCall.duration >= 1 && lsCall.duration <= 2, `ls-remote duration ${lsCall.duration} is within 1..2s`);
+    assert.equal(lsCall.grace, 2, 'timeout uses -k 2');
+    const proc = await stubbornRead.waitReady(1, { while: running });
+
+    await until(() => {
+      assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
+      const now = Date.now();
+      return now - launchedAt >= 2200 && now - callStartedAt >= Math.max(2200, Math.ceil((lsCall.duration + 1.1) * 1000));
+    }, 'real clock to pass both the 2s access limit and the ls-remote duration');
+
+    await place.timeout.expire(lsCall);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn ls-remote ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn ls-remote grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(lsCall);
+
+    // Drain any spurious push call so a broken real-clock deadline fails by assertion, not hang.
+    const expiredPush = new Set();
+    while (!settled) {
+      const next = await until(() => {
+        const call = place.timeout.calls().find((c) => c.argv.includes('push') && !expiredPush.has(c.id));
+        if (call) return call;
+        return settled ? 'done' : null;
+      }, 'end of core/access.sh or spurious push call');
+      if (next === 'done') break;
+      expiredPush.add(next.id);
+      await place.timeout.expire(next);
+    }
+
+    assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'real clock');
+    await stubbornRead.assertEnded('stubborn ls-remote');
+    assert.equal(expiredPush.size, 0, 'whole access budget exhausted: push must not start under timeout');
+    assert.equal(nextHang.count(), 0, 'push was cut off by real-clock deadline');
   });
 
   test('without git, jq or timeout there is no answer but an error that names what is missing', async (t) => {
