@@ -11,7 +11,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { endsWithTheRun, groupEnds, noted, onStop } from './helpers/waiting.js';
+import { endsWithTheRun, groupEnds, noted, onStop, stillWaitingFor } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
@@ -95,15 +95,24 @@ for (const holdsStop of [false, true]) {
 
     signal('SIGTERM');
     await noted(closed, 'the end of node test/run.js with own-stays.js');
+    const groupWait = 'each process of the group of node test/run.js with own-stays.js to end, after their stop work';
+    let release = null;
     if (holdsStop) {
       await until(() => fs.existsSync(marked('held')) || !isThere(fixture), `the stop work of the fixture ${fixture} to wait at its start, or the fixture to be gone`);
       assert.ok(fs.existsSync(marked('held')), `the stop work of the fixture began before anything ended it\n${shown()}`);
       assert.ok(!fs.existsSync(marked('released')), 'its stop work still waits, though node test/run.js has ended');
-      letGo(pipe);
+      // The held work goes on only once this test really waits for the group, or never, when the fixture is gone
+      // first. So a test that kills the group without that wait kills it before any release, every time.
+      release = until(() => stillWaitingFor().includes(`still waiting for: ${groupWait}`) || !isThere(fixture), `the wait for the group of the run to be open, or the fixture ${fixture} to be gone`)
+        .then(() => isThere(fixture) && (letGo(pipe), true));
     }
-    await groupEnds(run.pid, 'each process of the group of node test/run.js with own-stays.js to end, after their stop work');
+    await groupEnds(run.pid, groupWait);
     endRun(); // what is left of the group, and no stop cleanup any more
-    if (holdsStop) assert.ok(fs.existsSync(marked('released')), 'the stop work of the fixture went on to its end');
+    if (holdsStop) {
+      const letGoInTheWait = await release; // it has ended either way: let go, or the fixture is gone
+      assert.ok(fs.existsSync(marked('released')), 'the stop work of the fixture went on to its end');
+      assert.equal(letGoInTheWait, true, 'the held stop work was let go while the test waited for the group of the run');
+    }
     assert.equal(exit.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${shown()}`);
     const lines = said.stderr.split('\n');
     const after = lines.slice(lines.lastIndexOf(HANG_LINE) + 1);
