@@ -10,7 +10,7 @@ import { everyFile, makePlace, reasons } from './helpers/check-place.js';
 import { damagedSettings, inSeconds, makeCodespace, STATE, utc } from './helpers/template-place.js';
 import { assertNothingOf, madeUpToken, TOKEN_KINDS } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 
 /** A place to look at in which the template has its state folder. */
 async function withTemplate(t, parent = 'work') {
@@ -150,7 +150,7 @@ describe('the script: what the template wrote down', { concurrency: 5 }, () => {
     assert.ok(!fs.existsSync(place.at('ran')));
   });
 
-  it('a state folder that cannot be read: not known, and the reason is another one', { timeout: 120_000, skip: process.getuid() === 0 && 'root reads everything' }, async (t) => {
+  it('a state folder that cannot be read: not known, and the reason is another one', { skip: process.getuid() === 0 && 'root reads everything' }, async (t) => {
     const { place, state } = await withTemplate(t);
     fs.chmodSync(state, 0o000);
     let answer;

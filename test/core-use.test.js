@@ -10,7 +10,7 @@ import { elsewhere, FOUR_CORES, gitHubTime, HOUR, machine, makeWorld, MINUTE, SE
 // Here a month begins 13 hours earlier than in UTC, so that a month by the time of the computer shows.
 process.env.TZ = 'Pacific/Auckland';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 
 /** One Codespace of the plugin, on GitHub in this state, at this time. Its record is from before there was `use`. */
 async function make(t, { state = 'Available', at = START, record = {}, ...options } = {}) {

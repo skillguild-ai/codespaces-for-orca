@@ -13,7 +13,7 @@ import {
   TOKEN_KINDS, until,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const quoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 
 /** What the script could say, with something in every list. */
@@ -256,7 +256,7 @@ describe('check: a Codespace that is on', { concurrency: 6 }, () => {
     assert.deepEqual((await record()).lastLook, { at, lastUsedAt, answer: { ...goodAnswer(), bots: [] } });
   });
 
-  it('a record that cannot be written: the look is given all the same, and it says that it was not kept', { timeout: 60_000, skip: process.getuid() === 0 && 'root writes everywhere' }, async (t) => {
+  it('a record that cannot be written: the look is given all the same, and it says that it was not kept', { skip: process.getuid() === 0 && 'root writes everywhere' }, async (t) => {
     const { world, connection, check, record, looked } = await makeOwn(t);
     const { look: last } = await looked();
     fs.chmodSync(world.recordsDir, 0o500);

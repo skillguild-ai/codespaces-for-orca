@@ -15,7 +15,7 @@ import { makeServerPlace, planIn, REPOSITORY, tells, WORDS } from './helpers/ser
 import { assertNothingOf, atEnd, madeUpToken, RANGER, temporaryFolder, TOKEN_KINDS, until } from './helpers/world.js';
 
 const SERVER = fileURLToPath(new URL('../bin/server.js', import.meta.url));
-const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
+const test = nodeTest;
 
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 // Each tool with its arguments: the ones that it cannot do without, then the others.

@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertNothingOf, HOUR, madeUpToken, makeWorld, MINUTE, START } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const at = (ms) => new Date(Date.parse(START) + ms).toISOString();
 const idOf = (number) => number.toString(16).padStart(16, '0');
 

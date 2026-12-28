@@ -10,7 +10,7 @@ import {
   textWithTokens, TOKEN_KINDS, until,
 } from './helpers/world.js';
 
-const test = (name, work) => nodeTest(name, { timeout: 90_000 }, work);
+const test = nodeTest;
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
 const ID = 87654321;

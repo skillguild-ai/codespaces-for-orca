@@ -8,7 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { atEnd, lockRefused, temporaryFolder } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const ORIGINAL_EXEC = DatabaseSync.prototype.exec;
 
 function makeLockFile(folder, name) {

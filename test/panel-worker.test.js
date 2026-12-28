@@ -15,7 +15,7 @@ import { openRecords } from '../core/records.js';
 import { realPause, stopTimers } from './helpers/clock.js';
 import { assertNoToken, atEnd, madeUpToken, until } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 // Only the tests fail when the module cannot be loaded, each with the reason.
 const { startPanel } = await import('../core/panel.js').catch((error) => ({ startPanel() { throw error; } }));
 const REQUESTS = ['act', 'bots', 'dismiss', 'overview', 'password', 'tools', 'yeses'];

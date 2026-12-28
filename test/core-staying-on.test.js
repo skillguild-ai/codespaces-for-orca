@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { agent, assertNews, iso, makeNewsPlace, SILENT } from './helpers/news-place.js';
 import { assertNothingOf, HOUR, madeUpToken, MINUTE, RANGER, SECOND, START } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const one = ({ all }) => all[0];
 const times = (count, value) => Array(count).fill(value);
 const TOLD = ['cs-one not-kept bot'];

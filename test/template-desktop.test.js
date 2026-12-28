@@ -10,8 +10,8 @@ import { makeDesktopPlace, SERVER, THREE } from './helpers/desktop-place.js';
 import { waitFor } from './helpers/template-place.js';
 import { isAlive } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 240_000 }, work);
-const onLinux = (name, work) => it(name, { timeout: 240_000, skip: process.platform !== 'linux' && 'only Linux tells a program that its parent died' }, work);
+const test = it;
+const onLinux = (name, work) => it(name, { skip: process.platform !== 'linux' && 'only Linux tells a program that its parent died' }, work);
 const modeOf = (file) => (fs.statSync(file).mode & 0o777).toString(8);
 const passwordFile = (place) => path.join(place.home, '.local/state/orca-template/desktop/password');
 const passwordOf = (place) => fs.readFileSync(passwordFile(place), 'utf8').replace(/\n$/, '');

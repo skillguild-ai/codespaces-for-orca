@@ -11,7 +11,7 @@ import {
   allBytesIn, assertNothingOf, botOf, elsewhere, everythingIn, failsWith, HOUR, madeUpToken, makeWorld, ORGANIZATION, RANGER, TOKEN_KINDS, WISH,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 
 const ID = { zoe: '0b9f6c1e-2d3a-4c5b-8e7f-1a2b3c4d5e6f', scout: '7c1d2e3f-4a5b-4c6d-9e8f-0a1b2c3d4e5f', twin: '9e8d7c6b-5a49-4838-a726-150493827160' };
 const ZOE = botOf(ID.zoe, 'Zoë "2nd" (a+b).* $(now) `x` 机器人', { agent: 'codex' });

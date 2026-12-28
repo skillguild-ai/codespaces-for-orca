@@ -26,7 +26,7 @@ after(() => {
   }
 });
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const ZOE = botOf('0b9f6c1e-2d3a-4c5b-8e7f-1a2b3c4d5e6f', 'Zoë');
 const QUIET = { told: [], problems: [] };
 const SEND = 'orca orchestration send';

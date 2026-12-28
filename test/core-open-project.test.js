@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { makeNoticePlace, server } from './helpers/notice-place.js';
 import { elsewhere, everythingIn, failsWith } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const ENVIRONMENT = 'env-cs-one';
 const SERVER = 'Server Of One';
 const PATH = '/workspaces/Hello-World.js';

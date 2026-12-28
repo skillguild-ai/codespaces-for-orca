@@ -12,7 +12,7 @@ import { assertNothingOf, elsewhere, failsWith, gitHubTime, HOUR, madeUpToken, m
 // Here a month begins 13 hours earlier than in UTC, so that a month by the time of the computer shows.
 process.env.TZ = 'Pacific/Auckland';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const NOW = Date.parse(START);
 const iso = (ms) => new Date(ms).toISOString();
 const ago = (ms) => iso(NOW - ms);

@@ -21,7 +21,7 @@ net.Server.prototype.listen = function (...args) {
   listening.getStore()?.add(this);
   return listen.apply(this, args);
 };
-export const test = (name, work) => it(name, { timeout: 60_000 }, (t) => listening.run(new Set(), () => work(t)));
+export const test = (name, work) => it(name, (t) => listening.run(new Set(), () => work(t)));
 
 /** Turns each byte around, so that nothing that only comes back by itself is taken for an answer. */
 export const turned = (bytes) => Buffer.from(bytes.map((byte) => byte ^ 0xff));

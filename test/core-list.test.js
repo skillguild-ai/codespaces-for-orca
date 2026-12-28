@@ -12,7 +12,7 @@ import {
   SECOND, START, TWO_CORES,
 } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 60_000 }, work);
+const test = it;
 const at = (ms) => new Date(Date.parse(START) + ms).toISOString();
 
 function assertSameTime(actual, expected, what) {

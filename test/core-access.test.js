@@ -13,7 +13,7 @@ import { everyFile } from './helpers/check-place.js';
 import { assertNothingPrivate, fakeToken, makeSignInsWorld, PRIVATE } from './helpers/sign-ins-place.js';
 import { assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, until } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const REASONS = ['not-reached', 'no-helper', 'other-helper', 'no-token', 'not-valid', 'not-allowed'];
 /** What the script could say. */
 const WORKS = { access: 1, read: true, push: true, reason: null, said: null };

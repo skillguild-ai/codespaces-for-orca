@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import { agent, assertNews, iso, makeNewsPlace, NO_ORDER, whyOf } from './helpers/news-place.js';
 import { assertNothingOf, madeUpToken, MINUTE, RANGER, SECOND } from './helpers/world.js';
 
-const test = (name, work) => it(name, { timeout: 120_000 }, work);
+const test = it;
 const one = ({ all }) => all[0];
 
 /** A repository as a look tells it: all of it is on GitHub, but for `more`. */

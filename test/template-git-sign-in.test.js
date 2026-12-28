@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { answerIn, attributes, HERE, makeSignInPlace, MINE, OTHER, OWN, putCurl, runWith, secretsText, TERMINAL } from './helpers/git-sign-in-place.js';
 import { makeCodespace } from './helpers/template-place.js';
 
-const test = (name, work) => it(name, { timeout: 180_000 }, work);
+const test = it;
 const NOTHING = { answer: null, questions: [] };
 const seen = ({ answer, questions }) => ({ answer, questions });
 
