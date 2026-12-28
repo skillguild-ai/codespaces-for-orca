@@ -110,6 +110,15 @@ async function startRun(t, name, env) {
   };
 }
 
+/** Asks a member whether it lives (SIGUSR2): a living one answers in its .alive file. One that is gone, also just now, cannot. */
+function askMember(pid) {
+  try {
+    process.kill(pid, 'SIGUSR2');
+  } catch (error) {
+    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // it has ended
+  }
+}
+
 /** The process group of a process, as ps tells it. */
 async function groupOf(pid) {
   const { stdout } = await promisify(execFile)('ps', ['-o', 'pgid=', '-p', String(pid)]);
@@ -147,7 +156,7 @@ for (const [which, script] of [['check', 'core/check.sh'], ['access', 'core/acce
 
     // A living member answers SIGUSR2. One that the stop killed cannot, and is soon gone.
     const answer = path.join(run.marks, `${which}.alive`);
-    if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+    askMember(member.pid);
     await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} of the group to answer, or to be gone`);
     const alive = fs.existsSync(answer);
     endGroup();
@@ -357,7 +366,7 @@ test('check: once the test process that runs core/check.sh is killed alone, the 
   const owner = Number((await promisify(execFile)('ps', ['-o', 'ppid=', '-p', String(group)])).stdout.trim());
   await killAlone(owner, 'the test process of script-stays.js');
   const answer = path.join(run.marks, 'check.alive');
-  if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+  askMember(member.pid);
   await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} to answer, or to be gone`);
   const alive = fs.existsSync(answer);
   endGroup();
@@ -365,9 +374,16 @@ test('check: once the test process that runs core/check.sh is killed alone, the 
   assert.ok(!alive, `the member ${member.pid} of the group of core/check.sh still lives, though its owner ${owner} is gone: ${alive ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
 });
 
-/** A stand-in for the test process that owns a run (FIXTURE_OWNER), which the test can kill. */
+const STAYS = fileURLToPath(new URL('./fixtures/children/stays.js', import.meta.url));
+
+/**
+ * A stand-in for the test process that owns a run (FIXTURE_OWNER), which the test can kill. It stays until its
+ * input ends, and only this test process holds that input: so it ends also when this process is gone, killed hard.
+ */
 function startOwner(t) {
-  const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 2 ** 30)'], { stdio: 'ignore' });
+  const owner = spawn(process.execPath, [STAYS], { stdio: ['pipe', 'ignore', 'ignore'] });
+  owner.stdin.on('error', () => {}); // it may be gone already
+  atEnd(t, () => owner.stdin.end());
   endsAlone(t, owner.pid);
   return owner.pid;
 }
@@ -400,7 +416,7 @@ test('a run whose owner is gone, though nobody stopped it, stops itself: no memb
   assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
   // The stop work of the run ended the script's group.
   const answer = path.join(run.marks, 'check.alive');
-  if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+  askMember(member.pid);
   await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} to answer, or to be gone`);
   const alive = fs.existsSync(answer);
   endGroup();
