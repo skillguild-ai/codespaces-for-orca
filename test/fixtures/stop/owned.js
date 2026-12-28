@@ -106,7 +106,8 @@ test(`owned.js: a process that stands, ${how}`, async (t) => {
       watcher.go();
     } else {
       watcher.go();
-      // paused: FIXTURE_WATCH_PAUSE names a FIFO whose only writer the enclosing test holds (helpers/child.js).
+      // paused: FIXTURE_WATCH_PAUSE names a FIFO whose only writer the enclosing test holds, or that has no writer
+      // at all, as when that test is gone (helpers/child.js).
       await watcher.says(schedule === 'paused' ? 'paused' : 'watching');
     }
     mark(how, { holder, ping, pong });

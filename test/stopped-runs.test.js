@@ -234,6 +234,74 @@ for (const [kind, what] of [['watch', 'the watching child of child.js'], ['conne
     await run.end({ blocked: true });
     assert.ok(!stands, `${what} ${holder} answered a ping that came after its parent ${pid} was gone`);
   });
+
+  // The test that holds the writer dies just after "paused": the FIFO then has no writer at all. The watch must
+  // hold its end of the FIFO already when it says "paused", so that its read ends at the end of the input, and it
+  // must not wait in an open that no writer will ever let through.
+  test(`${kind}: paused with no process left to write to its FIFO, ${what} holds its end already, waits in no open, and ends with its parent`, async (t) => {
+    const folder = await temporaryFolder(t);
+    const pause = path.join(folder, 'pause');
+    await promisify(execFile)('mkfifo', [pause]);
+    const run = await startRun(t, 'owned.js', { FIXTURE_OWNED: `${kind}+paused`, FIXTURE_WATCH_PAUSE: pause });
+    const { pid, holder, ping, pong } = await run.marked(`${kind}+paused`);
+    const endHolder = endsAlone(t, holder);
+    await killAlone(pid, 'the test process of owned.js');
+    fs.writeFileSync(ping, '');
+    let waited = false;
+    await until(async () => {
+      waited = await waitsInOpen(holder, pause);
+      return waited || fs.existsSync(pong) || !isThere(holder);
+    }, `${what} ${holder} to end, to answer, or to be seen waiting in the open of its FIFO`);
+    const stands = fs.existsSync(pong);
+    endHolder();
+    await run.end({ blocked: true });
+    assert.ok(!waited, `${what} ${holder} said "paused" before it held its end of the FIFO, and then waited in the open of that FIFO, which no process will ever write to`);
+    assert.ok(!stands, `${what} ${holder} answered a ping that came after its parent ${pid} was gone`);
+  });
+}
+
+/** Whether `pid` holds `fifo` open now, as lsof tells it on macOS, or /proc on Linux. */
+async function holdsOpen(pid, fifo) {
+  const real = fs.realpathSync(fifo);
+  if (process.platform === 'linux') {
+    let fds;
+    try {
+      fds = fs.readdirSync(`/proc/${pid}/fd`);
+    } catch (error) {
+      if (error.code === 'ENOENT') return false; // it is gone
+      throw error;
+    }
+    return fds.some((fd) => {
+      try {
+        return fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === real;
+      } catch (error) {
+        if (error.code === 'ENOENT') return false; // closed just now
+        throw error;
+      }
+    });
+  }
+  // lsof answers 1 when it finds no open file, as for a process that is gone.
+  const { stdout } = await promisify(execFile)('lsof', ['-n', '-a', '-p', String(pid), '-F', 'n']).catch((error) => (error.code === 1 ? { stdout: error.stdout } : Promise.reject(error)));
+  return stdout.split('\n').includes(`n${real}`);
+}
+
+/**
+ * Whether `pid`, the only process that opens `fifo`, of which no process holds the writing end, waits in its open
+ * of it: it holds no end of it, and yet the FIFO has a reader, which a nonblocking open for writing sees. That
+ * open lets the waiting open through, and is closed at once. A process that held its end and has closed it again
+ * has no reader left, so it is never taken for one that waits.
+ */
+async function waitsInOpen(pid, fifo) {
+  if (await holdsOpen(pid, fifo)) return false; // it has its end, so it waits in no open
+  let fd;
+  try {
+    fd = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === 'ENXIO') return false; // no reader: it has not opened it, or has closed it again
+    throw error;
+  }
+  fs.closeSync(fd);
+  return true;
 }
 
 test('check: once the test process that runs core/check.sh is killed alone, the member of the script\'s group ends by itself, and answers no SIGUSR2', async (t) => {
