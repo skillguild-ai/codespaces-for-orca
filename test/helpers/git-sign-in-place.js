@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { noted } from './waiting.js';
 import { temporaryFolder } from './world.js';
 
 const HELPER = fileURLToPath(new URL('../../template/image/git-sign-in.sh', import.meta.url));
@@ -102,13 +103,13 @@ export function putCurl(bin, said) {
 
 /** Runs a program with this input to its end. Gives { code, out, err }. */
 export async function runWith(command, args, { input = '', ...options }) {
-  const child = spawn(command, args, { ...options, stdio: 'pipe', timeout: 60_000, killSignal: 'SIGKILL' });
+  const child = spawn(command, args, { ...options, stdio: 'pipe' });
   const said = { out: '', err: '' };
   child.stdout.setEncoding('utf8').on('data', (text) => (said.out += text));
   child.stderr.setEncoding('utf8').on('data', (text) => (said.err += text));
   child.stdin.on('error', () => {}); // nobody has to read it
   child.stdin.end(input);
-  const [code] = await once(child, 'close');
+  const [code] = await noted(once(child, 'close'), `the end of ${[command, ...args].join(' ')}`);
   return { code, ...said };
 }
 

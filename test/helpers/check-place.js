@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
+import { noted } from './waiting.js';
 import { isAlive, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
@@ -202,15 +203,13 @@ esac`);
           process.kill(-child.pid, 'SIGKILL');
         } catch {} // it is gone
       };
-      const timer = setTimeout(end, 55_000);
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
       child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
       child.stdin.on('error', () => {}); // it may end before it has read all
       child.stdin.end(fs.readFileSync(SCRIPT));
-      const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
-      clearTimeout(timer);
+      const code = await noted(new Promise((resolve, reject) => child.once('error', reject).once('close', resolve)), 'the end of core/check.sh');
       end();
       hung = hanging();
       assert.ok(!fs.existsSync(at('orca', 'refused')), 'orca was asked only for its agents and its bots');

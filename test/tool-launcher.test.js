@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toolCommands, writeLauncher } from '../core/tool-launcher.js';
+import { noted } from './helpers/waiting.js';
 import { atEnd, startChild, temporaryFolder } from './helpers/world.js';
 
 const test = (name, work) => nodeTest(name, { timeout: 60_000 }, work);
@@ -18,15 +19,15 @@ const ODD = 'it\'s "my" $HOME $(exit 3) `exit 4` \\ * folder';
 
 /** Starts a program without a shell. `ended` gives its exit code, its signal and what it wrote. */
 function start(t, file, args = [], env = {}) {
-  const child = spawn(file, args, { env: { PATH: '/usr/bin:/bin', ...env }, timeout: 20_000, killSignal: 'SIGKILL' });
+  const child = spawn(file, args, { env: { PATH: '/usr/bin:/bin', ...env } });
   const said = { stdout: '', stderr: '' };
   for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (text) => (said[name] += text));
   child.stdin.on('error', () => {}); // it may end without reading
   child.on('exit', () => child.stdin.end()); // for a program that outlived the script: it ends with its input
-  const ended = new Promise((resolve, reject) => {
+  const ended = noted(new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', (code, signal) => resolve({ code, signal, ...said }));
-  });
+  }), `the end of ${[file, ...args].join(' ')}`);
   ended.catch(() => {}); // whoever waits for it gets the error
   atEnd(t, async () => {
     child.kill('SIGKILL');

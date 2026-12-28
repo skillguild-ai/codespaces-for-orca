@@ -54,7 +54,7 @@ ${STEPS.map((step) => `${step}) ${during[step] ?? ':'} ;;`).join('\n')}
 *) echo "an unknown step" >&2; exit 9 ;;
 esac`);
   const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(repository, 'scripts', 'check-orca.js')], {
-    cwd: repository, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
+    cwd: repository, encoding: 'utf8', env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
   });
   const lines = (name) => (fs.existsSync(at(name)) ? fs.readFileSync(at(name), 'utf8').split('\n').filter(Boolean) : []);
   // Whatever happened in the steps, these hold.
@@ -136,7 +136,7 @@ test('panel.check.ts, loaded by hand without the script: the worker gets an empt
   fs.copyFileSync(path.join(repository, 'panel.check.ts'), at('plugin/panel.check.ts'));
   const [node, script] = asOrcaLoadsIt(at('plugin'));
   const { status, stdout, stderr } = spawnSync(node, [script], {
-    cwd: at('plugin'), encoding: 'utf8', timeout: 60_000, env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
+    cwd: at('plugin'), encoding: 'utf8', env: { HOME: at('home'), TMPDIR: at('temp'), PATH: `${at('bin')}:/usr/bin:/bin` },
   });
   assert.equal(status, 0, stderr);
   const { after, homedir, inHome } = loaded(stdout);

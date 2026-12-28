@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { settle, stopTimers } from './helpers/clock.js';
+import { noted } from './helpers/waiting.js';
 
 // Only the tests fail when the module cannot be loaded, each with the reason.
 const { startNews } = await import('../core/news.js').catch((error) => ({ startNews() { throw error; } }));
@@ -147,6 +148,7 @@ test('its timer keeps no process alive, before the first pass and after it', asy
   for (const [everyMs, before, pass] of [[60_000, '', ''], [50, 'const own = setInterval(() => {}, 1000);', 'clearInterval(own);']]) {
     const code = `import { startNews } from ${module}; ${before}
       startNews({ core: { async tellNews() { ${pass} return { told: [], problems: [] }; } }, host: { async call() {} }, log() {}, everyMs: ${everyMs} });`;
-    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code], { timeout: 20_000, killSignal: 'SIGKILL' });
+    // A process that the timer keeps alive never ends: a hang (helpers/waiting.js).
+    await noted(promisify(execFile)(process.execPath, ['--input-type=module', '-e', code]), `the end of a process with nothing but the news, every ${everyMs} ms`);
   }
 });

@@ -48,11 +48,8 @@ function holdAt(point) {
   });
   if (!isHere) return;
   files.mark(`reached-${point}`);
-  const giveUpAt = Date.now() + 60_000;
-  while (!files.marked(`release-${point}`) && !files.marked('over')) {
-    if (Date.now() > giveUpAt) refuse('held and never let go');
-    sleepSync(5);
-  }
+  // With no deadline: the test's processes end with it.
+  while (!files.marked(`release-${point}`) && !files.marked('over')) sleepSync(5);
 }
 holdAt(`orca ${command}`);
 

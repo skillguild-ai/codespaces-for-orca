@@ -44,8 +44,6 @@ async function startRawServer(t) {
   const child = spawn(process.execPath, [SERVER], {
     cwd: home,
     env: { HOME: home, PATH: bin },
-    timeout: 90_000,
-    killSignal: 'SIGKILL',
   });
   let [out, errors, end] = ['', '', null];
   child.stdout.setEncoding('utf8').on('data', (text) => (out += text));

@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { everyFile } from './helpers/check-place.js';
 import { makeDesktopPlace } from './helpers/desktop-place.js';
 import { CHROME_PACKAGE, KEPT, makeCodespace, makeTemplatePlace, onSystem, STATE, TOOLS, waitFor } from './helpers/template-place.js';
+import { noted } from './helpers/waiting.js';
 import { isAlive } from './helpers/world.js';
 
 const test = (name, work) => it(name, { timeout: 180_000 }, work);
@@ -920,16 +921,7 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
     child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
-    const ended = await Promise.race([
-      once(child, 'close').then(([code]) => ({ code, stdout, stderr })),
-      pause(20_000, null, { ref: false }),
-    ]);
-    if (!ended) {
-      try {
-        child.kill('SIGKILL');
-      } catch {}
-      assert.fail(`"${args.join(' ')}" in ${cwd} did not return within 20s`);
-    }
+    const ended = await noted(once(child, 'close').then(([code]) => ({ code, stdout, stderr })), `the end of "${args.join(' ')}" in ${cwd}`);
     assert.equal(ended.code, expectedCode, `"${args.join(' ')}" in ${cwd} ended with exit code ${ended.code}: ${ended.stdout}${ended.stderr}`);
     return ended;
   }
@@ -1792,7 +1784,11 @@ describe('start.sh: Chrome is brought up to date', { concurrency: 4 }, () => {
 
       await place.start();
       await waitFor(() => place.marks('order').includes('own began'), 'the own commands to run');
-      await waitFor(() => place.apt().length > 0, 'an update of Chrome that does not wait', 3_000).catch(() => {}); // none is right
+      // None is right, so nothing but a window of real time ends this wait, as before (issue 12 has it for later).
+      let windowIsOver = false;
+      const window = setTimeout(() => (windowIsOver = true), 3_000);
+      await waitFor(() => windowIsOver || place.apt().length > 0, 'an update of Chrome that does not wait, or the end of a window of 3 seconds');
+      clearTimeout(window);
       place.letGo('own may end');
       await place.settled();
 
@@ -2279,7 +2275,7 @@ exec ${onSystem(name)} "$@"`);
       const { held, ended } = start(n);
       let over = false;
       ended.then(async () => { await place.settled(); over = true; }).catch(() => {});
-      await waitFor(() => held() || over, `the start to come to step ${n} or to its end`, 60_000);
+      await waitFor(() => held() || over, `the start to come to step ${n} or to its end`);
       if (!held()) {
         assert.ok(n > 1, 'a start that writes the settings has a step where it can be held');
         return;

@@ -2,6 +2,7 @@
 // node:timers/promises by name. Only the test moves them on; `setImmediate` stays real.
 // node:test leaves `AbortSignal.timeout` alone, so here it becomes one that goes by the same timers.
 import { syncBuiltinESMExports } from 'node:module';
+import { note } from './waiting.js';
 
 const realTimeout = setTimeout;
 /** Real time, also while the timers stand still. */
@@ -13,19 +14,23 @@ export const programRuns = () => underWay().includes('ProcessWrap');
 
 /**
  * Waits until nothing is under way in this process any more, so that nothing that a test began goes on in
- * the next one. `meanwhile` runs again and again until then.
+ * the next one. `meanwhile` runs again and again until then. With no deadline: see waiting.js.
  */
 export async function untilAtRest(meanwhile = () => {}) {
-  const giveUpAt = Date.now() + 60_000;
-  // Between two steps of the same work there can be a turn with nothing in it.
-  for (let quiet = 0; quiet < 20; ) {
-    await new Promise((resolve) => setImmediate(resolve));
-    const busy = underWay();
-    quiet = busy.length > 0 ? 0 : quiet + 1;
-    if (busy.length === 0) continue;
-    if (Date.now() > giveUpAt) throw new Error(`After a minute this is still under way: ${busy}`);
-    await realPause(10);
-    meanwhile();
+  let busy = [];
+  const done = note(() => `nothing to be under way in this process any more; under way: ${busy}`);
+  try {
+    // Between two steps of the same work there can be a turn with nothing in it.
+    for (let quiet = 0; quiet < 20; ) {
+      await new Promise((resolve) => setImmediate(resolve));
+      busy = underWay();
+      quiet = busy.length > 0 ? 0 : quiet + 1;
+      if (busy.length === 0) continue;
+      await realPause(10);
+      meanwhile();
+    }
+  } finally {
+    done();
   }
 }
 

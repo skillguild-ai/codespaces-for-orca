@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { PluginError } from '../core/errors.js';
 import { watch } from '../core/watch.js';
 import { settle, stopTimers } from './helpers/clock.js';
+import { noted } from './helpers/waiting.js';
 
 const EVERY = 1_000;
 const ready = (n) => ({ id: n, name: `made-${n}-x5v7`, host: `cs-${n}`, repository: `octo-person/hello-${n}`, status: 'ready', path: `/workspaces/hello-${n}` });
@@ -658,6 +659,7 @@ test('its timer keeps no process alive, before the first look and after it', asy
   for (const [everyMs, before, look] of [[60_000, '', ''], [50, 'const own = setInterval(() => {}, 1000);', 'clearInterval(own);']]) {
     const code = `import { watch } from ${module}; ${before}
       watch({ core: { async newConnections() { ${look} return []; }, async checkPorts() { return { looks: [], on: [] }; } }, host: { async call() {} }, log() {}, everyMs: ${everyMs} });`;
-    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code], { timeout: 20_000, killSignal: 'SIGKILL' });
+    // A process that the timer keeps alive never ends: a hang (helpers/waiting.js).
+    await noted(promisify(execFile)(process.execPath, ['--input-type=module', '-e', code]), `the end of a process with nothing but the watch, every ${everyMs} ms`);
   }
 });

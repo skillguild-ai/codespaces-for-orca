@@ -27,8 +27,8 @@ const jobs = {
     const end = fs.readFileSync(ending);
     const seen = { readings: 0, blocks: [], wrong: [] };
     say({ watching: true });
-    const giveUpAt = Date.now() + 60_000;
-    while (!fs.existsSync(stop) && Date.now() < giveUpAt) {
+    // With no deadline: the test ends this process with it.
+    while (!fs.existsSync(stop)) {
       for (let i = 0; i < 20; i += 1) {
         let bytes;
         try {

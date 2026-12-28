@@ -114,7 +114,7 @@ export function assertAnswers(script, home) {
   const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'a test', version: '1' } };
   const { status, stdout, stderr } = spawnSync(script, [], {
     input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params })}\n`,
-    encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL', env: { HOME: home, PATH: '/usr/bin:/bin' },
+    encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin' },
   });
   assert.equal(status, 0, stderr);
   assert.equal(JSON.parse(stdout).result?.serverInfo?.name, 'codespaces', stdout);

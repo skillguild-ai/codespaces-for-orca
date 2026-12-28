@@ -15,6 +15,7 @@ import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
 import { codespaceJson, filesIn, gitHubTime, passTime, stopNow } from './github-files.js';
 import { assertTimes } from './texts.js';
+import { note } from './waiting.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 
@@ -88,14 +89,17 @@ export function machine(name, cores, storageGb = 32) {
 export const TWO_CORES = machine('basicLinux32gb', 2);
 export const FOUR_CORES = machine('standardLinux32gb', 4);
 
-/** Waits for a condition, never for a fixed time. */
+/** Waits for a condition, never for a fixed time, and with no deadline: see waiting.js. */
 export async function until(condition, what) {
-  const giveUpAt = Date.now() + 20_000;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${what}`);
-    await pause(5);
+  const done = note(what);
+  try {
+    for (;;) {
+      const value = await condition();
+      if (value) return value;
+      await pause(5);
+    }
+  } finally {
+    done();
   }
 }
 

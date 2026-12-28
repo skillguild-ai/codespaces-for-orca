@@ -59,14 +59,10 @@ function refuse(why) {
   finish(1, '', `gh stand-in: ${why}: gh ${argv.join(' ')}\n`);
 }
 
-/** Stands still at a named point until the test lets it go on (or is over). */
+/** Stands still at a named point until the test lets it go on (or is over), with no deadline: the test's processes end with it. */
 function hold(point) {
   github.mark(`reached-${point}`);
-  const giveUpAt = Date.now() + 60_000;
-  while (!github.marked(`release-${point}`) && !github.marked('over')) {
-    if (Date.now() > giveUpAt) refuse(`held at ${point} and never let go`);
-    sleepSync(5);
-  }
+  while (!github.marked(`release-${point}`) && !github.marked('over')) sleepSync(5);
 }
 
 /** Stands still when a test set `holdAt` to this point, the first time that a call comes there. */

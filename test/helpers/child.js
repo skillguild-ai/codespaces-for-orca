@@ -100,8 +100,8 @@ const jobs = {
     const files = filesIn(github);
     const powers = [];
     say({ watching: true });
-    const giveUpAt = Date.now() + 50_000;
-    for (let over = false; !over && Date.now() < giveUpAt; ) {
+    // With no deadline: the test ends this process with it.
+    for (let over = false; !over; ) {
       over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
       for (let i = 0; i < 50; i += 1) {
         let power;

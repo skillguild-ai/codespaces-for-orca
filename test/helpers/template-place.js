@@ -21,7 +21,8 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bothLists, SCRIPT as CHECK } from './check-place.js';
-import { atEnd, temporaryFolder } from './world.js';
+import { note, noted } from './waiting.js';
+import { atEnd, isAlive, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
 const TEMPLATE = fileURLToPath(new URL('../../template', import.meta.url));
@@ -44,14 +45,17 @@ export const STATE = '.orca-keeper';
 export const KEPT = ['.orca', '.orca-remote', '.claude', '.codex', '.copilot', '.gemini', 'orca'];
 export const NOTIFY = '/Codespaces.Grpc.CodespaceHostService.v1.CodespaceHost/NotifyCodespaceOfClientActivity';
 
-/** Waits for a condition, never for a fixed time. */
-export async function waitFor(condition, what, limit = 40_000) {
-  const giveUpAt = Date.now() + limit;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `waited too long for: ${typeof what === 'function' ? what() : what}`);
-    await pause(50);
+/** Waits for a condition, never for a fixed time, and with no deadline: see waiting.js. */
+export async function waitFor(condition, what) {
+  const done = note(what);
+  try {
+    for (;;) {
+      const value = await condition();
+      if (value) return value;
+      await pause(50);
+    }
+  } finally {
+    done();
   }
 }
 
@@ -181,7 +185,7 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
     waitFor(async () => {
       const all = await keepers();
       return all.length === 1 && all[0];
-    }, 'exactly one keeper to run', 20_000);
+    }, 'exactly one keeper to run');
   /** As when the Codespace stops: every process is gone at once. */
   const stop = () =>
     waitFor(async () => {
@@ -542,13 +546,18 @@ ${place.timeIsUp()}`;
       assert.ok(fs.existsSync(file), `template/${name} is there`);
       return file;
     },
-    /** Runs a command to its end. It must not wait for what goes on in the background. */
+    /**
+     * Runs a command to its end. It must not wait for what goes on in the background: what a stand-in left
+     * running in it still runs when the command and whoever reads its output are done.
+     */
     async ends(command, args, { stdin, ...options } = {}) {
+      const leftBefore = new Set(leftRunning());
       const child = launch(command, args, { ...options, stdin: stdin === undefined ? 'ignore' : 'pipe' });
       if (stdin !== undefined) child.stdin.write(stdin); // and it stays open
-      const ended = await Promise.race([child.ended, pause(20_000, null, { ref: false })]);
+      const ended = await noted(child.ended, `the end of "${args.join(' ')}" and of its output, which must not wait for what goes on in the background`);
+      const leftNow = leftRunning().filter((pid) => !leftBefore.has(pid));
+      assert.deepEqual(leftNow.filter((pid) => !isAlive(pid)), [], `"${args.join(' ')}" returns while what it left in the background still runs`);
       child.stdin?.destroy();
-      assert.ok(ended, `"${args.join(' ')}" returns within a few seconds, and so does whoever reads its output`);
       assert.equal(ended.code, 0, `"${args.join(' ')}" ends with exit code 0: ${ended.output}`);
       return { ...ended, pid: child.pid };
     },
@@ -683,9 +692,9 @@ esac`);
     },
     log: () => linesOf(path.join(state, 'keeper.log')),
     /** The next `count` lines of the log. The round that is under way now does not count: it may have begun before a change. */
-    async next(count = 1, limit) {
+    async next(count = 1) {
       const from = place.log().length + 1;
-      await waitFor(() => place.log().length >= from + count, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`, limit);
+      await waitFor(() => place.log().length >= from + count, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`);
       return place.log().slice(from, from + count).map((line) => {
         assert.match(line, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ./, 'each line begins with a time');
         return line.slice(21);
