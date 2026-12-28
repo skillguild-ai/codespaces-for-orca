@@ -5,7 +5,7 @@
 // server of the test, and the packages are made up (helpers/template-place.js).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -924,8 +924,7 @@ describe("start.sh: the person's own commands", { concurrency: 4 }, () => {
    */
   async function runIn(place, cwd, args, { env: more = {}, code: expectedCode = 0, sleepsNot = true } = {}) {
     const trace = sleepsNot ? place.traced() : { env: {}, commands: () => [] };
-    const child = spawn('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    const done = place.owns(child.pid);
+    const { child, done } = place.startOwned('bash', args, { cwd, env: { ...place.env, ...trace.env, ...more }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));

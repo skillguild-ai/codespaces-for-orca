@@ -21,7 +21,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bothLists, SCRIPT as CHECK } from './check-place.js';
-import { endsWithTheRun, note, noted } from './waiting.js';
+import { endsWithTheRun, note, noted, onStop } from './waiting.js';
 import { atEnd, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
@@ -99,6 +99,62 @@ function groupLives(pid) {
   } catch (error) {
     return error.code === 'EPERM';
   }
+}
+
+// A detached process group is ended by the stop work of the test that started it (`endsWithTheRun`), and also when
+// that test is gone with no stop work at all, as after a SIGKILL: a guard apart from both groups reads a pipe whose
+// other end only the test holds. When that pipe ends without "done", the guard kills the group. The scripts of the
+// template cannot watch such a pipe themselves. A gate in front of the command lets it run only once the guard is
+// there: until then the command waits for "go" on its fd 3, which also only the test holds, and ends if that pipe
+// ends first. So nothing of the group runs unguarded. The command keeps the pid and the group of the gate (exec).
+const GATE = 'read -r word <&3 && [ "$word" = go ] || exit 125; exec 3<&-; exec "$@"';
+const GUARD = 'read -r word; [ "$word" = done ] || kill -s KILL -- "-$1" 2>/dev/null; exit 0';
+const GUARD_NAME = 'guard-of-group';
+
+/** The guards that watch the process group `group` for the test that started it: their pids. */
+export async function guardsOf(group) {
+  const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,command='], { maxBuffer: 64 * 1024 ** 2 });
+  const guard = new RegExp(`^\\s*(\\d+)\\s.*\\s${GUARD_NAME} ${group}$`);
+  return stdout.split('\n').map((line) => guard.exec(line)).filter(Boolean).map(([, pid]) => Number(pid));
+}
+
+/**
+ * Spawns `command` as a process group of its own that ends with the test (t), at a stop of the run, and when this
+ * process is gone without any stop work. Gives { child, done }: `done` ends what is left of the group and takes all
+ * three back, for when the group is over. `options` are those of spawn, `stdio` with three entries at most.
+ */
+function startOwned(t, command, args, { stdio = ['ignore', 'pipe', 'pipe'], ...options } = {}) {
+  const child = spawn('/bin/sh', ['-c', GATE, 'gate', command, ...args], { ...options, detached: true, stdio: [...stdio, 'pipe'] });
+  const gate = child.stdio[3];
+  gate.on('error', () => {}); // the command can be gone already
+  let guard = null;
+  try {
+    guard = spawn('/bin/sh', ['-c', GUARD, GUARD_NAME, String(child.pid)], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: SYSTEM } });
+  } catch {} // no guard: the gate ends the command below
+  guard?.on('error', () => {}).unref();
+  guard?.stdin.on('error', () => {}).unref();
+  // Once the test has ended the group itself, the guard goes, so that it kills no number that another group has
+  // taken since. atEnd runs its work last first: this comes after the kill at the end, and so it does at a stop.
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    guard?.stdin.end('done\n');
+  };
+  atEnd(t, release);
+  const ends = endsWithTheRun(t, child.pid, atEnd);
+  const disarm = onStop(release);
+  // Only once the guard is there does the command run. Without one, it ends at the gate (exit 125).
+  if (guard?.pid) gate.end('go\n');
+  else gate.end();
+  return {
+    child,
+    done: () => {
+      ends();
+      disarm();
+      release();
+    },
+  };
 }
 
 /** These processes and all that they started. */
@@ -219,14 +275,14 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
 
   /**
    * Starts a program in a process group of its own. `ended` gives { code, output, ms }. From its start on, the group
-   * is ended at once when the run is stopped, and at the end of the test, until nothing of it is left: a program that
-   * the test killed, or that ended, can leave members behind, which stay its own. What leaves the group on purpose,
-   * as the keeper, the setup and the desktop do through `setsid -f`, is not in it.
+   * is ended at once when the run is stopped, at the end of the test, and when this process is gone without any stop
+   * work (startOwned), until nothing of it is left: a program that the test killed, or that ended, can leave members
+   * behind, which stay its own. What leaves the group on purpose, as the keeper, the setup and the desktop do through
+   * `setsid -f`, is not in it: the place ends those with the test, but not after a SIGKILL of this process.
    */
   const launch = (command, args, { stdin = 'ignore', env: more = {} } = {}) => {
     const startedAt = Date.now();
-    const child = spawn(command, args, { cwd: repo, env: { ...env, ...more }, detached: true, stdio: [stdin, 'pipe', 'pipe'] });
-    const done = endsWithTheRun(t, child.pid, atEnd);
+    const { child, done } = startOwned(t, command, args, { cwd: repo, env: { ...env, ...more }, stdio: [stdin, 'pipe', 'pipe'] });
     started.add(child.pid);
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (output += text));
@@ -596,10 +652,11 @@ ${place.timeIsUp()}`;
     LEAVES: `${onSystem('sleep')} 600 </dev/null >/dev/null 2>&1 & echo $! >> ${quoted(at('said', 'left'))}`,
     leftRunning,
     /**
-     * A process group that the test started itself, outside `launch`: it is ended at once when the run is stopped and
-     * when the test ends. Gives the function to call once the group is done, which ends what is left and takes both back.
+     * Spawns a process group outside `launch`, with spawn's options: it ends at once when the run is stopped, when the
+     * test ends, and when this process is gone without any stop work. Gives { child, done }; call `done` once the
+     * group is over, which ends what is left of it and takes all that back.
      */
-    owns: (pid) => endsWithTheRun(t, pid, atEnd),
+    startOwned: (command, args, options) => startOwned(t, command, args, options),
     /** For a stand-in that prints this text. */
     prints(text) {
       const file = at('said', `text-${(texts += 1)}`);
