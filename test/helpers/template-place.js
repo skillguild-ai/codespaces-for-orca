@@ -59,12 +59,16 @@ export async function waitFor(condition, what) {
   }
 }
 
-/** All processes of this computer that are not dead: { pid, parent, group, command, marked }. */
+/**
+ * All processes of this computer that are not dead: { pid, parent, group, command, marked, state, wchan }. `state` is
+ * the letter of the system (S: it sleeps until something comes, such as the end of a child). `wchan`, only on Linux
+ * and only where it can be read, names what it sleeps in, such as do_wait; elsewhere it is ''.
+ */
 async function everyProcess(mark) {
   if (process.platform !== 'linux') {
     const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,ppid=,pgid=,stat=,command='], { maxBuffer: 64 * 1024 ** 2 });
     return stdout.split('\n').map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line)).filter((found) => found && !found[4].startsWith('Z'))
-      .map(([, pid, parent, group, , command]) => ({ pid: +pid, parent: +parent, group: +group, command, marked: command.includes(mark) }));
+      .map(([, pid, parent, group, stat, command]) => ({ pid: +pid, parent: +parent, group: +group, command, marked: command.includes(mark), state: stat[0], wchan: '' }));
   }
   const found = [];
   for (const pid of fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
@@ -77,7 +81,11 @@ async function everyProcess(mark) {
       try {
         marked ||= read('environ').includes(mark);
       } catch {} // it belongs to somebody else
-      found.push({ pid: +pid, parent: +parent, group: +group, command, marked });
+      let wchan = '';
+      try {
+        wchan = read('wchan').trim().replace(/^0$/, ''); // 0: the system does not say
+      } catch {} // it cannot be read here
+      found.push({ pid: +pid, parent: +parent, group: +group, command, marked, state, wchan });
     } catch {} // it ended meanwhile
   }
   return found;
@@ -302,7 +310,15 @@ exec ${onSystem('curl')} "\${words[@]}"
   }
   // When nobody tests any more, a keeper or a desktop.sh that was left over ends here.
   const minute = write(at('said', 'minute'), '0.3\n');
+  // With a file hold-sleep-<its words>, it waits at its entry until the test lets it go (holdSleeps).
   program(path.join(bin, 'sleep'), `
+if [ -e ${quoted(said)}/hold-sleep-"$*" ]; then
+  echo "$$" >> ${quoted(said)}/held-sleep-"$*"
+  while [ ! -e ${quoted(said)}/go-sleep-$$ ]; do
+    kill -0 ${process.pid} 2>/dev/null || exit 1
+    ${onSystem('sleep')} 0.1
+  done
+fi
 [ "$*" != 60 ] || echo 60 >> ${quoted(at('said', 'sleeps'))}
 case "$*" in *m) seconds=$((\${1%m} * 60)) ;; *) seconds=\${1%s} ;; esac
 case $seconds in '' | *[!0-9]*) seconds=0 ;; esac
@@ -497,6 +513,35 @@ ${last}
     waitsFor: (name) => `while [ ! -e ${quoted(at('said', name))} ]; do ${onSystem('sleep')} 0.1; done`,
     letGo: (name) => write(at('said', name), ''),
     /**
+     * From now on each `sleep <words>` waits at its entry, before it does anything, until the test lets it go.
+     * `held()` gives the pids of those that came there, in their order. `letGo()` lets them go, and holds no more.
+     */
+    holdSleeps(words) {
+      const hold = at('said', `hold-sleep-${words}`);
+      const held = () => linesOf(at('said', `held-sleep-${words}`)).map(Number);
+      write(hold, '');
+      return {
+        held,
+        letGo() {
+          fs.rmSync(hold, { force: true });
+          for (const pid of held()) write(at('said', `go-sleep-${pid}`), '');
+        },
+      };
+    },
+    /**
+     * A trace for the shells of a run: bash writes each command, as it names it, just before it runs it. `env` goes into
+     * the environment of the run (BASH_ENV, which every bash reads first), `commands()` gives the lines so far.
+     */
+    traced() {
+      texts += 1;
+      const file = at('said', `trace-${texts}`);
+      const first = write(at('said', `trace-${texts}.sh`), `codespaces_for_orca_trace=${quoted(file)}
+set -o functrace
+trap 'printf "%s\\n" "$BASH_COMMAND" >> "$codespaces_for_orca_trace" 2>/dev/null || :' DEBUG
+`);
+      return { env: { BASH_ENV: first }, commands: () => linesOf(file) };
+    },
+    /**
      * For a stand-in that never ends. The time of the command `timeout` that it runs under is over at
      * once: SIGALRM tells that to `timeout`, which then does all the rest as it does it later. With
      * no such command it hangs. `stubborn` does not listen to the first signal, so it must be killed.
@@ -688,10 +733,23 @@ esac`);
       return launch('bash', [place.script('keeper.sh'), state], options);
     },
     log: () => linesOf(path.join(state, 'keeper.log')),
-    /** The next `count` lines of the log. The round that is under way now does not count: it may have begun before a change. */
+    /**
+     * The next `count` lines of the log. The round that is under way now does not count: it may have begun before a change.
+     * Each round writes its line and only then begins its minute (`sleeps`). So once enough rounds began their minute
+     * since, a line that is still missing never comes, and that fails here.
+     */
     async next(count = 1) {
       const from = place.log().length + 1;
-      await waitFor(() => place.log().length >= from + count, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`);
+      // Counted after the log was read. The first minute that begins from now on can be that of a line read just now.
+      const rounds = place.sleeps();
+      const enough = rounds + count + 2;
+      await waitFor(() => {
+        if (place.log().length >= from + count) return true;
+        if (place.sleeps() < enough) return false;
+        const log = place.log(); // read again: its lines were written before these minutes began
+        assert.ok(log.length >= from + count, `${place.sleeps() - rounds} rounds of the keeper began their minute, but only ${Math.max(0, log.length - from + 1)} of the ${count + 1} lines that they write came into the log, which ends with: ${log.slice(-3).join(' | ')}`);
+        return true;
+      }, () => `${count} more lines in the log, which ends with: ${place.log().slice(-3).join(' | ')}`);
       return place.log().slice(from, from + count).map((line) => {
         assert.match(line, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ./, 'each line begins with a time');
         return line.slice(21);

@@ -791,6 +791,7 @@ describe('keeper.sh: its log', { concurrency: 2 }, () => {
       const log = place.log();
       assert.ok(log.length >= 1000, `not everything is thrown away: ${log.length} lines are left`);
       const fresh = log.filter((line) => !line.includes('old='));
+      assert.ok(fresh.length > 0, `the keeper wrote new lines into its log: it has ${log.length} lines, all of them old`);
       assert.match(fresh[0], / keeper starts$/);
       assert.ok(fresh.length >= 40, `every new line is there: ${fresh.length}`);
       const kept = log.slice(0, log.length - fresh.length);

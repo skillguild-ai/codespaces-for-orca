@@ -44,7 +44,7 @@ describe('desktop.sh: only one, for as long as it lives', { concurrency: 3 }, ()
     const before = await place.up();
     assert.equal(await place.lockIsFree(), false);
 
-    await place.ends('bash', [place.script('desktop.sh'), place.state]); // it checks the code and the time
+    await place.ends('bash', [place.script('desktop.sh'), place.state]); // it ends by itself, with exit code 0
 
     await place.looks();
     assert.ok(isAlive(first.pid), 'the first one runs on');
@@ -55,25 +55,24 @@ describe('desktop.sh: only one, for as long as it lives', { concurrency: 3 }, ()
   test('killed: the lock is free at once, while what it started and a program in the desktop still run', async (t) => {
     const place = await makeDesktopPlace(t);
     place.does('jwm', place.LEAVES);
+    // Its pause between two looks (`sleep 10` in desktop.sh) waits at its entry: it is killed in the middle of it.
+    const pause = place.holdSleeps('10');
     const { pid } = place.desktop();
     await place.up();
     // jwm counts as running from its first line on, before it has started the program.
     await waitFor(() => place.leftRunning().length > 0, 'the program in the desktop to be started');
     const [left] = place.leftRunning();
-    // Now a pause of it is long: a `sleep` that holds the lock would show too.
-    place.minuteIs(20);
-    const pauses = place.starts('sleep').length;
-    // It may wait in another way, so nothing but a window of real time ends this wait, as before (issue 12 has it for later).
-    let windowIsOver = false;
-    const window = setTimeout(() => (windowIsOver = true), 5_000);
-    await waitFor(() => windowIsOver || place.starts('sleep').length > pauses, 'its next pause, or the end of a window of 5 seconds');
-    clearTimeout(window);
+    const [held] = await waitFor(() => pause.held().length > 0 && pause.held(), 'the pause after its first look to begin');
+    const sleeper = (await place.processes()).find((each) => each.pid === held);
+    assert.equal(sleeper?.parent, pid, `what runs now for desktop.sh is its pause: ${JSON.stringify(sleeper)}`);
     assert.equal(await place.lockIsFree(), false);
 
     await place.end(pid);
 
     assert.ok(isAlive(left), 'the program in the desktop runs');
-    assert.equal(await place.lockIsFree(), true);
+    assert.ok(isAlive(held), 'its pause still waits');
+    assert.equal(await place.lockIsFree(), true, 'the lock is free, though the pause that desktop.sh began still runs');
+    pause.letGo();
   });
 
   for (const signal of ['SIGTERM', 'SIGKILL']) {
