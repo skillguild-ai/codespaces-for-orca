@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { endsWithTheRun, noted, runToEnd } from './helpers/waiting.js';
+import { endsWithTheRun, noted, runToEnd, stillWaitingFor } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
 import { releaseStopWork } from './fixtures/run/hold-stop.js';
 import { fixture, readFifo, start } from './fixtures/run/runs.js';
@@ -258,13 +258,35 @@ if (process.env[INNER]) {
       await until(() => member.text.includes('ready\n') || member.ended, 'the member of the inner group to say that it is ready');
       assert.ok(member.text.includes('ready\n'), 'the member of the inner group was ready');
       outer.stop('SIGTERM');
+      // Held: the release comes only once end() waits for the outer group, which it does after afterExit. So
+      // the order is fixed by events: an end() that kills without that wait kills nests.js before any release,
+      // its stop work never ends, and the release is never given. It is begun here and not awaited.
+      let releasing = Promise.resolve(false);
+      const groupWait = 'still waiting for: the group of node test/run.js nests.js to be gone, after its stop work';
+      const nestsGone = () => {
+        try {
+          process.kill(nests.pid, 0);
+          return false;
+        } catch (error) {
+          if (error.code === 'ESRCH' || error.code === 'EPERM') return true; // EPERM: only a zombie is left (macOS)
+          throw error;
+        }
+      };
       const afterExit = held
-        ? async () => {
-            await until(() => outer.markOf('stop-held') !== null, 'the stop work of nests.js to be held');
-            await noted(releaseStopWork(hold), 'the held stop work of nests.js to take the release');
+        ? () => {
+            releasing = (async () => {
+              await until(
+                () => nestsGone() || (outer.markOf('stop-held') !== null && stillWaitingFor().includes(groupWait)),
+                'the stop work of nests.js to be held and the end to wait for the outer group, or nests.js to be gone',
+              );
+              if (nestsGone()) return false;
+              await noted(releaseStopWork(hold), 'the held stop work of nests.js to take the release');
+              return true;
+            })();
           }
         : null;
       const ended = await outer.end({ afterExit, responsive: true });
+      const released = await releasing;
 
       assertExit(ended, codeOf('SIGTERM'));
       assertHangTold(ended, 'SIGTERM', ['the end of node test/run.js blocks-with-member.js']);
@@ -279,7 +301,10 @@ if (process.env[INNER]) {
       endInner();
       assert.ok(!member.text.includes('alive\n'), 'no member of the inner group answered: it was killed at the stop');
       assert.ok(member.ended, 'the pipe of the member ended');
-      if (held) assert.ok(outer.markOf('stop-released'), 'the held stop work went on once it was let go');
+      if (held) {
+        assert.equal(released, true, 'the release came while the end waited for the outer group');
+        assert.ok(outer.markOf('stop-released'), 'the held stop work went on once it was let go');
+      }
     });
   }
 }
