@@ -2,6 +2,7 @@
 // "Give the tools" is still running for it must not settle on the bot's stale pre-change state.
 // Self-contained so `scripts/check-orca.js` can run it without `test/`.
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing';
+import { ChildProcess } from 'node:child_process';
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -22,12 +23,35 @@ function findNodeOnPath(pathValue) {
   return process.execPath;
 }
 
-function isAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
+function kindOf(argv) {
+  const words = argv.slice(0, 3).filter((word) => !word.startsWith('-'));
+  if (words[0] === 'bot' && words[1] === 'tools' && ['add', 'rm'].includes(words[2])) return `bot tools ${words[2]}`;
+  return words.slice(0, 2).join(' ');
+}
+
+function botOfArgv(argv) {
+  const i = argv.indexOf('--bot');
+  return i >= 0 ? argv[i + 1] : null;
+}
+
+function describeCalls(calls) {
+  return calls.map((c, i) => `#${i} ${c.kind}${c.bot ? `(${c.bot === RANGER.id ? 'Ranger' : c.bot === SCOUT.id ? 'Scout' : c.bot})` : ''} [${c.startSeq}..${c.endSeq}]`).join(', ');
+}
+
+function assertStrictOrder(calls, expectedKinds, label) {
+  assert.deepEqual(
+    calls.map((c) => c.kind),
+    expectedKinds,
+    `${label}: orca call order was [${describeCalls(calls)}]`,
+  );
+  for (let i = 0; i < calls.length; i += 1) {
+    assert.ok(calls[i].endSeq !== null, `${label}: call #${i} (${calls[i].kind}) did not close: [${describeCalls(calls)}]`);
+    if (i > 0) {
+      assert.ok(
+        calls[i - 1].endSeq < calls[i].startSeq,
+        `${label}: call #${i} (${calls[i].kind}, start=${calls[i].startSeq}) started before call #${i - 1} (${calls[i - 1].kind}, end=${calls[i - 1].endSeq}) finished: [${describeCalls(calls)}]`,
+      );
+    }
   }
 }
 
@@ -200,13 +224,31 @@ async function withRealPanelAndWorker(run) {
   const callsFile = join(stateDir, 'calls.jsonl');
   const orcaScript = join(home, 'orca-stand-in.mjs');
   const nodeBin = findNodeOnPath(PATH);
+  const originalSpawn = ChildProcess.prototype.spawn;
+  let seq = 0;
+  const orcaCalls = [];
+  const toolRequests = [];
+  const requestWaiters = [];
   let worker;
   let panel;
 
   const mark = (name) => writeFileSync(join(stateDir, name), '');
   const marked = (name) => existsSync(join(stateDir, name));
-  const lines = () => (existsSync(callsFile) ? readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-  const runningOrcaPids = () => new Set(lines().filter(({ event, pid }) => event === 'orca' && isAlive(pid)).map(({ pid }) => pid));
+  const notifyToolRequest = (entry) => {
+    toolRequests.push(entry);
+    for (let i = requestWaiters.length - 1; i >= 0; i -= 1) {
+      if (requestWaiters[i].matches(entry)) {
+        const [{ resolve }] = requestWaiters.splice(i, 1);
+        resolve(entry);
+      }
+    }
+  };
+  const nextToolRequest = (matches) => {
+    const { promise, resolve } = Promise.withResolvers();
+    requestWaiters.push({ matches, resolve });
+    return promise;
+  };
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
 
   try {
     mkdirSync(binDir, { recursive: true });
@@ -233,63 +275,132 @@ async function withRealPanelAndWorker(run) {
     );
     chmodSync(join(binDir, 'orca'), 0o755);
 
+    // Observe every `orca` child process started and closed by the parent process so ordering is
+    // recorded at spawn time, even if a child delays before writing to its own journal.
+    ChildProcess.prototype.spawn = function spawn(options) {
+      const file = options?.file;
+      const isOurs = (file === 'orca' || file === join(binDir, 'orca'))
+        && Array.isArray(options?.envPairs)
+        && options.envPairs.includes(`HOME=${home}`);
+      if (!isOurs) return originalSpawn.call(this, options);
+      const argv = Array.isArray(options?.args) ? options.args.slice(1) : [];
+      const call = { id: orcaCalls.length + 1, argv, kind: kindOf(argv), bot: botOfArgv(argv), startSeq: ++seq, endSeq: null };
+      orcaCalls.push(call);
+      const result = originalSpawn.call(this, options);
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        call.endSeq = ++seq;
+      };
+      this.once('close', finish);
+      this.once('error', finish);
+      return result;
+    };
+
     Object.assign(process.env, { HOME: home, PATH: [binDir, PATH].filter(Boolean).join(delimiter) });
     const host = mockHost();
-    worker = await mountWorker(await import('../worker.mjs'), { host });
+    const workerModule = await import('../worker.mjs');
+    worker = await mountWorker({
+      ...workerModule,
+      default(orca) {
+        const wrappedOrca = {
+          ...orca,
+          log: orca.log.bind(orca),
+          panels: orca.panels && {
+            ...orca.panels,
+            post: orca.panels.post.bind(orca.panels),
+            handle(name, handler) {
+              if (name !== 'tools') return orca.panels.handle(name, handler);
+              return orca.panels.handle(name, (input, ...rest) => {
+                const entry = {
+                  bot: input?.bot ?? null,
+                  what: input?.what ?? null,
+                  enteredSeq: ++seq,
+                  settledSeq: null,
+                };
+                // Invoke the real worker handler synchronously before notifying waiters so any
+                // unserialized `orca` spawn is already recorded before the test releases the hold.
+                const promise = Promise.resolve(handler(input, ...rest));
+                notifyToolRequest(entry);
+                return promise.finally(() => {
+                  entry.settledSeq = ++seq;
+                });
+              });
+            },
+          },
+        };
+        return workerModule.default(wrappedOrca);
+      },
+    }, { host });
     panel = await mount(await import('../panel.tsx'), { host });
 
-    const setHold = (point) => {
+    /** Controlled promise gate for holding an `orca` operation in the stand-in until released. */
+    const holdOperation = (point) => {
       const state = JSON.parse(readFileSync(stateFile, 'utf8'));
       state.holdAt = point;
       writeFileSync(stateFile, JSON.stringify(state));
-    };
-    const reached = (point) => until(() => marked(`reached-${point}`), `orca to reach ${point}`);
-    const release = (point) => mark(`release-${point}`);
-    const endedScoutToolLooks = () => {
-      const all = lines();
-      const ended = new Set(all.filter(({ event }) => event === 'end').map(({ pid }) => pid));
-      return all.filter(({ event, command, argv, pid }) =>
-        event === 'orca' && command === 'bot tools' && !['add', 'rm'].includes(argv[2]) && argv.includes(SCOUT.id) && ended.has(pid)).length;
-    };
-    const letUnheldRun = async (heldPids, pending, rounds = 2) => {
-      const runningUnheld = () => lines().filter(({ event, pid }) => event === 'orca' && !heldPids.has(pid) && isAlive(pid));
-      for (let i = 0; i < rounds; i += 1) {
-        const before = endedScoutToolLooks();
-        // `worker.request` waits for all in-flight worker work to settle before resolving its own promise,
-        // so start it now, wait for Scout's `orca bot tools` call to complete, and await its promise after release.
-        pending.push(worker.request('tools', { bot: SCOUT.id, what: 'look' }));
-        await until(() => endedScoutToolLooks() > before, 'Scout look to finish in orca stand-in');
-        await until(() => runningUnheld().length === 0, 'unheld orca calls to finish');
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+      const gate = Promise.withResolvers();
+      let released = false;
+      let releasedSeq = null;
+      const done = gate.promise.then(() => {
+        releasedSeq = ++seq;
+        mark(`release-${point}`);
+      });
+      return {
+        reached: () => until(() => marked(`reached-${point}`), `orca to reach ${point}`),
+        release: async () => {
+          if (!released) {
+            released = true;
+            gate.resolve();
+          }
+          await done;
+        },
+        releasedSeq: () => releasedSeq,
+      };
     };
 
-    await run({ panel, worker, ui: panelHelpers(panel), setHold, reached, release, runningOrcaPids, letUnheldRun });
+    await run({
+      panel,
+      worker,
+      ui: panelHelpers(panel),
+      holdOperation,
+      nextToolRequest,
+      orcaCalls,
+      toolRequests,
+      seq: () => seq,
+      flush,
+    });
   } finally {
     mark('over');
-    await until(() => runningOrcaPids().size === 0, 'all stand-in orca processes to exit');
-    await panel?.unmount();
-    await worker?.deactivate();
-    Object.assign(process.env, { HOME, PATH });
-    rmSync(home, { recursive: true, force: true });
+    try {
+      await until(() => orcaCalls.every((c) => c.endSeq !== null), 'all stand-in orca processes to exit');
+    } finally {
+      ChildProcess.prototype.spawn = originalSpawn;
+      await panel?.unmount();
+      await worker?.deactivate();
+      Object.assign(process.env, { HOME, PATH });
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 }
 
 test('switching to another bot and back while Give the tools is running does not show the old state', async () => {
-  await withRealPanelAndWorker(async ({ panel, ui, setHold, reached, release, runningOrcaPids, letUnheldRun }) => {
+  await withRealPanelAndWorker(async ({ panel, ui, holdOperation, nextToolRequest, orcaCalls, seq, flush }) => {
     const { buttons, choice, isWell, partText, press, soon, spinnersIn, waitFor } = ui;
     await press('Settings');
     await panel.select(choice(), RANGER.id);
     assert.ok(partText(BOTS).includes('This bot does not have the tools.'), partText(BOTS));
     assert.ok(buttons().includes('Give the tools'));
 
-    setHold('bot tools add');
+    const hold = holdOperation('bot tools add');
     const giving = await soon(() => press('Give the tools'));
     const pending = [giving.done];
+    let beforeReselectSeq = 0;
+    let reselectReq;
     let textWhileRunning = '';
     try {
-      await reached('bot tools add');
-      const heldPids = runningOrcaPids();
+      await hold.reached();
 
       // Switching to another bot answers immediately without waiting for Ranger's Give the tools.
       pending.push((await soon(() => panel.select(choice(), SCOUT.id))).done);
@@ -298,18 +409,38 @@ test('switching to another bot and back while Give the tools is running does not
         'Scout to show its inherited tools while Ranger is still held',
       );
 
-      // Choosing Ranger again while Give the tools is still running must not settle on the old state.
+      // Choosing Ranger again while Give the tools is still running must reach the worker handler
+      // before release, stay loading, and not start its lookup until Give the tools finishes.
+      beforeReselectSeq = seq();
+      const reselectEntered = nextToolRequest(({ bot, what }) => bot === RANGER.id && what === 'look');
       pending.push((await soon(() => panel.select(choice(), RANGER.id))).done);
+      reselectReq = await reselectEntered;
       await waitFor(() => panel.valueOf(choice()) === RANGER.id, 'Ranger to be selected again');
-      await letUnheldRun(heldPids, pending, 2);
+      await flush();
       void panel.settled();
       textWhileRunning = partText(BOTS);
     } finally {
-      release('bot tools add');
+      await hold.release();
     }
 
     await Promise.all(pending);
     await panel.settled();
+
+    const addCalls = orcaCalls.filter((c) => c.kind === 'bot tools add' && c.bot === RANGER.id);
+    assert.equal(addCalls.length, 1, `expected one add call for Ranger: [${describeCalls(orcaCalls)}]`);
+    const [addCall] = addCalls;
+    const scoutLook = orcaCalls.find((c) => c.kind === 'bot tools' && c.bot === SCOUT.id);
+    assert.ok(scoutLook && scoutLook.endSeq !== null && scoutLook.endSeq < hold.releasedSeq(), 'Scout answered while Ranger was still held');
+    assert.ok(reselectReq.enteredSeq < hold.releasedSeq(), 'Ranger reselection reached the worker handler before release');
+
+    const afterReselect = orcaCalls.filter((c) => c.startSeq > beforeReselectSeq);
+    assertStrictOrder(afterReselect, ['bot tools', 'bot list', 'bot tools'], 'reselect after Scout');
+    assert.equal(afterReselect[0].bot, RANGER.id, 'Give the tools final read is for Ranger');
+    assert.ok(addCall.endSeq < afterReselect[0].startSeq, 'Give the tools final read started after add completed');
+    assert.ok(afterReselect[0].endSeq < afterReselect[1].startSeq, 'Give the tools final read completed before reselection lookup began');
+    assert.ok(afterReselect[1].startSeq > hold.releasedSeq(), 'reselection lookup did not start orca before release');
+    assert.equal(afterReselect[2].bot, RANGER.id, 'reselection lookup read Ranger');
+
     assert.ok(partText(BOTS).includes('This bot has the tools.'), partText(BOTS));
     assert.ok(!partText(BOTS).includes('This bot does not have the tools.'), partText(BOTS));
     assert.ok(
@@ -324,19 +455,20 @@ test('switching to another bot and back while Give the tools is running does not
 });
 
 test('leaving Settings with Back and choosing the same bot again while Give the tools is running does not show the old state', async () => {
-  await withRealPanelAndWorker(async ({ panel, ui, setHold, reached, release, runningOrcaPids, letUnheldRun }) => {
+  await withRealPanelAndWorker(async ({ panel, ui, holdOperation, nextToolRequest, orcaCalls, seq, flush }) => {
     const { buttons, choice, headings, isWell, partText, press, soon, spinnersIn, waitFor } = ui;
     await press('Settings');
     await panel.select(choice(), RANGER.id);
     assert.ok(partText(BOTS).includes('This bot does not have the tools.'), partText(BOTS));
 
-    setHold('bot tools add');
+    const hold = holdOperation('bot tools add');
     const giving = await soon(() => press('Give the tools'));
     const pending = [giving.done];
+    let beforeReselectSeq = 0;
+    let reselectReq;
     let textWhileRunning = '';
     try {
-      await reached('bot tools add');
-      const heldPids = runningOrcaPids();
+      await hold.reached();
 
       pending.push((await soon(() => press('Back'))).done);
       await waitFor(() => headings().includes('Codespaces'), 'Back to leave Settings');
@@ -344,17 +476,34 @@ test('leaving Settings with Back and choosing the same bot again while Give the 
       pending.push((await soon(() => press('Settings'))).done);
       await waitFor(() => panel.find({ role: 'combobox' }) !== null, 'Settings to load the bot list while Give the tools is still running');
 
+      beforeReselectSeq = seq();
+      const reselectEntered = nextToolRequest(({ bot, what }) => bot === RANGER.id && what === 'look');
       pending.push((await soon(() => panel.select(choice(), RANGER.id))).done);
+      reselectReq = await reselectEntered;
       await waitFor(() => panel.valueOf(choice()) === RANGER.id, 'Ranger to be chosen again');
-      await letUnheldRun(heldPids, pending, 2);
+      await flush();
       void panel.settled();
       textWhileRunning = partText(BOTS);
     } finally {
-      release('bot tools add');
+      await hold.release();
     }
 
     await Promise.all(pending);
     await panel.settled();
+
+    const addCalls = orcaCalls.filter((c) => c.kind === 'bot tools add' && c.bot === RANGER.id);
+    assert.equal(addCalls.length, 1, `expected one add call for Ranger: [${describeCalls(orcaCalls)}]`);
+    const [addCall] = addCalls;
+    assert.ok(reselectReq.enteredSeq < hold.releasedSeq(), 'Ranger reselection reached the worker handler before release');
+
+    const afterReselect = orcaCalls.filter((c) => c.startSeq > beforeReselectSeq);
+    assertStrictOrder(afterReselect, ['bot tools', 'bot list', 'bot tools'], 'reselect after Back -> Settings');
+    assert.equal(afterReselect[0].bot, RANGER.id, 'Give the tools final read is for Ranger');
+    assert.ok(addCall.endSeq < afterReselect[0].startSeq, 'Give the tools final read started after add completed');
+    assert.ok(afterReselect[0].endSeq < afterReselect[1].startSeq, 'Give the tools final read completed before reselection lookup began');
+    assert.ok(afterReselect[1].startSeq > hold.releasedSeq(), 'reselection lookup did not start orca before release');
+    assert.equal(afterReselect[2].bot, RANGER.id, 'reselection lookup read Ranger');
+
     assert.ok(partText(BOTS).includes('This bot has the tools.'), partText(BOTS));
     assert.ok(!partText(BOTS).includes('This bot does not have the tools.'), partText(BOTS));
     assert.ok(
