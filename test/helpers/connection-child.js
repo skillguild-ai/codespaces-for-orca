@@ -8,6 +8,25 @@ import { createCore } from '../../core/index.js';
 const [job, json] = process.argv.slice(2);
 const options = JSON.parse(json);
 const say = (what) => process.stdout.write(`${JSON.stringify(what)}\n`);
+/**
+ * A hook for a test of the watch: with FIXTURE_WATCH_PAUSE, the path of a FIFO, the watch stops once, in its first
+ * round, just after it looked at its parent: it says {"paused":true}, then reads one byte from that FIFO and goes
+ * on. So a test can let the parent die, and ask, while the watch has looked already. The read ends at a byte, or
+ * at the end of the input once no process holds the FIFO for writing: the test that sets it holds the only writer.
+ * Gives true, so that it is done once. With no FIFO named, it does nothing.
+ */
+function pauseOnce() {
+  const fifo = process.env.FIXTURE_WATCH_PAUSE;
+  if (!fifo) return true;
+  fs.writeSync(1, `${JSON.stringify({ paused: true })}\n`);
+  const fd = fs.openSync(fifo, 'r');
+  try {
+    fs.readSync(fd, Buffer.alloc(1), 0, 1, null);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return true;
+}
 
 const jobs = {
   // One call of core.connection.
@@ -30,8 +49,9 @@ const jobs = {
     // With no deadline: the test ends this process with it. When the test process is gone, also when it was
     // killed alone, nobody makes the stop file: this process then ends by itself.
     const parent = process.ppid;
-    while (!fs.existsSync(stop)) {
+    for (let paused = false; !fs.existsSync(stop); ) {
       if (process.ppid !== parent) process.exit(0);
+      if (!paused) paused = pauseOnce();
       // A test asks whether it still watches (<stop>.ping). Only while it watches: one that has stopped never says yes.
       if (fs.existsSync(`${stop}.ping`) && !fs.existsSync(stop)) fs.writeFileSync(`${stop}.pong`, '');
       for (let i = 0; i < 20; i += 1) {

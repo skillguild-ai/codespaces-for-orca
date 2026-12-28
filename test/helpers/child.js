@@ -17,6 +17,25 @@ if (process.env.CLOCK_SPEED) {
   Date.now = () => began + (real() - began) * Number(process.env.CLOCK_SPEED);
 }
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+/**
+ * A hook for a test of the watch: with FIXTURE_WATCH_PAUSE, the path of a FIFO, the watch stops once, in its first
+ * round, just after it looked at its parent: it says {"paused":true}, then reads one byte from that FIFO and goes
+ * on. So a test can let the parent die, and ask, while the watch has looked already. The read ends at a byte, or
+ * at the end of the input once no process holds the FIFO for writing: the test that sets it holds the only writer.
+ * Gives true, so that it is done once. With no FIFO named, it does nothing.
+ */
+function pauseOnce() {
+  const fifo = process.env.FIXTURE_WATCH_PAUSE;
+  if (!fifo) return true;
+  fs.writeSync(1, `${JSON.stringify({ paused: true })}\n`);
+  const fd = fs.openSync(fifo, 'r');
+  try {
+    fs.readSync(fd, Buffer.alloc(1), 0, 1, null);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return true;
+}
 
 function coreOf({ recordsDir, gh, sshConfig, orca, ssh, github }) {
   const files = filesIn(github);
@@ -103,8 +122,9 @@ const jobs = {
     // With no deadline: the test ends this process with it. When the test process is gone, also when it was
     // killed alone, nobody marks "watched-enough": this process then ends by itself.
     const parent = process.ppid;
-    for (let over = false; !over; ) {
+    for (let over = false, paused = false; !over; ) {
       if (process.ppid !== parent) process.exit(0);
+      if (!paused) paused = pauseOnce();
       over = files.marked('watched-enough'); // looked at first, so that the last word is read after it
       // A test asks whether it still watches. Only while it watches: one that has stopped never says yes.
       if (!over && files.marked('ping-watch')) files.mark('pong-watch');
