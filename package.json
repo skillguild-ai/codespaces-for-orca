@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "test": "node test/run.js",
+    "test": "node test/run.js \"test/**/*.test.js\"",
     "check:orca": "node scripts/check-orca.js",
     "spec:validate": "node scripts/openspec.js validate --all --strict"
   },

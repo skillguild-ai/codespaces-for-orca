@@ -332,30 +332,44 @@ echo "$*" >> '${forLook('arguments')}'
 printf '{"event":"look","pid":%s,"at":%s}\\n' $$ "$(cat ${inGitHub('clock')})" >> ${inGitHub('calls.jsonl')}
 cat > '${forLook('input')}'
 if mv ${inGitHub('hold-look')} ${inGitHub('held-look')} 2>/dev/null; then
+  # Its note for a stop of the run, as noteHeld of github-files.js writes it for gh and orca.
+  held=
+  if [ -n "$CODESPACES_FOR_ORCA_NOTES" ] && [ -d "$CODESPACES_FOR_ORCA_NOTES" ]; then
+    held="$CODESPACES_FOR_ORCA_NOTES/held-$$.json"
+    echo "$held" >> ${inGitHub('held notes')}
+    printf '%s\n' '["a call of ssh held at \\"look\\" until the test lets it go"]' > "$held.new" && mv "$held.new" "$held"
+  fi
   : > ${inGitHub('reached-look')}
   until [ -e ${inGitHub('release-look')} ] || [ -e ${inGitHub('over')} ]; do sleep 0.02; done
+  [ -z "$held" ] || [ -e ${inGitHub('stopped')} ] || rm -f "$held"
 fi
 cat '${forLook('says')}' || exit 255
 `, { mode: 0o755 });
 
   const calls = () => files.lines().filter((line) => line.event === 'call');
 
-  // What the test holds: a call of gh that stands at a point until the test lets it go. Each one is a
-  // note, so that a stop of a run that hangs there names the point.
+  // What the test holds: a call that stands at a point until the test lets it go. Under test/run.js the
+  // held program notes that itself (noteHeld), whoever waits for it. Without it, as in a plain
+  // `node --test` of one file, `reached` notes it here, in the test process, which tells its own notes.
   const held = new Map();
+  const selfNoted = Boolean(process.env.CODESPACES_FOR_ORCA_NOTES);
   const letGo = (point) => {
     held.get(point)?.();
     held.delete(point);
   };
 
-  // A stop of the run never reaches the end of the test: a held call of gh, which runs apart from this
-  // process group, is let go then too.
-  const disarmStop = onStop(() => files.mark('over'));
+  // A stop of the run never reaches the end of the test: a held call, which runs apart from this process
+  // group, is let go then too. `stopped` first: so its note stays, to be told.
+  const disarmStop = onStop(() => {
+    files.mark('stopped');
+    files.mark('over');
+  });
 
   atEnd(t, async () => {
     disarmStop();
     files.mark('over');
     for (const point of [...held.keys()]) letGo(point);
+    files.forgetHeld();
     // A call whose caller was killed may still run. One that was killed itself says no "end".
     await until(() => {
       const lines = files.lines();
@@ -476,7 +490,7 @@ cat '${forLook('says')}' || exit 255
         assert.ok(!settled, `it ended before gh was asked to ${point}`);
         return false;
       }, `gh to be asked to ${point}`);
-      if (!held.has(point) && !files.marked(`release-${point}`)) {
+      if (!selfNoted && !held.has(point) && !files.marked(`release-${point}`)) {
         held.set(point, note(`a call of gh held at "${point}" until the test lets it go`));
       }
     },

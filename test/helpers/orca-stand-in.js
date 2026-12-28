@@ -47,9 +47,12 @@ function holdAt(point) {
     return true;
   });
   if (!isHere) return;
+  // Before the mark: a test that has seen the mark finds the note there too.
+  const leave = files.noteHeld(`a call of orca held at "${point.replace(/^orca /, '')}" until the test lets it go`);
   files.mark(`reached-${point}`);
   // With no deadline: the test's processes end with it.
   while (!files.marked(`release-${point}`) && !files.marked('over')) sleepSync(5);
+  leave();
 }
 holdAt(`orca ${command}`);
 

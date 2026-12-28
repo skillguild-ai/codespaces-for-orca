@@ -63,6 +63,8 @@ function refuse(why) {
 function hold(point) {
   const isLetGo = () => github.marked(`release-${point}`) || github.marked('over');
   fs.writeFileSync(path.join(folder, `pid-${point}`), String(process.pid)); // so that a test can ask whether it still stands
+  // Before the mark: a test that has seen the mark finds the note there too.
+  const leave = github.noteHeld(`a call of gh held at "${point}" until the test lets it go`);
   github.mark(`reached-${point}`);
   let isTold = false;
   while (!isLetGo()) {
@@ -73,6 +75,7 @@ function hold(point) {
     if (github.marked(`ping-${point}`) && !isLetGo()) github.mark(`pong-${point}`);
     sleepSync(5);
   }
+  leave();
 }
 
 /** Stands still when a test set `holdAt` to this point, the first time that a call comes there. */

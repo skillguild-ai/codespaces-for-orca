@@ -83,6 +83,32 @@ export function filesIn(folder) {
     mark: (name) => fs.writeFileSync(at(name), ''),
     unmark: (name) => fs.rmSync(at(name), { force: true }),
     marked: (name) => fs.existsSync(at(name)),
+    /**
+     * For a stand-in that stands at a hold: puts `what` into the notes folder of the run (test/run.js,
+     * helpers/waiting.js) as a note of this process, so that a stop of the run names the hold, whoever waits
+     * for it. Gives `leave`, which takes the note away again, except after a stop (the mark `stopped`): then
+     * the stop let the stand-in go, and the note must still be told. The test ends what is left (world.js).
+     */
+    noteHeld(what) {
+      const notes = process.env.CODESPACES_FOR_ORCA_NOTES;
+      if (!notes) return () => {}; // not under test/run.js: the test process tells its own notes
+      const file = path.join(notes, `held-${process.pid}.json`);
+      try {
+        fs.appendFileSync(at('held notes'), `${file}\n`);
+        fs.writeFileSync(`${file}.new`, JSON.stringify([what]));
+        fs.renameSync(`${file}.new`, file);
+      } catch {
+        return () => {}; // the folder is gone: the run has ended
+      }
+      return () => {
+        if (!fs.existsSync(at('stopped'))) fs.rmSync(file, { force: true });
+      };
+    },
+    /** The notes that stand-ins left, such as one that was killed while it stood: gone at the end of the test. */
+    forgetHeld() {
+      const listed = fs.existsSync(at('held notes')) ? fs.readFileSync(at('held notes'), 'utf8').split('\n').filter(Boolean) : [];
+      for (const file of listed) fs.rmSync(file, { force: true });
+    },
   };
 }
 

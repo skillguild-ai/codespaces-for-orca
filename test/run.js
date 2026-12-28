@@ -6,6 +6,8 @@
 // through the runner, which ends at the same time.
 //
 //   node test/run.js [arguments of node --test]    without arguments: node --test "test/**/*.test.js"
+//
+// `npm test` names the files itself, so that options after `npm test --` keep the same files.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,29 +39,34 @@ function stillWaitingFor() {
   return lines;
 }
 
-function end(code) {
+/**
+ * Removes the notes folder, writes `text` on the error output, and exits with `code` once it is written: a pipe
+ * that is read slowly gets the whole report. A reader that went away ends the wait too.
+ */
+let ending = false;
+function end(code, text = '') {
+  if (ending) return; // 'error' and 'close' can both come
+  ending = true;
   // At a stop the runner can end before its test processes: one may still write its notes file while the folder
   // goes, which makes a removal fail with ENOTEMPTY. It is tried again; what is written after that finds no
   // folder, and waiting.js lets it be. A folder that stays is told, and never changes the exit code.
   try {
     fs.rmSync(notes, { recursive: true, force: true, maxRetries: 20 });
   } catch (error) {
-    process.stderr.write(`run.js: the notes folder ${notes} could not be removed: ${error.message}\n`);
+    text += `run.js: the notes folder ${notes} could not be removed: ${error.message}\n`;
   }
-  process.exit(code);
+  if (text === '') process.exit(code);
+  process.stderr.on('error', () => process.exit(code));
+  process.stderr.write(text, () => process.exit(code));
 }
 
-runner.once('error', (error) => {
-  process.stderr.write(`run.js: node --test did not start: ${error.message}\n`);
-  end(1);
-});
+runner.once('error', (error) => end(1, `run.js: node --test did not start: ${error.message}\n`));
 runner.once('close', (code, signal) => {
-  if (stoppedBy) {
-    const lines = stillWaitingFor();
-    if (lines.length > 0) {
-      process.stderr.write(`\nThe run was stopped (${stoppedBy}) while a test still waited. That is a hang, not a failed check.\n${lines.join('\n')}\n`);
-    }
-    end(128 + os.constants.signals[stoppedBy]);
+  if (!stoppedBy) {
+    end(signal ? 128 + os.constants.signals[signal] : code);
+    return;
   }
-  end(signal ? 128 + os.constants.signals[signal] : code);
+  const lines = stillWaitingFor();
+  const report = lines.length > 0 ? `\nThe run was stopped (${stoppedBy}) while a test still waited. That is a hang, not a failed check.\n${lines.join('\n')}\n` : '';
+  end(128 + os.constants.signals[stoppedBy], report);
 });
