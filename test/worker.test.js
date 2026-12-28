@@ -892,7 +892,11 @@ test('connection script: with no Codespace at all, a start renews a copy from an
   stopTimers(t);
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
-    meanwhile: () => whileStill(copyIsNew, 'the copy to be the same as bin/connect.sh'),
+    async meanwhile() {
+      // The timers stand still, so after the start nothing else comes that could renew it: no watch, no news.
+      await untilAtRest();
+      assert.ok(copyIsNew(), 'the copy is the same as bin/connect.sh once the start is at rest');
+    },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
   assert.ok(readFileSync(COPY).equals(SCRIPT), 'the copy is bin/connect.sh, byte for byte');
@@ -929,13 +933,17 @@ test('connection script: the start renews the old copy only under the lock of th
     platform: 'darwin',
     // While `activate` may still wait for the lock: it must not wait until the test lets go of it.
     async before() {
-      await whileStill(asked, 'the worker to ask for the lock of the connection');
+      // A renewal that does not ask for the lock ends this wait too, and the next line fails.
+      await whileStill(() => asked() || copyIsNew(), 'the worker to ask for the lock of the connection');
       await realPause(300); // time in which a renewal that does not wait for the lock would be done
       assert.ok(readFileSync(COPY).equals(OLDER), 'the old copy stays while somebody else has the lock');
       lock.close();
       clock.tick(25); // the longest pause between two tries for a lock (core/store.js)
     },
-    meanwhile: () => whileStill(copyIsNew, 'the copy to be renewed once the lock is free'),
+    async meanwhile() {
+      await untilAtRest();
+      assert.ok(copyIsNew(), 'the copy is renewed once the lock is free');
+    },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
 });

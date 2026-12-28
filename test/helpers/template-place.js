@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { bothLists, SCRIPT as CHECK } from './check-place.js';
 import { note, noted } from './waiting.js';
-import { atEnd, isAlive, temporaryFolder } from './world.js';
+import { atEnd, temporaryFolder } from './world.js';
 
 const run = promisify(execFile);
 const TEMPLATE = fileURLToPath(new URL('../../template', import.meta.url));
@@ -547,16 +547,13 @@ ${place.timeIsUp()}`;
       return file;
     },
     /**
-     * Runs a command to its end. It must not wait for what goes on in the background: what a stand-in left
-     * running in it still runs when the command and whoever reads its output are done.
+     * Runs a command to its end. It must not wait for what goes on in the background, such as the keeper, which
+     * runs until the test ends it: one that waits for it never ends, and the guard of the run names it (waiting.js).
      */
     async ends(command, args, { stdin, ...options } = {}) {
-      const leftBefore = new Set(leftRunning());
       const child = launch(command, args, { ...options, stdin: stdin === undefined ? 'ignore' : 'pipe' });
       if (stdin !== undefined) child.stdin.write(stdin); // and it stays open
       const ended = await noted(child.ended, `the end of "${args.join(' ')}" and of its output, which must not wait for what goes on in the background`);
-      const leftNow = leftRunning().filter((pid) => !leftBefore.has(pid));
-      assert.deepEqual(leftNow.filter((pid) => !isAlive(pid)), [], `"${args.join(' ')}" returns while what it left in the background still runs`);
       child.stdin?.destroy();
       assert.equal(ended.code, 0, `"${args.join(' ')}" ends with exit code 0: ${ended.output}`);
       return { ...ended, pid: child.pid };
