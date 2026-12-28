@@ -3,7 +3,7 @@
 // ends, so that a test can tell a living member from a dead one without a timer. It stays until killed.
 import fs from 'node:fs';
 
-const fd = fs.openSync(process.env.FIXTURE_FIFO, 'w'); // waits until the test reads
+const fd = fs.openSync(process.env.FIXTURE_FIFO, 'r+'); // read and write: the open waits for no reader, so a test that is gone holds nothing here
 process.on('SIGUSR2', () => fs.writeSync(fd, 'alive\n'));
 fs.writeSync(fd, 'ready\n');
 setInterval(() => {}, 2 ** 30); // keeps the process; decides nothing

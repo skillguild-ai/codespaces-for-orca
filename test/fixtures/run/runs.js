@@ -3,6 +3,9 @@
 // in files. The group is ended at a stop of this process as soon as it starts (onStop of waiting.js runs
 // synchronously, before this process ends), and at the end of the test; the arm is taken back once the
 // run has ended and the group was killed.
+// A kill of this process leaves it no stop work. So each run also has a guard (guard.js), a process outside
+// both groups whose input only this process holds: once this process is gone, the guard kills the run's group.
+// The run waits, in a shell, until the guard is armed, and ends by itself when this process goes before that.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,6 +18,7 @@ import { atEnd, temporaryFolder, until } from '../../helpers/world.js';
 export const REPO = fileURLToPath(new URL('../../..', import.meta.url));
 export const RUN = fileURLToPath(new URL('../../run.js', import.meta.url));
 export const fixture = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url));
+const GUARD = fixture('guard.js');
 
 export function killGroup(pid) {
   try {
@@ -32,6 +36,12 @@ export function killGroup(pid) {
 export async function start(t, { args = [], direct = false, shell = null, output = 'pipe', cwd = REPO, env = {}, marks = null, holdStderr = false } = {}) {
   const tmp = await temporaryFolder(t);
   marks ??= await temporaryFolder(t);
+  let guard = null;
+  // Registered first, so that it comes last at the end of the test, after the kill: then the guard kills nothing.
+  const dismissGuard = () => {
+    if (guard && !guard.stdin.destroyed) guard.stdin.end('done\n');
+  };
+  atEnd(t, dismissGuard);
   const outputs = output === 'file' ? await temporaryFolder(t) : null;
   const files = outputs ? { out: path.join(outputs, 'stdout.txt'), err: path.join(outputs, 'stderr.txt') } : null;
   const fds = files ? [fs.openSync(files.out, 'w'), fs.openSync(files.err, 'w')] : null;
@@ -39,10 +49,35 @@ export async function start(t, { args = [], direct = false, shell = null, output
   delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
   delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
   const [program, command] = shell !== null ? ['/bin/sh', ['-c', shell]] : [process.execPath, direct ? ['--test', ...args] : [RUN, ...args]];
-  const run = spawn(program, command, { cwd, env: environment, detached: true, stdio: ['ignore', ...(fds ?? ['pipe', 'pipe'])] });
+  const what = shell !== null ? `sh -c ${shell}` : `${direct ? 'node --test' : 'node test/run.js'} ${args.map((arg) => path.basename(arg)).join(' ')}`;
+  // fd 3 of the shell: "go" once the guard is armed. Its end without "go" (this process is gone) ends the shell.
+  const run = spawn('/bin/sh', ['-c', 'read -r go <&3 || exit 1; exec "$@" 3<&-', 'sh', program, ...command], {
+    cwd,
+    env: environment,
+    detached: true,
+    stdio: ['ignore', ...(fds ?? ['pipe', 'pipe']), 'pipe'],
+  });
   // Armed at once: a stop of this process kills the group synchronously, also while the test still waits.
   const endGroup = endsWithTheRun(t, run.pid, atEnd);
   if (fds) for (const fd of fds) fs.closeSync(fd);
+  guard = spawn(process.execPath, [GUARD, String(run.pid)], { env: { ...process.env, FIXTURE_MARKS: marks }, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  guard.stdin.on('error', () => {}); // a guard that is gone reads nothing
+  let guardSaid = '';
+  const armed = await noted(
+    new Promise((resolve) => {
+      guard.stdout.setEncoding('utf8').on('data', (text) => {
+        guardSaid += text;
+        if (guardSaid.includes('armed\n')) resolve(true);
+      });
+      guard.once('exit', () => resolve(guardSaid.includes('armed\n')));
+      guard.once('error', () => resolve(false));
+    }),
+    `the guard of ${what} to be armed`,
+  );
+  assert.ok(armed, `the guard of the run was armed (it said ${JSON.stringify(guardSaid)})`);
+  guard.stdout.destroy();
+  run.stdio[3].on('error', () => {}); // the shell is gone: the kill at the end finds nothing
+  run.stdio[3].end('go\n');
   const chunks = { out: [], err: [] };
   if (!fds) run.stdout.on('data', (chunk) => chunks.out.push(chunk));
   const readStderr = () => {
@@ -52,7 +87,6 @@ export async function start(t, { args = [], direct = false, shell = null, output
   let exit = null;
   const exited = new Promise((resolve) => run.once('exit', (code, signal) => resolve((exit = { code, signal }))));
   const closed = fds ? exited : once(run, 'close');
-  const what = shell !== null ? `sh -c ${shell}` : `${direct ? 'node --test' : 'node test/run.js'} ${args.map((arg) => path.basename(arg)).join(' ')}`;
 
   /**
    * Waits for the end, then kills what is left of the group, and gives the exit and the whole output.
@@ -66,6 +100,7 @@ export async function start(t, { args = [], direct = false, shell = null, output
     if (afterExit) await afterExit();
     if (responsive) await groupEnds(run.pid, `the group of ${what} to be gone, after its stop work`);
     endGroup(); // kills what is left, and takes the arm back
+    dismissGuard();
     await noted(closed, `the output of ${what} to close`);
     const stdout = files ? fs.readFileSync(files.out, 'utf8') : Buffer.concat(chunks.out).toString('utf8');
     const stderr = files ? fs.readFileSync(files.err, 'utf8') : Buffer.concat(chunks.err).toString('utf8');

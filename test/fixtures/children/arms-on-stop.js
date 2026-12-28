@@ -18,7 +18,7 @@ const lifetime = new net.Socket({ fd: 4, readable: true, writable: false });
 lifetime.on('end', () => process.exit(0));
 lifetime.on('error', () => process.exit(0));
 lifetime.resume();
-const fifo = process.env.FIXTURE_FIFO ? fs.openSync(process.env.FIXTURE_FIFO, 'w') : null; // waits until the test reads
+const fifo = process.env.FIXTURE_FIFO ? fs.openSync(process.env.FIXTURE_FIFO, 'r+') : null; // read and write: the open waits for no reader, so a test that is gone holds nothing here
 process.on('SIGUSR2', () => {
   // The end of the lifetime pipe may be there and not handled yet: then this process is as good as gone, and answers
   // nothing. A read finds it at once; while the pipe lives, there is nothing to read.
