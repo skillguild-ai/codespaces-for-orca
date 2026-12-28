@@ -5,14 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { endsWithItsOwner } from './owner.js';
 
+endsWithItsOwner();
 const MEMBER = fileURLToPath(new URL('./member.js', import.meta.url));
 const which = process.env.FIXTURE_HELPER;
 const marks = process.env.FIXTURE_MARKS;
 const quoted = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
-/** `name`, first in the PATH of the script, becomes member.js. */
+/** `name`, first in the PATH of the script, becomes member.js, which ends once this process is gone. */
 const stays = (folder, name) =>
-  fs.writeFileSync(path.join(folder, name), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(MEMBER)} ${quoted(marks)} ${quoted(which)}\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(folder, name), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(MEMBER)} ${quoted(marks)} ${quoted(which)} ${process.pid}\n`, { mode: 0o755 });
 
 test(`${which}: the script never ends`, async (t) => {
   if (which === 'check') {

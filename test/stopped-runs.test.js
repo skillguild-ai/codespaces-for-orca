@@ -50,7 +50,8 @@ function isGroupThere(pgid) {
 async function startRun(t, name, env) {
   const tmp = await temporaryFolder(t);
   const marks = await temporaryFolder(t);
-  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, ...env };
+  // FIXTURE_OWNER: the fixture stops its own run once this test process is gone (fixtures/stop/owner.js).
+  const environment = { ...process.env, TMPDIR: tmp, FIXTURE_MARKS: marks, FIXTURE_OWNER: String(process.pid), ...env };
   delete environment.NODE_TEST_CONTEXT; // else the inner runner takes itself for a test file of ours
   delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
   const run = spawn(process.execPath, [RUN, fixture(name)], { cwd: REPO, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -84,6 +85,17 @@ async function startRun(t, name, env) {
       return JSON.parse(fs.readFileSync(markFile(mark), 'utf8'));
     },
     stop: () => process.kill(-run.pid, 'SIGTERM'),
+    /**
+     * Whether the fixture still stands: it answers owner.ping (fixtures/stop/owner.js) only after it found its
+     * owner there; once its owner is gone, it stops its run instead. Waits for the answer or the end of the run.
+     */
+    async stands() {
+      const [ping, pong] = ['owner.ping', 'owner.pong'].map((each) => path.join(marks, each));
+      fs.rmSync(pong, { force: true });
+      fs.writeFileSync(ping, '');
+      await until(() => fs.existsSync(pong) || exit !== null, `${name} to answer, or its run to end`);
+      return fs.existsSync(pong);
+    },
     /**
      * Waits for the end of the run and of its output, and then for the end of each process of its group: run.js
      * can end before the test process in it has done its own stop work, which a kill would cut short. With
@@ -237,4 +249,130 @@ test('once the held call is let go, a stop no longer names it', async (t) => {
   const ended = await run.end();
   assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
   assert.deepEqual(afterHangLine(ended.stderr), ['still waiting for: the second wait of held.js'], `after the hang line, the second wait alone\n${run.shown()}`);
+});
+
+// ---- What stays once the process that owns it is gone, though nothing stops it
+// A hard kill of a test process alone, by its pid and not its group, runs none of its stop work. What it holds,
+// and what it started apart, has to end by itself then.
+
+/** Ends `pid`, and the group that it may lead, at the end of this test and at a stop: a holder that outlives its owner. */
+function endsAlone(t, pid) {
+  const end = () => {
+    for (const each of [-pid, pid]) {
+      try {
+        process.kill(each, 'SIGKILL');
+      } catch {} // gone, or no group of its own
+    }
+  };
+  const disarm = onStop(end);
+  atEnd(t, end);
+  return () => {
+    disarm();
+    end();
+  };
+}
+
+/** Kills the process `pid` alone, with no stop work, and waits until it is gone. */
+async function killAlone(pid, what) {
+  process.kill(pid, 'SIGKILL');
+  await until(() => !isThere(pid), `${what} ${pid} to be gone`);
+}
+
+/** Whether the holder still stands: it answers `ping` with `pong` while it stands, and only then. */
+async function stillStands(holder, ping, pong, what) {
+  fs.writeFileSync(ping, '');
+  await until(() => fs.existsSync(pong) || !isThere(holder), `${what} ${holder} to answer, or to end`);
+  return fs.existsSync(pong);
+}
+
+for (const [how, what] of [
+  ['gh', 'the held call of gh'],
+  ['orca', 'the held call of orca'],
+  ['ssh', 'the held look over ssh'],
+  ['watch', 'the watching child of child.js'],
+  ['connection-watch', 'the watching child of connection-child.js'],
+]) {
+  test(`${how}: once the test process that owns it is killed alone, ${what} ends by itself, and answers no ping`, async (t) => {
+    const run = await startRun(t, 'owned.js', { FIXTURE_OWNED: how });
+    const { pid, holder, ping, pong } = await run.marked(how);
+    const endHolder = endsAlone(t, holder);
+    await killAlone(pid, 'the test process of owned.js');
+    const stands = await stillStands(holder, ping, pong, what);
+    endHolder();
+    await run.end({ blocked: true });
+    assert.ok(!stands, `${what} ${holder} still stands, though the test process ${pid} that owns it is gone`);
+  });
+}
+
+test('check: once the test process that runs core/check.sh is killed alone, the member of the script\'s group ends by itself, and answers no SIGUSR2', async (t) => {
+  const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: 'check' });
+  const member = await run.marked('check');
+  const group = await groupOf(member.pid);
+  const endGroup = endsWithTheRun(t, group, atEnd);
+  // The script leads its group, and the test process of script-stays.js started it.
+  const owner = Number((await promisify(execFile)('ps', ['-o', 'ppid=', '-p', String(group)])).stdout.trim());
+  await killAlone(owner, 'the test process of script-stays.js');
+  const answer = path.join(run.marks, 'check.alive');
+  if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+  await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} to answer, or to be gone`);
+  const alive = fs.existsSync(answer);
+  endGroup();
+  await run.end({ blocked: true });
+  assert.ok(!alive, `the member ${member.pid} of the group of core/check.sh still lives, though its owner ${owner} is gone: ${alive ? fs.readFileSync(answer, 'utf8').trim() : ''}`);
+});
+
+/** A stand-in for the test process that owns a run (FIXTURE_OWNER), which the test can kill. */
+function startOwner(t) {
+  const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 2 ** 30)'], { stdio: 'ignore' });
+  endsAlone(t, owner.pid);
+  return owner.pid;
+}
+
+test('a run whose owner is gone, though nobody stopped it, stops itself: its held call of gh is let go, and it ends as a stopped one', async (t) => {
+  const owner = startOwner(t);
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'direct', FIXTURE_OWNER: String(owner) });
+  const { held: [holder], github } = await run.marked('direct');
+  const endHolder = endsAlone(t, holder);
+  assert.ok(await run.stands(), `held.js answers while its owner ${owner} lives\n${run.shown()}`);
+  await killAlone(owner, 'the owner of the run');
+  assert.ok(!(await run.stands()), `held.js still stands, though the owner ${owner} of its run is gone`);
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  // The stop work of the run let the held call go.
+  const stands = await stillStands(holder, path.join(github, 'ping-create'), path.join(github, 'pong-create'), 'the held call of gh');
+  endHolder();
+  assert.ok(!stands, `the held call of gh ${holder} still stands, though the owner ${owner} of the run is gone`);
+});
+
+test('a run whose owner is gone, though nobody stopped it, stops itself: no member of the group of core/check.sh lives on', async (t) => {
+  const owner = startOwner(t);
+  const run = await startRun(t, 'script-stays.js', { FIXTURE_HELPER: 'check', FIXTURE_OWNER: String(owner) });
+  const member = await run.marked('check');
+  const endGroup = endsWithTheRun(t, await groupOf(member.pid), atEnd);
+  assert.ok(await run.stands(), `script-stays.js answers while its owner ${owner} lives\n${run.shown()}`);
+  await killAlone(owner, 'the owner of the run');
+  assert.ok(!(await run.stands()), `script-stays.js still stands, though the owner ${owner} of its run is gone`);
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  // The stop work of the run ended the script's group.
+  const answer = path.join(run.marks, 'check.alive');
+  if (isThere(member.pid)) process.kill(member.pid, 'SIGUSR2');
+  await until(() => fs.existsSync(answer) || !isThere(member.pid), `the member ${member.pid} to answer, or to be gone`);
+  const alive = fs.existsSync(answer);
+  endGroup();
+  assert.ok(!alive, `the member ${member.pid} of the group of core/check.sh still lives, though the owner ${owner} of the run is gone`);
+});
+
+test('a run whose test process is blocked for good ends once its owner is gone', async (t) => {
+  const owner = startOwner(t);
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'zombie', FIXTURE_OWNER: String(owner) });
+  const { pid } = await run.marked('zombie');
+  // The blocked test process answers this while it stands, and only then.
+  const [ping, pong] = ['zombie.ping', 'zombie.pong'].map((name) => path.join(run.marks, name));
+  assert.ok(await stillStands(pid, ping, pong, 'the blocked test process'), `the blocked test process ${pid} answers while its owner lives`);
+  fs.rmSync(pong);
+  await killAlone(owner, 'the owner of the run');
+  const stands = await stillStands(pid, ping, pong, 'the blocked test process');
+  assert.ok(!stands, `the blocked test process ${pid} still stands, though the owner ${owner} of the run is gone`);
+  await run.end();
 });

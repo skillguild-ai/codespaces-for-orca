@@ -12,7 +12,8 @@
 // - kept: the gh call at "create", let go as a stop lets it go (`stopped`, then `over`); once its pid is gone, it
 //   stays in a second wait.
 // - zombie: the gh call at "create", killed while this process blocks, so that it stays a zombie; with a second
-//   wait open, this process then blocks for good.
+//   wait open, this process then blocks while its owner lives.
+// Each mode ends once its owner (FIXTURE_OWNER) is gone: owner.js.
 // - released: the gh call, let go after world.reached; it waits for its end, and then stays in a second wait.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -25,7 +26,9 @@ import { makeServerPlace, planIn, REPOSITORY, tells, WORDS } from '../../helpers
 import { note, noted } from '../../helpers/waiting.js';
 import { makeWorld, RANGER, until } from '../../helpers/world.js';
 import { mark } from '../run/mark.js';
+import { endsWithItsOwner, ownerLives } from './owner.js';
 
+endsWithItsOwner();
 const how = process.env.FIXTURE_HOLD;
 const stays = () => new Promise(() => setInterval(() => {}, 2 ** 30)); // keeps the process; decides nothing
 const markIn = (world, name) => path.join(world.childOptions.github, name);
@@ -83,7 +86,7 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
   if (how === 'direct') {
     creating.catch(() => {}); // it stays held
     await until(() => fs.existsSync(markIn(world, 'holding-create')), 'the call of gh to stand at "create"');
-    mark('direct', { held: heldPids() });
+    mark('direct', { held: heldPids(), github: world.childOptions.github });
     return stays();
   }
   if (how === 'kept') {
@@ -111,8 +114,20 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
     while (!spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z'));
     note('the second wait of held.js'); // written into the notes file at once
     mark('zombie', { pid });
-    // Blocked for good: the stop's SIGTERM is never handled here, so the zombie stays until the test kills the group.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    // Blocked while its owner lives: the stop's SIGTERM is never handled here, so the zombie stays until the test
+    // kills the group. It answers zombie.ping with zombie.pong while it stands, after it found its owner there.
+    const [ping, pong] = ['zombie.ping', 'zombie.pong'].map((name) => path.join(process.env.FIXTURE_MARKS, name));
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      if (fs.existsSync(ping)) {
+        if (!ownerLives()) break;
+        fs.rmSync(ping);
+        fs.writeFileSync(pong, '');
+      }
+      if (!ownerLives()) break;
+      Atomics.wait(cell, 0, 0, 20); // the next look; it decides nothing
+    }
+    process.kill(0, 'SIGKILL'); // its owner is gone, and its stop work cannot run here: the group ends at once
   }
   if (how === 'killed') {
     await world.reached('create', creating);
