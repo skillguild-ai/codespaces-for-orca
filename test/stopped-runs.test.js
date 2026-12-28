@@ -170,6 +170,40 @@ for (const [how, line] of [
   });
 }
 
+// A stop lets the held stand-in go, and it ends, perhaps before run.js reads the notes. Here the fixture lets it
+// go as a stop does, and waits until its pid is gone, before the stop of the run.
+test('a call that a stop let go keeps its note: it is named at the stop, though its process is gone by then', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'kept' });
+  const { pid, left } = await run.marked('kept');
+  assert.deepEqual(left, [`kept-${pid}.json`], `the note that the gh stand-in ${pid} left, let go as by a stop`);
+  run.stop();
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  assert.deepEqual(afterHangLine(ended.stderr)?.sort(), [`still waiting for: ${HELD}`, 'still waiting for: the second wait of held.js'].sort(),
+    `after the hang line, the call that the stop let go and the second wait\n${run.shown()}`);
+});
+
+test('a call of gh that the real test server makes, held at the stop, is named after the hang line', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'server' });
+  const { held } = await run.marked('server');
+  const ends = held.map((pid) => endsWithTheRun(t, pid, atEnd));
+  run.stop();
+  const ended = await run.end();
+  for (const end of ends) end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  // The server's call for codespace_yes is waited for too; the held call of gh behind it has to be named.
+  assert.ok(afterHangLine(ended.stderr)?.includes(`still waiting for: ${HELD}`), `after the hang line, the held call of gh\n${run.shown()}`);
+});
+
+test('a held call that was killed, its pid gone and its caller settled, is not named at a later stop; the wait then is', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'killed' });
+  await run.marked('killed');
+  run.stop();
+  const ended = await run.end();
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  assert.deepEqual(afterHangLine(ended.stderr), ['still waiting for: the second wait of held.js'], `after the hang line, the second wait alone\n${run.shown()}`);
+});
+
 test('once the held call is let go, a stop no longer names it', async (t) => {
   const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'released' });
   await run.marked('released');
