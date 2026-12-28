@@ -11,15 +11,18 @@
 //   stays in a second wait.
 // - kept: the gh call at "create", let go as a stop lets it go (`stopped`, then `over`); once its pid is gone, it
 //   stays in a second wait.
+// - zombie: the gh call at "create", killed while this process blocks, so that it stays a zombie; with a second
+//   wait open, this process then blocks for good.
 // - released: the gh call, let go after world.reached; it waits for its end, and then stays in a second wait.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { makeNewsPlace } from '../../helpers/news-place.js';
 import { makeNoticePlace } from '../../helpers/notice-place.js';
 import { makeServerPlace, planIn, REPOSITORY, tells, WORDS } from '../../helpers/server-place.js';
-import { noted } from '../../helpers/waiting.js';
+import { note, noted } from '../../helpers/waiting.js';
 import { makeWorld, RANGER, until } from '../../helpers/world.js';
 import { mark } from '../run/mark.js';
 
@@ -98,6 +101,19 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
       return false;
     }, 'the second wait of held.js');
   }
+  if (how === 'zombie') {
+    await world.reached('create', creating);
+    await world.holding('create', creating);
+    const pid = Number(fs.readFileSync(markIn(world, 'pid-create'), 'utf8'));
+    // From here on this process does not come back to its event loop, so it never reaps its child, the stand-in:
+    // killed, it stays a zombie. Its state is read until it is one: an event, with no deadline.
+    process.kill(pid, 'SIGKILL');
+    while (!spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z'));
+    note('the second wait of held.js'); // written into the notes file at once
+    mark('zombie', { pid });
+    // Blocked for good: the stop's SIGTERM is never handled here, so the zombie stays until the test kills the group.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  }
   if (how === 'killed') {
     await world.reached('create', creating);
     await world.holding('create', creating);
@@ -115,7 +131,7 @@ test(`held.js: a call that stands held, ${how}`, async (t) => {
     mark('held', { github: world.childOptions.github }); // the folder of the small GitHub, with the pid of the held call
     return stays();
   }
-  assert.equal(how, 'released', `FIXTURE_HOLD is held, direct, kept, killed, orca, server, ssh or released, not ${how}`);
+  assert.equal(how, 'released', `FIXTURE_HOLD is held, direct, kept, killed, orca, server, ssh, zombie or released, not ${how}`);
   world.release('create');
   assert.equal((await creating)?.status, 'made');
   await until(() => {

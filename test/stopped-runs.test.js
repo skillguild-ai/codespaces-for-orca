@@ -34,6 +34,18 @@ function isThere(pid) {
   }
 }
 
+/** Whether a process group still has a process, a zombie of another parent included. */
+function isGroupThere(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
 /** `node test/run.js <fixture>` in a process group of its own, with `env`. */
 async function startRun(t, name, env) {
   const tmp = await temporaryFolder(t);
@@ -72,9 +84,14 @@ async function startRun(t, name, env) {
       return JSON.parse(fs.readFileSync(markFile(mark), 'utf8'));
     },
     stop: () => process.kill(-run.pid, 'SIGTERM'),
-    /** Waits for the end of the run and of its output; what is left of its own group is then killed. */
-    async end() {
+    /**
+     * Waits for the end of the run and of its output, and then for the end of each process of its group: run.js
+     * can end before the test process in it has done its own stop work, which a kill would cut short. With
+     * `blocked`, for a fixture that never ends, what is left of the group is killed at once instead.
+     */
+    async end({ blocked = false } = {}) {
       await noted(closed, `the end of node test/run.js ${name}`);
+      if (!blocked) await until(() => !isGroupThere(run.pid), `each process of the group of node test/run.js ${name} to end`);
       endRun(); // what is left of its group, and no stop cleanup any more
       return { ...exit, ...said };
     },
@@ -202,6 +219,15 @@ test('a held call that was killed, its pid gone and its caller settled, is not n
   const ended = await run.end();
   assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
   assert.deepEqual(afterHangLine(ended.stderr), ['still waiting for: the second wait of held.js'], `after the hang line, the second wait alone\n${run.shown()}`);
+});
+
+test('a held call that was killed and is left a zombie, as its parent does not reap it, is not named at the stop; the wait then is', async (t) => {
+  const run = await startRun(t, 'held.js', { FIXTURE_HOLD: 'zombie' });
+  const { pid } = await run.marked('zombie');
+  run.stop();
+  const ended = await run.end({ blocked: true }); // the fixture never ends: it keeps the zombie
+  assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `the run ends as a stopped one\n${run.shown()}`);
+  assert.deepEqual(afterHangLine(ended.stderr), ['still waiting for: the second wait of held.js'], `after the hang line, the second wait alone, not the zombie ${pid}\n${run.shown()}`);
 });
 
 test('once the held call is let go, a stop no longer names it', async (t) => {
