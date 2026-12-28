@@ -148,6 +148,37 @@ export function endsWithTheRun(t, pid, atEnd) {
 }
 
 /**
+ * Waits, noted and with no deadline, until no process of the group `pgid` is left, a zombie of another parent
+ * included (macOS answers EPERM for a group left only as one). For a group that ends by itself once it is stopped,
+ * such as a test run whose test process still does its own stop work after its wrapper ended: a kill then would
+ * cut that work short. A group that blocks on purpose never ends this way, and is killed instead.
+ */
+export function groupEnds(pgid, what) {
+  const isThere = () => {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      if (error.code === 'EPERM') return true;
+      throw error;
+    }
+  };
+  const gone = new Promise((resolve, reject) => {
+    const look = () => {
+      try {
+        if (!isThere()) return resolve();
+      } catch (error) {
+        return reject(error);
+      }
+      realTimeout(look, 10); // the next look; it decides nothing
+    };
+    look();
+  });
+  return noted(gone, what);
+}
+
+/**
  * Runs a program to its end, as spawnSync did, but without blocking this process: a wait for it is noted, and
  * a stop still finds this process able to act. `input` is written and the input closed. Gives
  * { status, signal, stdout, stderr }.
