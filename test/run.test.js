@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { endsWithTheRun, runToEnd } from './helpers/waiting.js';
 import { atEnd, temporaryFolder, until } from './helpers/world.js';
-import { fixture, start } from './fixtures/run/runs.js';
+import { fixture, readFifo, start } from './fixtures/run/runs.js';
 
 const NOTES = 'CODESPACES_FOR_ORCA_NOTES';
 // Set for the run of an empty project below. Should that run reach this file all the same, it must not
@@ -266,22 +266,4 @@ if (process.env[INNER]) {
     assert.ok(!member.text.includes('alive\n'), 'no member of the inner group answered: it was killed at the stop');
     assert.ok(member.ended, 'the pipe of the member ended');
   });
-}
-
-/** Reads the named pipe as it comes. Once the test is over, a pipe that nobody opened for writing is let go. */
-function readFifo(t, fifo) {
-  const seen = { text: '', ended: false };
-  const stream = fs.createReadStream(fifo, { encoding: 'utf8' });
-  stream.on('data', (text) => (seen.text += text));
-  stream.on('end', () => (seen.ended = true));
-  stream.on('error', () => (seen.ended = true));
-  atEnd(t, async () => {
-    if (!seen.ended) {
-      try {
-        fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); // ends a read that still waits to open
-      } catch {} // ENXIO: the read has not begun to open, or has ended
-    }
-    stream.destroy();
-  });
-  return seen;
 }

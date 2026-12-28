@@ -8,6 +8,7 @@ import { fixture, start } from './runs.js';
 test('nests.js waits for an inner run whose test blocks', async (t) => {
   const inner = await start(t, { args: [fixture('blocks-with-member.js')], marks: process.env.FIXTURE_MARKS, output: 'file' });
   await inner.marked('blocks-with-member');
+  const ending = inner.end(); // its wait is noted now, before the mark lets the test stop the run
   mark('nests', { inner: inner.run.pid });
-  await inner.end();
+  await ending;
 });

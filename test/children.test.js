@@ -4,15 +4,18 @@
 import assert from 'node:assert/strict';
 import childProcess, { exec, execFile, execFileSync, fork, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { trackChildren } from './helpers/children.js';
-import { endsWithTheRun, noted } from './helpers/waiting.js';
-import { atEnd, until } from './helpers/world.js';
+import { endsWithTheRun, noted, runToEnd } from './helpers/waiting.js';
+import { atEnd, temporaryFolder, until } from './helpers/world.js';
+import { startArming } from './fixtures/children/arming.js';
+import { killGroup, readFifo, start } from './fixtures/run/runs.js';
 import { startWithExecFile, startWithSpawn } from './fixtures/children/start-by-name.js';
 
 const STAYS = fileURLToPath(new URL('./fixtures/children/stays.js', import.meta.url));
-const ARMS = fileURLToPath(new URL('./fixtures/children/arms-on-stop.js', import.meta.url));
+const NESTED = fileURLToPath(new URL('./fixtures/children/arms-nested.js', import.meta.url));
 
 const closings = new WeakMap();
 /** The child is ended with the test, at the latest. */
@@ -137,70 +140,6 @@ test('spawnSync and execFileSync are not recorded, nor a start that got no pid',
 
 // onStop
 
-function killGroup(pid) {
-  try {
-    process.kill(-pid, 'SIGKILL');
-  } catch (error) {
-    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
-  }
-}
-
-/**
- * Starts arms-on-stop.js, as a run of its own, and waits until it has armed its work and its group member
- * answers. Gives what it says, and a way to ask the member whether it lives.
- */
-async function startArming(t, mode) {
-  const runner = spawn(process.execPath, [ARMS, mode], { detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
-  let out = '';
-  let err = '';
-  let member = '';
-  let memberGone = false;
-  runner.stdout.setEncoding('utf8').on('data', (text) => (out += text));
-  runner.stderr.setEncoding('utf8').on('data', (text) => (err += text));
-  const memberPipe = runner.stdio[3];
-  memberPipe.setEncoding('utf8').on('data', (text) => (member += text));
-  // The pipe ends when all that held it, the fixture and the group, are gone.
-  const pipeEnded = once(memberPipe, 'end').then(() => (memberGone = true));
-  let exit = null;
-  const exited = new Promise((resolve) => runner.once('exit', (code, signal) => resolve((exit = { code, signal }))));
-  let group = null;
-  let endMember = () => {};
-  // Last at the end of the test: once both groups were killed and the pipe ended, the arms are taken back.
-  atEnd(t, async () => {
-    await noted(pipeEnded, 'the pipe of the group member to end');
-    endRunner();
-    endMember();
-  });
-  // Armed at once: a stop of this process kills each group synchronously, also while the test still waits.
-  const endRunner = endsWithTheRun(t, runner.pid, atEnd);
-  const shown = () => `exit ${JSON.stringify(exit)}\nstdout:\n${out}\nstderr:\n${err}\nmember:\n${member}`;
-
-  await until(() => exit !== null || (out.includes('\n') && member.includes('ready\n')), 'arms-on-stop.js to arm its work and its member to be ready, or its end');
-  assert.equal(exit, null, `arms-on-stop.js stays until it is stopped\n${shown()}`);
-  ({ group } = JSON.parse(out.split('\n')[0]));
-  endMember = endsWithTheRun(t, group, atEnd);
-
-  return {
-    group,
-    stop: (signal) => process.kill(-runner.pid, signal),
-    ended: () => noted(exited, 'the end of arms-on-stop.js after the stop'),
-    lines: () => out.split('\n').filter((line) => line !== '' && !line.startsWith('{')),
-    shown,
-    /** Asks the group member to answer: true when it answers, false when its pipe ends first. */
-    async lives() {
-      try {
-        process.kill(-group, 'SIGUSR2');
-      } catch (error) {
-        // ESRCH: the group is gone. EPERM: macOS says so for a group that is left only as a zombie, which
-        // cannot answer; a living process of our own would take the signal.
-        if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
-      }
-      await until(() => memberGone || member.includes('alive\n'), 'the group member to answer, or its pipe to end');
-      return member.includes('alive\n');
-    },
-  };
-}
-
 for (const signal of ['SIGTERM', 'SIGINT']) {
   test(`onStop: a process stopped by ${signal} runs each armed work once, and so leaves the detached group it started dead`, async (t) => {
     const arming = await startArming(t, 'armed');
@@ -221,3 +160,39 @@ test('onStop: a disarmed work does not run at the stop, and its group is left al
   assert.equal(await arming.lives(), true, `the detached group still lives\n${arming.shown()}`);
   killGroup(arming.group);
 });
+
+// A stop of the run around a test that started such a group, as the limit sends it: before the member said
+// "ready", the member is not armed yet, and only its lifetime pipe ends it; after, its group is armed too.
+for (const when of ['before', 'after']) {
+  test(`an interrupt of the outer run ${when} the member of a detached group said ready leaves that member dead`, async (t) => {
+    const pipes = await temporaryFolder(t);
+    const fifo = path.join(pipes, 'member.fifo');
+    const made = await runToEnd('mkfifo', [fifo]);
+    assert.equal(made.status, 0, made.stderr);
+    const member = readFifo(t, fifo);
+    const outer = await start(t, { args: [NESTED], env: { FIXTURE_FIFO: fifo, FIXTURE_HOLD_MEMBER: when === 'before' ? '1' : '0' } });
+    // Before: the member is held before its ready line, and the test in the outer run still waits for it.
+    const marks = await outer.marked(...(when === 'before' ? ['member-holding'] : ['member-holding', 'arms-nested']));
+    const { pid } = marks['member-holding'];
+    const endMember = endsWithTheRun(t, pid, atEnd); // in case this test is stopped itself
+    outer.stop('SIGTERM');
+    const ended = await outer.end();
+
+    assert.deepEqual({ code: ended.code, signal: ended.signal }, { code: 143, signal: null }, `${ended.stdout}\n${ended.stderr}`);
+    assert.ok(
+      ended.stderr.includes(when === 'before' ? 'still waiting for: arms-on-stop.js to arm its work and its member to be ready, or its end' : 'still waiting for: the stop of arms-nested.js'),
+      `the stop came while the outer test waited where it should\n${ended.stderr}`,
+    );
+    // The outer test process is gone, and with it its end of the lifetime pipe; a member that sees that end,
+    // or that was killed, does not answer, and its named pipe ends.
+    try {
+      process.kill(-pid, 'SIGUSR2');
+    } catch (error) {
+      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; // EPERM: only a zombie is left (macOS)
+    }
+    await until(() => member.ended || member.text.includes('alive\n'), 'the member to answer, or its named pipe to end');
+    endMember();
+    assert.ok(!member.text.includes('alive\n'), 'the member did not answer: it ended with the outer test');
+    assert.ok(member.ended, 'the named pipe of the member ended');
+  });
+}
