@@ -578,6 +578,7 @@ cat '${forLook('says')}' || exit 255
     mark: files.mark,
     unmark: files.unmark,
     letClockRun: files.letClockRun,
+    stopClock: files.stopClock,
     release: (point) => {
       files.mark(`release-${point}`);
       letGo(point);

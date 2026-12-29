@@ -58,9 +58,9 @@ describe('codespace_template', { concurrency: 4 }, () => {
   });
 
   test('GitHub refused the yes: the same yes writes it within 24 hours, and after them it does nothing more', async (t) => {
-    // The server's clock also goes on as the real one does, so the time inside is not cut to the second here.
-    for (const [later, isWritten] of [[23 * HOUR, true], [24 * HOUR + SECOND, false]]) {
+    for (const [later, isWritten] of [[24 * HOUR - SECOND, true], [24 * HOUR + SECOND, false]]) {
       const place = await makeServerPlace(t);
+      place.world.stopClock(); // only the test moves the clock, so that no real time decides the second inside
       const plan = planIn(tells(await ask(place, { agentTools: ['claude'] })));
       const yes = ['codespace_yes', { plan, words: WORDS }];
       const { main: before } = place.git.heads();

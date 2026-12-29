@@ -94,9 +94,10 @@ describe('two steps', { concurrency: 4 }, () => {
       refuses(await place.ranger('codespace_yes', { plan: old, words: WORDS }), /\bolder than 24 hours\b/);
       assert.deepEqual(await place.all(), before);
 
+      // From here only the test moves the clock, so that no real time decides the second inside.
+      place.world.stopClock();
       const plan = planIn(tells(await place.ranger(...ask(place))));
-      // The server's clock also goes on as the real one does, so the time inside is not cut to the second here.
-      place.world.pass(23 * HOUR);
+      place.world.pass(24 * HOUR - SECOND);
       tells(await place.ranger('codespace_yes', { plan, words: WORDS }));
       assert.deepEqual(place.orders(), [order]);
       await done(place);

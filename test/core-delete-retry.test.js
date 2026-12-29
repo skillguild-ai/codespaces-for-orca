@@ -1,0 +1,188 @@
+// Issue 24, the review of pull request 27: before a deletion goes on, the plugin looks at the work again, and on
+// any difference it does not act and shows the difference first (specs agent-tools, "Two steps for what costs or
+// destroys"). This holds for a deletion that was begun while GitHub still has the Codespace, for asking for its plan
+// again, and for an agent that is at work now and was not in the plan. Seam: `createCore(...).planDelete` and
+// `.delete`. The Codespace is made by the core itself; `gh`, `orca` and `ssh` for the look are stand-ins, and the SSH
+// configuration is a real file. Other tests of a deletion are in core-delete and core-delete-gone.
+import { describe } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { assertPlan, test, YES } from './helpers/change-place.js';
+import { acts, failsWith, HOUR, makeWorld } from './helpers/world.js';
+
+const HOST = 'cs-one';
+const PERSONS = 'Host work\n  User me\n\n# the end, without a line break';
+const AT_WORK = 'At work there when the plugin looked: claude (busy-one).';
+const agent = (state) => ({ tool: 'claude', name: 'busy-one', state, since: null, confirmed: true, workspace: '/workspaces/hello', address: null });
+/** What the look on the Codespace says: these changed files in its one worktree, and these agents. */
+const answer = ({ files = [], agents = [] } = {}) => ({
+  check: 1, startedAt: '2026-12-22T17:00:01Z', endedAt: '2026-12-22T17:00:04Z',
+  repositories: [{
+    path: '/workspaces/hello', known: true, remotes: [{ name: 'origin', address: 'github.com/octo-person/hello.git', answered: true }],
+    worktrees: [{ path: '/workspaces/hello', branch: 'main', files: { count: files.length, names: files } }],
+    branches: [{ name: 'topic/half', commits: 2, checkedOut: false }], tags: [], looseCommits: [], stashes: [],
+  }],
+  agents, bots: [], terminals: [], lastKeyAt: null, template: { stayOnUntil: null, noProgramSince: null, keeperLog: [], notes: [] },
+  desktop: { on: false, lastInputAt: null }, notSeen: [],
+});
+const DELETED = ({ name }) => ({ status: 'deleted', name, notices: [] });
+
+/** One Codespace that the plugin made and connected, on, and the look on it says `says`. */
+async function make(t, says = answer()) {
+  const world = await makeWorld(t, { allows: ['create', 'DELETE'] });
+  const { codespace: { name } } = await world.made(await world.plan());
+  world.turnOn(name);
+  const { id } = world.onGitHub().find((one) => one.name === name);
+  fs.mkdirSync(path.dirname(world.sshConfig), { recursive: true });
+  fs.writeFileSync(world.sshConfig, PERSONS);
+  await world.core().connection.add({ id, name, host: HOST });
+  world.orcaHas(HOST, []);
+  world.lookSays(says);
+  const connection = [world.childOptions.ssh, HOST, 'bash', '-ls'];
+  const own = {
+    world, id, name,
+    plan: async () => assertPlan(await world.core().planDelete(name, { connection })),
+    delete: (planId) => world.core().delete({ planId, yes: YES, connection }),
+    status: (planId) => JSON.parse(fs.readFileSync(path.join(world.recordsDir, 'plans', `${planId}.json`), 'utf8')).status,
+    orders: () => world.orders().length,
+    there: () => world.onGitHub().some((one) => one.id === id && one._looksLeft !== 0),
+    record: async () => (await world.records.read(id)).record ?? null,
+    /** From now on the look cannot connect: what the real connection does while the word is "off". */
+    cannotLook: () => fs.rmSync(path.join(world.root, 'look says')),
+    /** A plan whose order went out and did not arrive, which nobody knows: GitHub still has the Codespace. */
+    async begun() {
+      const plan = await own.plan();
+      world.change((state) => { state.nextOrders.push({ network: true, works: false }); });
+      await failsWith(own.delete(plan.id), 'delete-not-confirmed');
+      assert.equal(own.status(plan.id), 'sent');
+      assert.equal(own.orders(), 1);
+      assert.ok(own.there(), 'GitHub still has it');
+      return plan;
+    },
+  };
+  return own;
+}
+
+/** Refused with plan-changed: no order more than `orders`, the Codespace and its record stay, and the old plan is used up. Gives the new plan. */
+async function replaced(own, old, orders) {
+  const { newPlan } = await failsWith(own.delete(old.id), 'plan-changed');
+  assert.equal(own.orders(), orders, 'no DELETE was sent');
+  assert.ok(own.there(), 'GitHub still has it');
+  assert.ok(await own.record(), 'its record stays');
+  assertPlan(newPlan);
+  assert.notEqual(newPlan.id, old.id, 'a new plan');
+  assert.ok(!newPlan.begun, 'which needs a new yes');
+  await failsWith(own.delete(old.id), 'plan-used');
+  assert.equal(own.orders(), orders);
+  return newPlan;
+}
+
+describe('a begun deletion, while GitHub still has the Codespace', { concurrency: 6 }, () => {
+  test('the probe of the review: GitHub was lost after the look, and two hours later a new file is there: no DELETE, and a new plan names the file', async (t) => {
+    const own = await make(t);
+    const plan = await own.plan();
+    // The look at the work is the last thing before the order. Right after it, GitHub cannot be reached.
+    own.world.holdLook();
+    const call = own.delete(plan.id);
+    await own.world.reached('look', call);
+    own.world.trouble({ kind: 'network', on: '^GET user/codespaces/' });
+    own.world.release('look');
+    await assert.rejects(call, { name: 'PluginError' });
+    assert.equal(own.status(plan.id), 'sent');
+    assert.equal(own.orders(), 0, 'no order went out');
+    own.world.trouble();
+
+    own.world.pass(2 * HOUR);
+    own.world.lookSays(answer({ files: ['new-idea.txt'] })); // not pushed
+    const newPlan = await replaced(own, plan, 0);
+    assert.ok(newPlan.text.includes('new-idea.txt'), newPlan.text);
+  });
+
+  test('the same yes, with nothing new there and a look that works: it looks again, and goes on', async (t) => {
+    const own = await make(t);
+    const plan = await own.begun();
+    own.world.pass(2 * HOUR);
+    const looks = own.world.looks().length;
+    assert.deepEqual(await acts(own.delete(plan.id), 'the same yes with nothing new'), DELETED(own));
+    assert.ok(own.world.looks().length > looks, 'it looked at the work again');
+    assert.equal(own.orders(), 2);
+    assert.ok(!own.there(), 'gone');
+  });
+
+  test('the same yes, and the look cannot tell: no DELETE, and a new plan says that it is not known what is there', async (t) => {
+    const own = await make(t);
+    const plan = await own.begun();
+    assert.equal((await own.record()).power, 'off');
+    own.world.pass(2 * HOUR);
+    own.cannotLook();
+    const newPlan = await replaced(own, plan, 1);
+    assert.equal(newPlan.looked, 'failed');
+    assert.match(newPlan.text, /\bnot known\b/i);
+  });
+
+  test('asking for the plan again within the 24 hours: a new plan with a new look, and the old one is used up', async (t) => {
+    const own = await make(t);
+    const plan = await own.begun();
+    own.world.pass(HOUR);
+    const looks = own.world.looks().length;
+    own.world.lookSays(answer({ files: ['since-then.txt'] }));
+
+    const again = await own.plan();
+
+    assert.notEqual(again.id, plan.id, 'a new plan');
+    assert.ok(!again.begun, 'which needs a new yes');
+    assert.equal(again.looked, 'now');
+    assert.ok(own.world.looks().length > looks, 'with a new look at the work');
+    assert.ok(again.text.includes('since-then.txt'), again.text);
+    assert.doesNotMatch(again.text, /call codespace_yes again with this plan/i, 'the old yes is not pointed to');
+    await failsWith(own.delete(plan.id), 'plan-used');
+    assert.equal(own.orders(), 1, 'nothing more was sent');
+    assert.deepEqual(await own.delete(again.id), DELETED(own));
+    assert.equal(own.orders(), 2);
+  });
+
+  test('GitHub has it no longer: asking again gives the begun plan back, and the same yes clears up without a new one', async (t) => {
+    const own = await make(t);
+    const plan = await own.begun();
+    own.world.setCodespace(own.name, { _looksLeft: 0 });
+    own.world.pass(HOUR);
+    const again = await own.plan();
+    assert.deepEqual([again.id, again.begun], [plan.id, true]);
+    assert.deepEqual(await own.delete(plan.id), DELETED(own));
+    assert.equal(own.orders(), 1, 'no second order');
+  });
+});
+
+describe('an agent at work', { concurrency: 6 }, () => {
+  for (const [what, before] of [['idle', [agent('waiting')]], ['not there', []]]) {
+    test(`the first yes 23 hours after the plan: an agent that was ${what} is at work now, so no DELETE, and the new plan says so`, async (t) => {
+      const own = await make(t, answer({ agents: before }));
+      const plan = await own.plan();
+      assert.ok(!plan.text.includes(AT_WORK), plan.text);
+      own.world.pass(23 * HOUR);
+      own.world.lookSays(answer({ agents: [agent('working')] }));
+      const newPlan = await replaced(own, plan, 0);
+      assert.ok(newPlan.text.includes(AT_WORK), newPlan.text);
+    });
+  }
+
+  test('a begun deletion, retried: an agent that was idle is at work now, so no DELETE, and the new plan says so', async (t) => {
+    const own = await make(t, answer({ agents: [agent('waiting')] }));
+    const plan = await own.begun();
+    own.world.pass(2 * HOUR);
+    own.world.lookSays(answer({ agents: [agent('working')] }));
+    const newPlan = await replaced(own, plan, 1);
+    assert.ok(newPlan.text.includes(AT_WORK), newPlan.text);
+  });
+
+  test('an agent that was at work in the plan and is idle now is no reason to refuse: it is deleted', async (t) => {
+    const own = await make(t, answer({ agents: [agent('working')] }));
+    const plan = await own.plan();
+    assert.ok(plan.text.includes(AT_WORK), plan.text);
+    own.world.pass(HOUR);
+    own.world.lookSays(answer({ agents: [agent('waiting')] }));
+    assert.deepEqual(await acts(own.delete(plan.id), 'the yes after the agent stopped working'), DELETED(own));
+    assert.equal(own.orders(), 1);
+  });
+});

@@ -64,6 +64,14 @@ export function filesIn(folder) {
     /** The clock stands, and only the test moves it. After `letClockRun` it also goes on by itself. */
     now: () => new Date(readClock() + (fs.existsSync(at('clock runs since')) ? realNow() - Number(fs.readFileSync(at('clock runs since'), 'utf8')) : 0)),
     letClockRun: () => fs.writeFileSync(at('clock runs since'), String(realNow())),
+    /** The clock stands again where it is, and only the test (or a jump of the server's clock) moves it. */
+    stopClock: () =>
+      locked(() => {
+        const since = at('clock runs since');
+        if (!fs.existsSync(since)) return;
+        writeClock(readClock() + realNow() - Number(fs.readFileSync(since, 'utf8')));
+        fs.rmSync(since);
+      }),
     advance: (ms) => locked(() => writeClock(readClock() + ms)),
     /** For the order of the steps: what stood in the record and the SSH configuration just now. */
     witness() {
