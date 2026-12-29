@@ -230,6 +230,19 @@ describe('an agent at work', { concurrency: 6 }, () => {
     });
   }
 
+  // Without an address only the name tells them apart: then each agent of the plan stands for one at work, not more.
+  for (const [what, other] of [['idle', [agent('waiting')]], ['not there', []]]) {
+    test(`two agents of the same name and no address, one at work in the plan, the other ${what}, and 23 hours later both are: no DELETE`, async (t) => {
+      const own = await make(t, answer({ agents: [agent('working'), ...other] }));
+      const plan = await own.plan();
+      own.world.pass(23 * HOUR);
+      own.world.lookSays(answer({ agents: [agent('working'), agent('working')] }));
+      const newPlan = await replaced(own, plan, 0);
+      const line = newPlan.text.split('\n').find((each) => each.startsWith('At work there when the plugin looked:')) ?? '';
+      assert.ok(line.split('busy-one').length - 1 >= 2, `both agents at work in:\n${newPlan.text}`);
+    });
+  }
+
   test('the agent at work now has the name of the one at work in the plan, but another address: no DELETE', async (t) => {
     const own = await make(t, answer({ agents: [agent('working', 'tab-1:pane-1')] }));
     const plan = await own.plan();
