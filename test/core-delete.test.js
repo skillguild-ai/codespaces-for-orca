@@ -44,6 +44,8 @@ const fullAnswer = () => ({
   bots: [{ name: 'lives-here', id: 'id-1', agent: 'claude', paused: false }],
   notSeen: [{ what: 'files', where: '/workspaces/closed', reason: 'not-readable' }],
 });
+/** The same, with everything looked at: only on such a look does a retry go on with the same yes. */
+const wholeAnswer = () => ({ ...fullAnswer(), notSeen: [] });
 
 const PERSONS = 'Host work\n  User me\n  IdentityFile /tmp/mine\n\n# the end, without a line break';
 
@@ -583,6 +585,7 @@ describe('the deletion', { concurrency: 8 }, () => {
     assert.deepEqual(await (await waited(last)).call, DELETED(last), 'gone at the twelfth look');
 
     never.set({ looksUntilGone: null });
+    never.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id, pauses, call } = await waited(never);
     await failsWith(call, 'delete-not-confirmed');
     assert.deepEqual(pauses, Array(11).fill(5_000));
@@ -622,6 +625,7 @@ describe('the deletion', { concurrency: 8 }, () => {
   ]) {
     test(`no clear answer, ${what}: only a look says whether it is gone`, async (t) => {
       const own = await make(t);
+      if (stillThere) own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await own.plan();
       if (stillThere) {
         own.order({ ...event, works: false });
@@ -650,6 +654,7 @@ describe('the deletion', { concurrency: 8 }, () => {
 
   test('another account is signed in: its 404 says nothing, before the order, while it looks, and later', async (t) => {
     const own = await make(t);
+    own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id } = await own.plan();
     const signIn = (login) => own.world.change((state) => { state.account = { ...state.account, login }; });
     await own.unchanged();
@@ -943,6 +948,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
   ]) {
     test(`refused, ${what}: the order before may work still, so it is not confirmed, and a later call finishes`, async (t) => {
       const own = await make(t);
+      own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await own.plan();
       own.set({ looksUntilGone: null }); // GitHub took the first one, and is slow
       await endsAfterTheOrder(own, id);
@@ -971,6 +977,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
   ]) {
     test(`the first look fails, ${what}: no order goes out, and a later call goes on`, async (t) => {
       const own = await make(t);
+      own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await begun(own);
       own.world.trouble(trouble);
       assert.match((await failsWith(own.delete(id), 'delete-not-confirmed')).message, said);
@@ -998,6 +1005,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
 
   test('GitHub is lost between the look at the work and the order: no order goes out', async (t) => {
     const own = await make(t);
+    own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id } = await own.plan();
     // The program that looks at the work is the last thing before it.
     const cut = path.join(own.world.root, 'cut.mjs');
