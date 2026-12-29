@@ -7,7 +7,7 @@ import { dollars, LIST_PRICES, priceOf } from './prices.js';
 import { holdsToken } from './secrets.js';
 import { ownSettings } from './settings.js';
 
-export const PLAN_HOLDS_MS = 15 * 60_000;
+export const PLAN_HOLDS_MS = 24 * 60 * 60_000;
 const DISPLAY_NAME_LIMIT = 48;
 const NOTHING_MADE = 'Nothing was made.';
 

@@ -46,7 +46,7 @@ async function goOn(core, file, shown, yes) {
         url,
         text:
           `Nothing is made yet. GitHub wants your approval first, because this Codespace asks for access to other repositories: ${url}\n` +
-          'After the approval, call codespace_yes with the same plan: it goes on with all the access that it asks for. The plan holds for 15 more minutes.',
+          'After the approval, call codespace_yes with the same plan: it goes on with all the access that it asks for. The plan holds for 24 more hours.',
       };
     case 'not-sent':
       await file.write(plan);

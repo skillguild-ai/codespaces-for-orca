@@ -199,7 +199,7 @@ async function goOn(core, file, plan, order) {
   if (seen.error) throw notConfirmed(plan, seen.error.what);
   if (!seen.codespace) return gone(core, file, plan, order);
   const fresh = await draftDeletion(core, plan.account, seen.codespace, order);
-  return replace(core, file, plan, fresh, 'The yes to this deletion is older than 15 minutes, and GitHub still has the Codespace. It may have been used since.');
+  return replace(core, file, plan, fresh, 'The yes to this deletion is older than 24 hours, and GitHub still has the Codespace. It may have been used since.');
 }
 
 async function remove(core, file, plan, order, { isFirst }) {

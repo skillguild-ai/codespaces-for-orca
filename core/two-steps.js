@@ -44,7 +44,7 @@ export async function withPlan(core, { planId, yes }, kind, work) {
 
 export function mustHold(core, plan) {
   if (plan.status === 'used') throw refusal('plan-used', 'This plan was used up before.', ASK_AGAIN);
-  if (!holds(core, plan)) throw refusal('plan-expired', 'This plan is older than 15 minutes.', ASK_AGAIN);
+  if (!holds(core, plan)) throw refusal('plan-expired', 'This plan is older than 24 hours.', ASK_AGAIN);
 }
 
 // The Codespace that a plan is for, or null when GitHub has it no longer. A name can come back: one
