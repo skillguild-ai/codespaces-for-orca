@@ -215,11 +215,23 @@ function startServer(t, place, session) {
     /** No more requests come. */
     closeInput: () => child.stdin.end(),
     exited: () => exit,
-    /** One call of a tool: { tool, text, isError } or { tool, error }. With `fly: false` nothing skips a wait. */
+    /**
+     * One call of a tool: { tool, text, isError } or { tool, error }. With `fly: false` nothing skips a wait. With
+     * `fly: 'until the answer'` the waits are skipped only until the server writes its answer (helpers/server-clock.js):
+     * then the time stops flying, also for other calls.
+     */
     async call(name, args = {}, { fly = true } = {}) {
       const work = async () => {
         await ready;
-        const { result, error } = await request('tools/call', { name, arguments: args });
+        const untilTheAnswer = fly === 'until the answer';
+        if (untilTheAnswer) place.world.mark('time flies until an answer');
+        let given;
+        try {
+          given = await request('tools/call', { name, arguments: args });
+        } finally {
+          if (untilTheAnswer) place.world.unmark('time flies until an answer');
+        }
+        const { result, error } = given;
         if (error) return { tool: name, error };
         assert.deepEqual(result.content?.map(({ type }) => type), ['text'], `an answer is one text: ${inspect(result)}`);
         return { tool: name, text: result.content[0].text, isError: result.isError ?? false };

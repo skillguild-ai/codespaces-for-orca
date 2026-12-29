@@ -68,9 +68,10 @@ describe('a call that takes long', { concurrency: 3 }, () => {
     courses(place, { stop: [[3, 'ShuttingDown'], [70, 'Shutdown']] });
     const call = ['codespace_stop', { codespace: place.ours.name }];
     const from = place.world.now();
-    tells(await place.ranger(...call), UNDER_WAY, /codespace_stop|codespaces_look/);
+    // The time flies only until the server writes its answer, so the clock shows when it went out.
+    tells(await place.ranger(...call, { fly: 'until the answer' }), UNDER_WAY, /codespace_stop|codespaces_look/);
     const took = place.world.now() - from;
-    assert.ok(took <= LIMIT + 5 * SECOND, `answered after ${took / SECOND} seconds`);
+    assert.ok(took <= LIMIT, `answered after ${took / SECOND} seconds`);
     assert.notEqual(place.onGitHub().state, 'Shutdown');
     tells(await place.ranger(...call), /\bstopped\b/i);
     assert.equal(place.onGitHub().state, 'Shutdown');
