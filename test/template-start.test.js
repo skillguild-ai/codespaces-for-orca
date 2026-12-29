@@ -2018,15 +2018,16 @@ describe('start.sh: an option that failed when the image was built', { concurren
     const place = await makeCodespace(t);
     place.imageHas('failed/desktop', 'E: Unable to fetch some archives\n');
     const note = place.write(path.join(place.state, 'notes/desktop'), 'failed\nthe words of an earlier start\n');
-    // `setsid`, which starts the setup, returns only when that has written its note.
+    // `setsid` runs the setup in the foreground: the start goes on only once the setup has ended. Whether its note
+    // was there by then is marked.
     const real = place.at('said/the real setsid');
     const own = place.at('bin/setsid');
     if (fs.existsSync(own)) fs.renameSync(own, real);
     else fs.symlinkSync('/usr/bin/setsid', real);
     place.write(own, `#!/bin/bash
-"${real}" "$@" || exit
 case "$*" in
-  *setup*) for i in {1..100}; do ! grep -q 'Unable to fetch' '${note}' || { echo held >> ${place.mark('held')}; break; }; ${place.SLEEP} 0.1; done ;;
+  *setup*) shift; "$@"; ! grep -q 'Unable to fetch' '${note}' || echo held >> ${place.mark('held')} ;;
+  *) exec "${real}" "$@" ;;
 esac
 `, { mode: 0o755 });
 

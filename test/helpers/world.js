@@ -257,7 +257,7 @@ export function allBytesIn(folder) {
     .join('\n');
 }
 
-/** Starts helpers/child.js, with `env` added to its environment. It works after `go()`, at the moment given. `said(key)` waits for a line with that key. */
+/** Starts helpers/child.js, with `env` added to its environment. It works after `go()`. `said(key)` waits for a line with that key. */
 export async function startChild(t, job, options, env = {}) {
   const child = spawn(process.execPath, [here('child.js'), job, JSON.stringify(options), String(process.pid)], {
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -289,7 +289,7 @@ export async function startChild(t, job, options, env = {}) {
       return line;
     }, `the child says "${key}"`);
   await said('ready');
-  const go = (moment = 0) => child.stdin.write(`${moment}\n`);
+  const go = () => child.stdin.write('go\n');
   // With LOCK_REFUSED, the path of a lock file, in `env`: whether the child asked for that lock while somebody else had it.
   const lockRefused = () => lines.some((line) => 'lockRefused' in line);
   return { go, letGo: go, kill, lines, said, lockRefused, done: async () => (await said('done')).done };

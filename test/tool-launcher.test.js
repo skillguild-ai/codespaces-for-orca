@@ -252,15 +252,20 @@ test('written by several processes at the same moment: each call succeeds, and t
     dir: path.join(place.dir, `round ${i}`),
     serverOf: (writer) => servers[i % 2 ? 0 : writer],
   }));
+  // Before each round the writers meet: none begins it before all of them came to it.
+  const meeting = await temporaryFolder(t);
   const writers = await Promise.all(servers.map((_, writer) =>
     startChild(t, 'writeLaunchers', {
       calls: rounds.map(({ dir, serverOf }) => ({ dir, program: place.program, server: serverOf(writer) })),
-      pauseMs: 40,
+      meeting,
+      writers: WRITERS,
+      writer,
     })));
-  const moment = Date.now() + 200;
-  for (const { go } of writers) go(moment);
+  for (const { go } of writers) go();
   const answers = await Promise.all(writers.map(({ done }) => done()));
   assert.deepEqual(answers.flat().flatMap(({ error }) => error ?? []), [], 'the calls that failed');
+  const late = answers.flatMap((ofWriter, writer) => ofWriter.flatMap(({ endedBefore }, round) => (endedBefore > 0 ? [{ writer, round, endedBefore }] : [])));
+  assert.deepEqual(late, [], 'the writers that came to a round when another one had ended it already: they did not write at once');
 
   for (const [i, { dir, serverOf }] of rounds.entries()) {
     const file = path.join(dir, 'bin', 'tools.sh');

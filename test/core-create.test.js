@@ -432,8 +432,7 @@ describe('create', { concurrency: 6 }, () => {
 
     for (const plan of plans) {
       const key = `answer to ${plan.id}`;
-      const moment = Date.now() + 50;
-      for (const child of children) child.go(moment);
+      for (const child of children) child.go();
       const answers = (await Promise.all(children.map((child) => child.said(key)))).map((line) => line[key]);
 
       const made = answers.filter((answer) => answer.result?.status === 'made');

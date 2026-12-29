@@ -1242,8 +1242,7 @@ part('two workers at the same time', { concurrency: 6 }, () => {
       await Promise.all([1, 2].map(async () => {
         const own = await situation.make(t);
         const workers = await Promise.all([1, 2].map(() => own.child('round', [])));
-        const moment = Date.now() + 100;
-        for (const worker of workers) worker.go(moment);
+        for (const worker of workers) worker.go();
         for (const { result, error } of await Promise.all(workers.map((worker) => worker.done()))) {
           assert.equal(error, undefined);
           assert.equal(result?.length, 1, `round() gives a list of one, got ${inspect(result)}`);
