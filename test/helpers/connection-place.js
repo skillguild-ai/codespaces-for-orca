@@ -31,6 +31,26 @@ export function folderWithCksum(root, does) {
 /** It gives the sum, and fails all the same. */
 export const CKSUM_FAILS = 'real "$@"\nexit 1';
 
+/** A folder on PATH that logs every command name run from /usr/bin or /bin, then execs the real one. */
+export function folderLoggingCommands(root, logFile) {
+  const folder = fs.mkdtempSync(path.join(root, 'cmds-'));
+  const wrapper = path.join(folder, '.wrapper');
+  fs.writeFileSync(
+    wrapper,
+    `#!/bin/sh\nname=\${0##*/}\nprintf '%s\\n' "$name" >> ${quoted(logFile)}\nif [ -x "/usr/bin/$name" ]; then exec "/usr/bin/$name" "$@"; fi\nexec "/bin/$name" "$@"\n`,
+    { mode: 0o755 },
+  );
+  const linked = new Set(['.wrapper']);
+  for (const from of ['/usr/bin', '/bin']) {
+    for (const name of fs.readdirSync(from)) {
+      if (linked.has(name)) continue;
+      fs.symlinkSync(wrapper, path.join(folder, name));
+      linked.add(name);
+    }
+  }
+  return folder;
+}
+
 const quoted = (word) => `'${word.replaceAll("'", `'\\''`)}'`;
 
 /** Bytes that look like chance, every value among them, the same ones each time. */
@@ -51,17 +71,6 @@ export function assertSameBytes(actual, expected, what) {
   while (i < actual.length && actual[i] === expected[i]) i += 1;
   const near = (bytes) => JSON.stringify(bytes.subarray(Math.max(0, i - 20), i + 40).toString('latin1'));
   assert.fail(`${what}: ${actual.length} bytes instead of ${expected.length}, other from byte ${i} on: ${near(actual)} instead of ${near(expected)}`);
-}
-
-/** Waits for a condition with a limit of its own, where the limit is a part of what is asked. */
-export async function within(ms, condition, what) {
-  const giveUpAt = Date.now() + ms;
-  for (;;) {
-    const value = await condition();
-    if (value) return value;
-    assert.ok(Date.now() < giveUpAt, `not within ${ms / 1000} seconds: ${what}`);
-    await pause(20);
-  }
 }
 
 /** What the real ssh says that holds for a host. `get(setting)` gives all its values. */
@@ -105,11 +114,36 @@ async function leftOf(root, family = new Map(), self = null) {
   );
 }
 
-async function assertNothingLeft(root, family, limit = 3_000) {
-  let left;
-  await within(limit, async () => (left = await leftOf(root, family)).length === 0, 'the end of all processes').catch(() => {
-    assert.fail(`processes are left: ${left.map(({ pid, command }) => `${pid} ${command}`).join(' | ')}`);
-  });
+function makeGhProber(small, callsFrom = 0) {
+  const probed = new Set();
+  return () => {
+    if (!small) return;
+    const calls = small.calls().slice(callsFrom);
+    for (const { pid } of calls) {
+      if (!probed.has(pid)) {
+        probed.add(pid);
+        try {
+          process.kill(pid, 'SIGUSR1');
+        } catch {}
+      }
+    }
+    const watchedPids = new Set(calls.map(({ pid }) => pid));
+    const survived = small.survived().filter(({ pid }) => watchedPids.has(pid));
+    assert.deepEqual(
+      survived.map(({ pid }) => pid),
+      [],
+      `gh process survived after connect.sh ended: ${survived.map(({ pid }) => pid).join(', ')}`,
+    );
+  };
+}
+
+async function assertNothingLeft(root, family = new Map(), small = null, callsFrom = 0) {
+  const probeAndCheck = makeGhProber(small, callsFrom);
+  await until(async () => {
+    probeAndCheck();
+    return (await leftOf(root, family)).length === 0;
+  }, 'the end of all processes');
+  probeAndCheck();
 }
 
 // One look at the processes for all runs of this file together, a few times each second.
@@ -143,9 +177,6 @@ mkfifo ${quoted(at('errors.pipe'))}
   ${leave ? `exec 3<&0; /bin/sh -c 'echo $PPID' > ${quoted(at('starter'))}; script <&3 3<&- &` : `(script); echo $? > ${quoted(at('code.new'))}; mv ${quoted(at('code.new'))} ${quoted(at('code'))}`}
 } | { (as ${quoted(at('writer'))} cat) > ${quoted(at('out'))}; : > ${quoted(at('out.end'))}; }
 `;
-
-/** So long may something that the script left behind live on, or hold its output open. */
-const LEFT_BEHIND = 3_000;
 
 function killNow(pid) {
   try {
@@ -190,6 +221,7 @@ export async function makePlace(t, { odd = '' } = {}) {
       started: () => fs.readFileSync(started, 'utf8').split('\n').filter(Boolean),
       asks: () => calls('api'),
       connections: () => calls('ssh'),
+      survived: () => lines().filter((line) => line.event === 'survived'),
       release: () => fs.writeFileSync(path.join(folder, 'release'), ''),
       says: (bytes) => fs.writeFileSync(path.join(folder, 'says.bin'), bytes),
     };
@@ -267,11 +299,24 @@ export async function makePlace(t, { odd = '' } = {}) {
       const says = place.says(host);
       const [command] = says.get('proxycommand');
       assert.ok(command, `ssh finds a ProxyCommand for ${host}`);
-      const child = spawn('/bin/sh', ['-c', 'cat | /bin/sh -c "$1" | cat', 'sh', `exec ${asSshUsesIt(command, says, host)}`], {
-        env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: root },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
-      });
+      const callsFrom = small.calls().length;
+      const startedFrom = small.started().length;
+      const statusFile = path.join(root, `proxy-status-${cleanups.length}`);
+      const child = spawn(
+        '/bin/sh',
+        [
+          '-c',
+          'cat | { /bin/sh -c "$1"; printf "%s\\n" "$?" > "$2.new"; mv "$2.new" "$2"; } | cat',
+          'sh',
+          `exec ${asSshUsesIt(command, says, host)}`,
+          statusFile,
+        ],
+        {
+          env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: root },
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: true,
+        },
+      );
       let closed = false;
       cleanups.push(async () => {
         if (!closed) killNow(-child.pid);
@@ -279,26 +324,21 @@ export async function makePlace(t, { odd = '' } = {}) {
       });
       const out = [];
       let errors = '';
-      let errorAt = Infinity;
       child.stdout.on('data', (piece) => out.push(piece));
-      child.stderr.on('data', (piece) => {
-        errors += piece;
-        errorAt = Math.min(errorAt, Date.now());
-      });
+      child.stderr.on('data', (piece) => (errors += piece));
       child.once('close', () => (closed = true));
       child.stdin.on('error', () => {});
       child.stdin.write(bytes);
-      await until(() => {
-        const { length } = Buffer.concat(out);
-        // The first `cat` waits for its input, so an end of the command shows only in what it said.
-        const over = closed || Date.now() > errorAt + 5_000;
-        assert.ok(length >= bytes.length || !over, `the command gave ${length} of ${bytes.length} bytes, and said: ${errors}`);
-        return length >= bytes.length;
-      }, 'all bytes to come back');
+      await until(
+        () => Buffer.concat(out).length >= bytes.length || closed || fs.existsSync(statusFile),
+        'all bytes to come back or the proxy command to end',
+      );
       child.stdin.end();
       await until(() => closed, 'the command to end');
-      await assertNothingLeft(root);
-      return Buffer.concat(out);
+      const all = Buffer.concat(out);
+      assert.ok(all.length >= bytes.length, `the command gave ${all.length} of ${bytes.length} bytes, and said: ${errors}`);
+      await assertNothingLeft(root, new Map(), small, callsFrom);
+      return all;
     },
 
     // ---- the script ----
@@ -307,19 +347,58 @@ export async function makePlace(t, { odd = '' } = {}) {
      * Starts bin/connect.sh as ssh does: its standard input and output are pipes. With `leave`,
      * the process that started it ends at once, while the pipes stay open.
      */
-    async start({ env = {}, leave = false, script = SCRIPT } = {}) {
+    async start({
+      env = {},
+      leave = false,
+      script = SCRIPT,
+      clock,
+      tick = false,
+      trace = tick || clock !== undefined,
+      limitSeconds,
+      maxRounds,
+      roundSeconds,
+    } = {}) {
       const folder = path.join(root, `run-${cleanups.length}`);
       fs.mkdirSync(folder);
       const at = (name) => path.join(folder, name);
       const temporary = path.join(root, 'temporary');
       fs.mkdirSync(temporary, { recursive: true });
+      const callsFrom = small.calls().length;
+      const startedFrom = small.started().length;
+      const seamEnv = {};
+      const clockFile = clock !== undefined ? at('clock') : null;
+      let apiPipeFd = null;
+      if (clockFile) {
+        fs.writeFileSync(clockFile, `${clock}\n`);
+        seamEnv.CODESPACES_FOR_ORCA_CLOCK = clockFile;
+        const apiPipe = at('api-tick');
+        execFileSync('mkfifo', ['-m', '600', apiPipe]);
+        apiPipeFd = fs.openSync(apiPipe, fs.constants.O_RDWR);
+        seamEnv.CODESPACES_FOR_ORCA_CONNECT_API_PIPE = apiPipe;
+      }
+      const traceFile = trace ? at('trace') : null;
+      if (traceFile) {
+        fs.writeFileSync(traceFile, '');
+        seamEnv.CODESPACES_FOR_ORCA_CONNECT_TRACE = traceFile;
+      }
+      let tickFd = null;
+      if (tick) {
+        const tickFile = at('tick');
+        execFileSync('mkfifo', ['-m', '600', tickFile]);
+        tickFd = fs.openSync(tickFile, fs.constants.O_RDWR);
+        seamEnv.CODESPACES_FOR_ORCA_CONNECT_TICK = tickFile;
+      }
+      if (limitSeconds !== undefined) seamEnv.CODESPACES_FOR_ORCA_CONNECT_LIMIT_SECONDS = String(limitSeconds);
+      if (maxRounds !== undefined) seamEnv.CODESPACES_FOR_ORCA_CONNECT_MAX_ROUNDS = String(maxRounds);
+      if (roundSeconds !== undefined) seamEnv.CODESPACES_FOR_ORCA_CONNECT_ROUND_SECONDS = String(roundSeconds);
+
       const words = ['/bin/bash', script, place.recordFile, NAME, small.gh, key];
       for (const name of ['out', 'errors']) fs.writeFileSync(at(name), '');
       fs.writeFileSync(at('launch.sh'), launcher(at, words, leave));
       const startedAt = Date.now();
       const child = spawn('/bin/sh', ['./launch.sh'], {
         cwd: folder,
-        env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: temporary, ...env },
+        env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: temporary, ...seamEnv, ...env },
         stdio: ['pipe', 'ignore', 'ignore'],
       });
       child.stdin.on('error', () => {}); // the script may be gone
@@ -333,15 +412,17 @@ export async function makePlace(t, { odd = '' } = {}) {
         return exited;
       };
 
-      // Of one that left something behind, which holds the output open, the output has no end.
-      const timeLeft = () => startedAt + exited.ms + LEFT_BEHIND - Date.now();
       const isReadToTheEnd = () => ['out.end', 'errors.end'].every((name) => fs.existsSync(at(name)));
-      const isSilent = () => Boolean(isOver()) && (isReadToTheEnd() || timeLeft() <= 0);
+      const isSilent = () => Boolean(isOver()) && isReadToTheEnd();
       const length = () => fs.statSync(at('out')).size;
       const said = () => `it said: ${run.errors.trim() || 'nothing'}`;
+      let ticksSent = 0;
+      const probeAndCheckGh = makeGhProber(small, callsFrom);
+      const readTrace = () => (traceFile && fs.existsSync(traceFile) ? fs.readFileSync(traceFile, 'utf8').split('\n').filter(Boolean) : []);
       const run = {
         pid,
         startedAt,
+        isOver,
         get errors() {
           return fs.readFileSync(at('errors'), 'utf8');
         },
@@ -352,6 +433,52 @@ export async function makePlace(t, { odd = '' } = {}) {
         hangUp() {
           killNow(reader);
           killNow(writer);
+        },
+
+        setClock(seconds) {
+          assert.ok(clockFile, 'setClock requires start({ clock })');
+          const next = `${clockFile}.new`;
+          fs.writeFileSync(next, `${seconds}\n`);
+          fs.renameSync(next, clockFile);
+        },
+        trace: readTrace,
+        apiRounds: () => readTrace().filter((line) => line.startsWith('api ')).length,
+        pauses: () => readTrace().filter((line) => line === 'pause').length,
+        async waitForApiRound(n) {
+          await until(() => {
+            if (run.apiRounds() >= n) return true;
+            assert.ok(!isOver(), `the script ended before api round ${n} (saw ${run.apiRounds()}); ${said()}`);
+            return false;
+          }, `api round ${n}`);
+        },
+        async stepApi() {
+          assert.ok(apiPipeFd !== null, 'stepApi requires start({ clock })');
+          const before = run.apiRounds();
+          fs.writeSync(apiPipeFd, '\n');
+          await until(
+            () => run.apiRounds() > before || isOver() || small.started().slice(startedFrom).includes('codespace ssh'),
+            `api round past ${before}`,
+          );
+        },
+        async waitForPause(n) {
+          await until(() => {
+            if (run.pauses() >= n) return true;
+            assert.ok(!isOver(), `the script ended before pause ${n} (saw ${run.pauses()}); ${said()}`);
+            return false;
+          }, `pause ${n}`);
+        },
+        tickPause() {
+          assert.ok(tickFd !== null, 'tickPause requires start({ tick: true })');
+          fs.writeSync(tickFd, '\n');
+          ticksSent += 1;
+        },
+        async stepRounds(n) {
+          const start = Math.max(1, run.pauses());
+          await run.waitForPause(start);
+          for (let i = 1; i <= n; i += 1) {
+            run.tickPause();
+            await run.waitForPause(start + i);
+          }
         },
 
         family: new Map(),
@@ -380,16 +507,38 @@ export async function makePlace(t, { odd = '' } = {}) {
         /** The script ended, and what it said is all there. */
         isSilent,
         /**
-         * The script ends within this time, counted from now: gives { code, ms }, when all that it
-         * said is there. Something left behind that holds the output open does not hold up this:
-         * leavesNothing() finds it.
+         * Waits for the script to end and for all of its output to be read: gives { code, ms }.
          */
-        async ends(ms, what) {
-          await within(ms, isOver, `the end of the script after ${what}`).catch((error) => {
-            error.message += `; ${said()}`;
-            throw error;
-          });
-          await until(isSilent, 'all that the script said');
+        async ends(what, { flushTicks = false, forbidPause = false, forbidConnect = false } = {}) {
+          const checkNoConnect = () => {
+            if (!forbidConnect) return;
+            const started = small.started().slice(startedFrom);
+            assert.ok(
+              !started.includes('codespace ssh'),
+              `the script started a connection instead of ending after ${what}: ${started.join(', ')}`,
+            );
+          };
+          await until(() => {
+            if (forbidPause) {
+              assert.equal(run.pauses(), 0, `the script paused before ending after ${what}`);
+            }
+            checkNoConnect();
+            if (isOver()) return true;
+            if (flushTicks && tickFd !== null) {
+              const seen = run.pauses();
+              while (ticksSent < seen) run.tickPause();
+            }
+            return false;
+          }, () => `the end of the script after ${what}; ${said()}`);
+          if (forbidPause) {
+            assert.equal(run.pauses(), 0, `the script paused before ending after ${what}`);
+          }
+          checkNoConnect();
+          await until(() => {
+            probeAndCheckGh();
+            return isReadToTheEnd();
+          }, 'all that the script said');
+          probeAndCheckGh();
           return exited;
         },
         receives: (expected) =>
@@ -409,8 +558,8 @@ export async function makePlace(t, { odd = '' } = {}) {
         },
         /** No process that came from the script is alive or holds its output, and no temporary file is there. */
         async leavesNothing() {
-          await assertNothingLeft(root, run.family, Math.max(500, timeLeft()));
-          await within(1_000, isReadToTheEnd, 'the end of its output, which something still holds open');
+          await assertNothingLeft(root, run.family, small, callsFrom);
+          assert.ok(isReadToTheEnd(), 'the end of its output, which something still holds open');
           assert.deepEqual(fs.readdirSync(temporary), [], 'no temporary file is left');
         },
       };
@@ -419,6 +568,13 @@ export async function makePlace(t, { odd = '' } = {}) {
         for (const left of await leftOf(root, run.family, pid)) killNow(left.pid);
         child.kill('SIGKILL');
         child.stdin.destroy(); // so that the two `cat` end
+        for (const fd of [tickFd, apiPipeFd]) {
+          if (fd !== null) {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
+        }
       });
       if (leave) {
         const starter = await pidOf('starter');

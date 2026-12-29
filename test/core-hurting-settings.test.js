@@ -8,10 +8,9 @@
 // and so has a click on Start (core-start-with-entry).
 import { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { assertPlan, makeOwn, test, YES } from './helpers/change-place.js';
@@ -169,22 +168,88 @@ async function makeWay(t, options) {
   fs.writeFileSync(gh, `#!/bin/sh\nexec ${[process.execPath, standIn, folder].map((word) => `'${word}'`).join(' ')} "$@"\n`, { mode: 0o755 });
   const copy = path.join(world.recordsDir, 'connect.sh');
   const calls = () => fs.readFileSync(log, 'utf8').split('\n').filter((line) => line.includes('"event":"call"')).length;
+  let nextStepped = 0;
 
   /** A new connection. When it stands, `echoes()` sends something through; else `refusal` is what it said. */
-  async function connect(to = one) {
+  async function connect(to = one, { stepped = false } = {}) {
     const before = calls();
-    const child = spawn('/bin/bash', [copy, to.file, to.name, gh, path.join(world.recordsDir, 'ssh-key')], { stdio: 'pipe' });
+    let tickFd = null;
+    let traceFile = null;
+    let ticksSent = 0;
+    const env = { ...process.env };
+    if (stepped) {
+      nextStepped += 1;
+      const tickFile = path.join(world.root, `connect-tick-${nextStepped}`);
+      traceFile = path.join(world.root, `connect-trace-${nextStepped}`);
+      fs.writeFileSync(traceFile, '');
+      execFileSync('mkfifo', ['-m', '600', tickFile]);
+      tickFd = fs.openSync(tickFile, fs.constants.O_RDWR);
+      env.CODESPACES_FOR_ORCA_CONNECT_ROUND_SECONDS = '3600';
+      env.CODESPACES_FOR_ORCA_CONNECT_TICK = tickFile;
+      env.CODESPACES_FOR_ORCA_CONNECT_TRACE = traceFile;
+    }
+    const child = spawn('/bin/bash', [copy, to.file, to.name, gh, path.join(world.recordsDir, 'ssh-key')], { stdio: 'pipe', env });
     const said = { out: '', errors: '' };
     child.stdout.on('data', (piece) => (said.out += piece));
     child.stderr.on('data', (piece) => (said.errors += piece));
     child.stdin.on('error', () => {});
     let code = null;
     const closed = new Promise((resolve) => child.once('close', (exit) => resolve((code = exit ?? 'ended'))));
-    const end = () => {
-      child.stdin.end();
-      return closed;
+    const pauses = () =>
+      traceFile && fs.existsSync(traceFile)
+        ? fs.readFileSync(traceFile, 'utf8').split('\n').filter((line) => line === 'pause').length
+        : 0;
+    const tickPause = () => {
+      assert.ok(tickFd !== null, 'tickPause requires connect(..., { stepped: true })');
+      fs.writeSync(tickFd, '\n');
+      ticksSent += 1;
     };
-    atEnd(t, end);
+    const waitForPause = (n) =>
+      until(() => {
+        if (pauses() >= n) return true;
+        assert.ok(code === null, `connect.sh ended before pause ${n} (saw ${pauses()}); it said: ${said.errors}`);
+        return false;
+      }, `pause ${n}`);
+    const stepRounds = async (n) => {
+      const start = Math.max(1, pauses());
+      await waitForPause(start);
+      for (let i = 1; i <= n; i += 1) {
+        tickPause();
+        await waitForPause(start + i);
+      }
+    };
+    const closeTick = () => {
+      if (tickFd === null) return;
+      const fd = tickFd;
+      tickFd = null;
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    };
+    const end = async () => {
+      child.stdin.end();
+      if (tickFd !== null) {
+        await until(() => {
+          if (code !== null) return true;
+          const seen = pauses();
+          while (ticksSent < seen) tickPause();
+          return false;
+        }, 'the stepped connection to end');
+      }
+      await closed;
+      closeTick();
+    };
+    atEnd(t, async () => {
+      try {
+        if (code === null) {
+          if (stepped) child.kill('SIGKILL');
+          else await end();
+        }
+        await closed;
+      } finally {
+        closeTick();
+      }
+    });
     async function echoes(word) {
       child.stdin.write(`${word}\n`);
       await until(() => said.out.includes(word) || code !== null, 'the answer over the connection');
@@ -192,7 +257,7 @@ async function makeWay(t, options) {
     }
     child.stdin.write('SSH-2.0-test\r\n');
     await until(() => said.out.includes('SSH-2.0-test') || code !== null, 'a connection or a refusal');
-    return { refusal: code === null ? null : said.errors, code, out: said.out, asked: calls() - before, echoes, end };
+    return { refusal: code === null ? null : said.errors, code, out: said.out, asked: calls() - before, echoes, stepRounds, end };
   }
 
   return Object.assign(place, {
@@ -241,7 +306,7 @@ describe('the connections of Orca: only by settings that were found good since t
     await place.round();
     assert.deepEqual((await place.pass()).told, []);
     const usual = await place.problems();
-    const standing = await place.connect();
+    const standing = await place.connect(one, { stepped: true });
     await standing.echoes('before');
     const looks = world.looks().length;
 
@@ -268,7 +333,7 @@ describe('the connections of Orca: only by settings that were found good since t
     assert.equal(more.length, 1, `one more problem in the panel: ${inspect(more)}`);
     assert.match(more[0], /\bSSH\b/i);
     assert.equal(world.looks().length, looks, 'and the round itself did not connect');
-    await pause(1_500); // some looks of the script go by: the time is what is tested here
+    await standing.stepRounds(3);
     await standing.echoes('after');
 
     config.write(config.good);

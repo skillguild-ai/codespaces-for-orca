@@ -6,19 +6,16 @@ import { describe, it as nodeIt } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
-import { assertSameBytes, CKSUM_FAILS, folderWithCksum, ID, makeCheckedPlace, makePlace, manyBytes, NAME } from './helpers/connection-place.js';
-import { until } from './helpers/world.js';
-
-// A refusal is prompt, an end takes at most about 4 seconds. The rest is for a busy machine.
-const PROMPT = 4_000;
-const END = 8_000;
+import {
+  assertSameBytes, CKSUM_FAILS, folderLoggingCommands, folderWithCksum, ID, makeCheckedPlace, makePlace, manyBytes, NAME,
+} from './helpers/connection-place.js';
+import { isAlive, until } from './helpers/world.js';
 
 const it = nodeIt;
 
 /** Exit code 1, a sentence on standard error, nothing on standard output, nothing left. */
-async function refuses(run, { limit = PROMPT, what = 'its start' } = {}) {
-  const end = await run.ends(limit, what);
+async function refuses(run, { what = 'its start', flushTicks = false, forbidPause = false } = {}) {
+  const end = await run.ends(what, { flushTicks, forbidPause, forbidConnect: true });
   assert.equal(end.code, 1, 'the exit code');
   assert.match(run.errors, /\w+ \w+ \w+/, 'it says why on standard error');
   assert.equal(run.out().toString('latin1'), '', 'nothing on standard output');
@@ -34,8 +31,8 @@ function saysWhatHelps({ errors }) {
 }
 
 /** A connection that stands: bytes went through it, and its processes were seen. */
-async function connected(place) {
-  const run = await place.start();
+async function connected(place, options) {
+  const run = await place.start(options);
   await run.echoes(Buffer.from('SSH-2.0-test\r\n'));
   assert.equal(place.small.connections().length, 1, 'one connection of gh');
   await run.lookedAt(2);
@@ -154,8 +151,8 @@ describe('connect.sh', { concurrency: 12 }, () => {
     it(`the names of the record in the order ${order.join(', ')}: connected, and it stays`, async (t) => {
       const place = await makeCheckedPlace(t);
       place.writeRecord(pretty(Object.fromEntries(order.map((name) => [name, on[name]]))));
-      const run = await connected(place);
-      await pause(2_500); // some looks of the script go by: the time is what is tested here
+      const run = await connected(place, { tick: true, roundSeconds: 3600 });
+      await run.stepRounds(3);
       await run.echoes(Buffer.from('still there'));
     });
   }
@@ -189,32 +186,93 @@ describe('connect.sh', { concurrency: 12 }, () => {
     const place = await makeCheckedPlace(t);
     await place.setPower('on');
     place.small.behave({ state: null, apiExit: 1 });
-    // The best of three, because the computer may be busy.
-    const waits = [];
-    while (waits.length < 3 && !waits.some((ms) => ms < 700)) {
-      const run = await place.start();
-      const { ms } = await refuses(run);
-      waits.push(run.startedAt + ms - place.small.asks().at(-1).at);
-    }
-    assert.ok(Math.min(...waits) < 700, `milliseconds from the call of gh to the end: ${waits}`);
+    const run = await place.start({ clock: 0, limitSeconds: 30, roundSeconds: 3600, tick: true, trace: true });
+    await refuses(run, { what: 'gh failed without a word', forbidPause: true });
+    assert.ok(
+      run.apiRounds() >= 1 && run.apiRounds() <= 2,
+      `ended on gh's own exit without looping or waiting out a round (api rounds: ${run.apiRounds()})`,
+    );
+    assert.equal(run.pauses(), 0, 'never entered pause()');
+    assert.deepEqual(place.small.started(), ['api --hostname'], 'asked once, and no connection');
   });
 
-  // Each sits through the 30 seconds, beside the other tests.
-  for (const [name, api, atLeast] of [
-    ['does not answer', 'hang', 25_000],
-    ['says Available, and gh does not end', 'answer and stay', 0],
+  for (const [name, api, settledRound] of [
+    ['does not answer', 'hang', 2],
+    ['says Available, and gh does not end', 'answer and stay', 3],
   ]) {
     it(`GitHub ${name}: refused after 30 seconds, and the call is ended, though it ignores SIGTERM`, async (t) => {
       const place = await makeCheckedPlace(t);
       await place.setPower('on');
       place.small.behave({ api, ignoresSignals: true });
-      const run = await place.start();
+      const run = await place.start({ clock: 0, roundSeconds: 3600, trace: true });
       await asked(place, run);
-      const { ms } = await refuses(run, { limit: 45_000, what: 'a question without an end' });
-      assert.ok(ms > atLeast, `it gave GitHub its 30 seconds, not ${ms / 1000}`);
+      await run.waitForApiRound(settledRound);
+      run.setClock(29);
+      await run.stepApi();
+      assert.ok(run.apiRounds() >= settledRound + 1, `advanced past round ${settledRound} at 29s (saw ${run.apiRounds()})`);
+      assert.ok(!run.isOver(), 'still waiting at 29 seconds');
+      assert.ok(isAlive(place.small.asks()[0].pid), 'gh is still alive at 29 seconds');
+      run.setClock(30);
+      await run.stepApi();
+      assert.equal(run.apiRounds(), settledRound + 1, 'no round after 30 seconds');
+      await refuses(run, { what: '30 seconds without an answer' });
       assert.deepEqual(place.small.started(), ['api --hostname'], 'asked once, and no connection');
     });
   }
+
+  it('GitHub answers in the last round before 30 seconds: still taken and connected', async (t) => {
+    const place = await makeCheckedPlace(t);
+    await place.setPower('on');
+    place.small.behave({ api: 'hold' });
+    const run = await place.start({ clock: 0, roundSeconds: 3600, trace: true });
+    await asked(place, run);
+    await run.waitForApiRound(2);
+    run.setClock(29);
+    await run.stepApi();
+    assert.ok(run.apiRounds() >= 3, `advanced past round 2 at 29s (saw ${run.apiRounds()})`);
+    assert.ok(!run.isOver(), 'still waiting at 29 seconds');
+    place.small.release();
+    await run.echoes(Buffer.from('through'));
+    assert.deepEqual(place.small.started(), ['api --hostname', 'codespace ssh'], 'asked once, then connected');
+  });
+
+  it('GitHub does not answer and the round cap is reached: refused, and the call is ended', async (t) => {
+    const place = await makeCheckedPlace(t);
+    await place.setPower('on');
+    place.small.behave({ api: 'hang', ignoresSignals: true });
+    const run = await place.start({ clock: 0, limitSeconds: 30, maxRounds: 3, roundSeconds: 3600, trace: true });
+    await asked(place, run);
+    await run.waitForApiRound(2);
+    await run.stepApi();
+    assert.ok(run.apiRounds() >= 3, `reached round 3 before the cap (saw ${run.apiRounds()})`);
+    assert.ok(!run.isOver(), 'still running before the round cap is hit');
+    assert.ok(isAlive(place.small.asks()[0].pid), 'gh is still alive before the round cap');
+    await run.stepApi();
+    assert.equal(run.apiRounds(), 3, 'no round past the cap');
+    await refuses(run, { what: 'the round cap was reached' });
+    assert.deepEqual(place.small.started(), ['api --hostname'], 'asked once, and no connection');
+  });
+
+  it('GitHub does not answer on the real clock: refused after the time limit before the round cap', async (t) => {
+    const place = await makeCheckedPlace(t);
+    await place.setPower('on');
+    place.small.behave({ api: 'hang', ignoresSignals: true });
+    const run = await place.start({ limitSeconds: 2, maxRounds: 6, trace: true });
+    const { ms } = await refuses(run, { what: 'the real-clock limit without an answer' });
+    assert.ok(
+      run.apiRounds() < 6,
+      `stopped by real $SECONDS rather than the round cap (api rounds: ${run.apiRounds()})`,
+    );
+    assert.ok(ms >= 900, `waited on the real clock before refusing (${ms} ms)`);
+    const started = place.small.started();
+    assert.ok(
+      started.length <= 1 && started.every((call) => call === 'api --hostname'),
+      `at most one api call and never a connection: ${JSON.stringify(started)}`,
+    );
+    if (run.apiRounds() >= 2) {
+      assert.deepEqual(started, ['api --hostname'], 'asked once, and no connection');
+    }
+  });
 
   for (const [change, power] of [['is no longer', 'stopping'], ['is still', 'on']]) {
     it(`the word ${change} "on" when GitHub answers: ${power === 'on' ? 'connected' : 'refused'}`, async (t) => {
@@ -321,7 +379,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
       const run = await connected(place);
       const before = run.out();
       await change(place);
-      await run.ends(END, name);
+      await run.ends(name);
       await run.leavesNothing();
       assertSameBytes(run.out().subarray(0, before.length), before, 'standard output');
       // gh may still say something at its end. The script itself says nothing there.
@@ -334,16 +392,16 @@ describe('connect.sh', { concurrency: 12 }, () => {
   it('a record that is written again and stays "on" ends nothing', async (t) => {
     const place = await makeCheckedPlace(t);
     await place.setPower('on');
-    const run = await connected(place);
-    // Two looks of the script and more go by: the time is what is tested here.
-    const until3s = Date.now() + 3_000;
-    for (let i = 0; Date.now() < until3s; i += 1) {
+    const run = await connected(place, { tick: true, roundSeconds: 3600 });
+    await run.waitForPause(1);
+    for (let i = 0; i <= 5; i += 1) {
       await place.setPower('on', { lastSeenOnAt: i });
-      await pause(20);
+      await run.stepRounds(1);
     }
     await run.echoes(Buffer.from('still there'));
     await place.setPower('off');
-    await run.ends(END, 'the word turned to "off"');
+    await run.ends('the word turned to "off"', { flushTicks: true });
+    await run.leavesNothing();
   });
 
   it('ssh closes its side: gh gets the time to finish, and its last bytes arrive', async (t) => {
@@ -351,7 +409,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     await place.setPower('on');
     const run = await connected(place);
     run.closeInput();
-    await run.ends(END, 'the input was closed');
+    await run.ends('the input was closed');
     await run.leavesNothing();
     assert.deepEqual(place.small.lines().slice(-2).map(({ event }) => event), ['input closed', 'finished']);
     assert.equal(run.out().toString('latin1'), 'SSH-2.0-test\r\nlast words');
@@ -368,7 +426,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
         place.small.behave({ connection: 'stays', ignoresSignals });
         const run = await connected(place);
         leave(run);
-        await run.ends(END, `ssh ${how}`);
+        await run.ends(`ssh ${how}`);
         await run.leavesNothing();
       });
     }
@@ -380,7 +438,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     place.small.behave({ connection: 'stays', ignoresSignals: true });
     const run = await connected(place);
     await place.setPower('off');
-    await run.ends(END, 'the word turned to "off"');
+    await run.ends('the word turned to "off"');
     await run.leavesNothing();
   });
 
@@ -391,7 +449,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
       place.small.behave({ connection: 'stays', ignoresSignals: true });
       const run = await connected(place);
       process.kill(run.pid, signal);
-      await run.ends(END, signal);
+      await run.ends(signal);
       await run.leavesNothing();
     });
   }
@@ -404,7 +462,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     await asked(place, run);
     await run.lookedAt(2);
     process.kill(run.pid, 'SIGTERM');
-    await run.ends(END, 'SIGTERM');
+    await run.ends('SIGTERM');
     await run.leavesNothing();
     assert.equal(place.small.calls().length, 1);
     assert.equal(run.out().length, 0);
@@ -418,7 +476,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     place.small.behave({ connection: 'says', sshExit: 1 });
     const run = await place.start();
     await run.receives(bytes.length);
-    await run.ends(END, 'gh ended');
+    await run.ends('gh ended');
     assertSameBytes(run.out(), bytes, 'what gh said');
     await run.leavesNothing();
   });
@@ -427,13 +485,13 @@ describe('connect.sh', { concurrency: 12 }, () => {
     const place = await makeCheckedPlace(t);
     await place.setPower('on');
     place.small.behave({ connection: 'stays', ignoresSignals: true });
-    const run = await place.start({ leave: true });
+    const run = await place.start({ leave: true, tick: true, roundSeconds: 3600 });
     await run.echoes(Buffer.from('one'));
     await run.lookedAt(2);
-    await pause(3_000); // some looks of the script go by: the time is what is tested here
+    await run.stepRounds(3);
     await run.echoes(Buffer.from('two'));
     run.closeInput();
-    await run.ends(END, 'the input was closed');
+    await run.ends('the input was closed', { flushTicks: true });
     await run.leavesNothing();
   });
 
@@ -443,13 +501,17 @@ describe('connect.sh', { concurrency: 12 }, () => {
     const log = path.join(place.root, 'sums');
     fs.writeFileSync(log, '');
     const sums = () => fs.readFileSync(log, 'utf8').length;
-    const run = await place.start({ env: { PATH: `${folderWithCksum(place.root, `printf x >> '${log}'\nreal "$@"`)}:/usr/bin:/bin` } });
+    const run = await place.start({
+      tick: true,
+      roundSeconds: 3600,
+      env: { PATH: `${folderWithCksum(place.root, `printf x >> '${log}'\nreal "$@"`)}:/usr/bin:/bin` },
+    });
     await run.echoes(Buffer.from('here'));
     const before = sums();
     assert.ok(before > 0, 'its start took one');
-    await pause(2_500); // some looks of the script go by, before and after: the time is what is tested here
+    await run.stepRounds(3);
     place.write(`${place.text()}\nHost *\n  RemoteForward 9000 localhost:9000\n`);
-    await pause(2_500);
+    await run.stepRounds(3);
     assert.equal(sums(), before);
     await run.echoes(Buffer.from('still there'));
   });
@@ -457,16 +519,27 @@ describe('connect.sh', { concurrency: 12 }, () => {
   it('a connection that stands starts no process each second', async (t) => {
     const place = await makeCheckedPlace(t);
     await place.setPower('on');
-    const run = await connected(place);
-    await pause(1_000); // what the start itself needs is over
+    const cmdLog = path.join(place.root, 'commands.log');
+    fs.writeFileSync(cmdLog, '');
+    const loggedCommands = () => fs.readFileSync(cmdLog, 'utf8').split('\n').filter(Boolean);
+    const run = await connected(place, {
+      tick: true,
+      roundSeconds: 3600,
+      env: { PATH: folderLoggingCommands(place.root, cmdLog) },
+    });
+    await run.waitForPause(1);
+    const beforeCmds = loggedCommands().length;
+    assert.ok(beforeCmds > 0, 'startup commands were logged');
     await run.lookedAt(1);
     const known = new Set(run.family.keys());
-    await pause(5_000); // some looks of the script go by: the time is what is tested here
+    await run.stepRounds(10);
+    assert.deepEqual(loggedCommands().slice(beforeCmds), [], 'no external command started in 10 watch rounds');
     await run.lookedAt(1);
     const more = [...run.family].filter(([pid]) => !known.has(pid));
-    assert.ok(more.length < 3, `new processes in 5 seconds: ${more.map(([, command]) => command).join(' | ')}`);
+    assert.deepEqual(more, [], `new processes in 10 watch rounds: ${more.map(([, command]) => command).join(' | ')}`);
     await run.echoes(Buffer.from('still there'));
     await place.setPower('off'); // and it did look at the word
-    await run.ends(END, 'the word turned to "off"');
+    await run.ends('the word turned to "off"', { flushTicks: true });
+    await run.leavesNothing();
   });
 });
