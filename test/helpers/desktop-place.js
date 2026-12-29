@@ -2,10 +2,10 @@
 // template-place.js, where these stand in front of the system's. Each writes its start and its words
 // into `said/starts`, and `does(<name>, <sh>)` makes it do something else first.
 //   Xtigervnc       makes the socket that it is told to make and stays. As the real one, it does not
-//                   start beside another one for the same display. SLOW=8 in its environment: it begins
-//                   to count the idle time and to answer 8 seconds after its start.
+//                   start beside another one for the same display. SLOW in its environment: it begins
+//                   to count the idle time and to answer only when the test says so (`serverAnswers`).
 //   xprintidle      milliseconds since the last input that the test made with `inputAt`, or since the
-//                   server started. As jwm, it needs a running server, its display and its -auth file,
+//                   server started. Both go by the clock of the test once it is set (`clockAt`). As jwm, it needs a running server, its display and its -auth file,
 //                   and waits while that one does not answer yet. `does('answer', <sh>)` runs when it
 //                   knows its answer and has not told it.
 //   websockify, jwm   stay
@@ -22,10 +22,10 @@ import { makeTemplatePlace, waitFor } from './template-place.js';
 export const SERVER = 'Xtigervnc';
 export const THREE = [SERVER, 'websockify', 'jwm'];
 const MAC = process.platform !== 'linux';
-const NOW = MAC ? `perl -MTime::HiRes=time -e 'printf "%d", time * 1000'` : 'date +%s%3N';
 
 const SERVER_PROGRAM = `const fs = require('node:fs'), net = require('node:net'), path = require('node:path');
-const [state, began, ...args] = process.argv.slice(2);
+const [state, began, clock, answer, ...args] = process.argv.slice(2);
+const now = () => (fs.existsSync(clock) ? Number(fs.readFileSync(clock, 'utf8')) : Date.now());
 const after = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const counts = (from) => {
   fs.writeFileSync(state + '.new', [process.pid, from, after('-auth')].join(' ') + '\\n');
@@ -34,7 +34,12 @@ const counts = (from) => {
 const ready = () => {
   if (process.env.SLOW) {
     counts(0); // it is there and does not answer
-    return void setTimeout(() => answers(Date.now()), process.env.SLOW * 1000);
+    const waits = setInterval(() => {
+      if (!fs.existsSync(answer)) return;
+      clearInterval(waits);
+      answers(now());
+    }, 50);
+    return;
   }
   answers(began);
 };
@@ -58,7 +63,7 @@ else {
 
 export async function makeDesktopPlace(t) {
   const place = await makeTemplatePlace(t);
-  const { at, program, write, doesFirst } = place;
+  const { at, program, write, doesFirst, NOW_MS: NOW } = place;
   const bin = (name) => at('bin', name);
   const said = (name) => `'${at('said', name)}'`;
   place.imageHas('novnc/vnc.html', '<title>noVNC</title>\n');
@@ -88,7 +93,7 @@ ${doesFirst('server')}
 other=''
 [ ! -e ${said('server')} ] || read -r other rest < ${said('server')}
 if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then echo '(EE) Server is already active for display 1' >&2; exit 1; fi
-exec '${process.execPath}' ${said('server-program.cjs')} ${said('server')} "$began" "$@"`);
+exec '${process.execPath}' ${said('server-program.cjs')} ${said('server')} "$began" ${said('clock')} ${said('server answers')} "$@"`);
   program(bin('websockify'), `${tells('websockify')}\n${doesFirst('websockify')}\n${STAYS}`);
   program(bin('jwm'), `${tells('jwm')}\n${CONNECTS}\n${doesFirst('jwm')}\n${STAYS}`);
   program(bin('xprintidle'), `echo asked >> ${said('asked')}
@@ -187,8 +192,13 @@ for my $file (@files) {
     },
     /** When the server that runs now was started, in milliseconds. */
     began: () => Number(serverNow()[1]),
-    /** Waits until this server has run so long: only then an input differs from its start. */
-    hasRun: (seconds) => waitFor(() => Date.now() - place.began() >= seconds * 1000, `the server to be ${seconds} s old`),
+    /** The clock of the test moves on to the moment when this server has run so long: only then an input differs from its start. */
+    hasRun(seconds) {
+      assert.notEqual(place.clockIs(), null, 'the clock of the test is set');
+      return place.clockAt(Math.max(place.clockIs(), place.began() + seconds * 1000));
+    },
+    /** A server with SLOW begins to count and to answer now. */
+    serverAnswers: () => place.letGo('server answers'),
     /** The last key or mouse movement was at this moment. */
     inputAt: (ms) => write(at('said', 'input'), `${Math.round(ms)}\n`),
     /** The time of change of desktop-input, or null. */
