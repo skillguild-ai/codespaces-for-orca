@@ -43,6 +43,8 @@ async function make(t, says = answer()) {
   const own = {
     world, id, name,
     plan: async () => assertPlan(await world.core().planDelete(name, { connection })),
+    /** A look on the Codespace alone, as the plugin keeps it in the record, with no plan. */
+    look: () => world.core().check(name, { connection }),
     delete: (planId) => world.core().delete({ planId, yes: YES, connection }),
     status: (planId) => JSON.parse(fs.readFileSync(path.join(world.recordsDir, 'plans', `${planId}.json`), 'utf8')).status,
     orders: () => world.orders().length,
@@ -193,6 +195,92 @@ describe('a look that cannot tell what is there', { concurrency: 6 }, () => {
       assert.equal(await own.record(), null, 'its record is cleared up');
     });
   }
+});
+
+// A retry reuses the yes only when the new look is complete: current, and with everything looked at.
+describe('a look that did not see everything', { concurrency: 6 }, () => {
+  const NOT_EVERYTHING = 'It is not known whether everything there is on GitHub, because not everything could be looked at.';
+  /** Its time as the look writes it, without the milliseconds. */
+  const stamp = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  /** The look says this now, with the time of now: as with a git older than 2.43 (core/check.sh), or everything seen. */
+  function says(own, { isWhole }) {
+    const at = stamp(own.world.now());
+    const seen = isWhole
+      ? answer()
+      : { ...answer(), repositories: null, notSeen: [{ what: 'repositories', where: null, reason: 'git-too-old' }] };
+    own.world.lookSays({ ...seen, startedAt: at, endedAt: at });
+  }
+  /** Looked on while it runs, and stopped a minute later, before the plan: the plan goes by that look, as "before". */
+  async function lookedThenStopped(own, isWhole) {
+    says(own, { isWhole });
+    await own.look();
+    own.world.pass(60_000);
+    own.world.turnOff(own.name);
+  }
+
+  for (const isWhole of [false, true]) {
+    const what = isWhole ? 'everything was looked at' : 'not everything could be looked at (git too old)';
+    test(`stopped a minute after a look where ${what}: the first yes to its plan deletes`, async (t) => {
+      const own = await make(t);
+      await lookedThenStopped(own, isWhole);
+      const plan = await own.plan();
+      assert.equal(plan.looked, 'before');
+      assert.equal(plan.text.includes(NOT_EVERYTHING), !isWhole, plan.text);
+      assert.deepEqual(await acts(own.delete(plan.id), 'the first yes'), DELETED(own));
+      assert.equal(own.orders(), 1);
+    });
+  }
+
+  test('the case A of the review: stopped a minute after a look that could not see everything, the first DELETE did not arrive, and two hours later the same yes: no second DELETE, and a new plan', async (t) => {
+    const own = await make(t);
+    await lookedThenStopped(own, false);
+    const plan = await own.begun();
+    assert.equal(plan.looked, 'before');
+    assert.ok(plan.text.includes(NOT_EVERYTHING), plan.text);
+    own.world.pass(2 * HOUR); // still stopped, and the kept look still counts
+    const newPlan = await replaced(own, plan, 1);
+    assert.ok(newPlan.text.includes(NOT_EVERYTHING), newPlan.text);
+  });
+
+  test('the case B of the review: on at the plan and the first yes, with a look that could not see everything, stopped right after the DELETE that did not arrive, and two hours later the same yes: no second DELETE, and a new plan', async (t) => {
+    const own = await make(t);
+    says(own, { isWhole: false });
+    const plan = await own.begun();
+    assert.equal(plan.looked, 'now');
+    assert.ok(plan.text.includes(NOT_EVERYTHING), plan.text);
+    own.world.turnOff(own.name);
+    own.world.pass(2 * HOUR);
+    const newPlan = await replaced(own, plan, 1);
+    assert.ok(newPlan.text.includes(NOT_EVERYTHING), newPlan.text);
+  });
+
+  test('the control: stopped a minute after a look that saw everything, the first DELETE did not arrive, and two hours later the same yes deletes, with a second DELETE', async (t) => {
+    const own = await make(t);
+    await lookedThenStopped(own, true);
+    const plan = await own.begun();
+    assert.equal(plan.looked, 'before');
+    own.world.pass(2 * HOUR);
+    assert.deepEqual(await acts(own.delete(plan.id), 'the same yes with a complete look that still counts'), DELETED(own));
+    assert.equal(own.orders(), 2);
+  });
+
+  test('on, with a look that could not see everything: the first yes deletes; and when its DELETE did not arrive and GitHub has it no longer, the same yes clears up', async (t) => {
+    const first = await make(t);
+    says(first, { isWhole: false });
+    const shown = await first.plan();
+    assert.ok(shown.text.includes(NOT_EVERYTHING), shown.text);
+    assert.deepEqual(await acts(first.delete(shown.id), 'the first yes'), DELETED(first));
+    assert.equal(first.orders(), 1);
+
+    const own = await make(t);
+    says(own, { isWhole: false });
+    const plan = await own.begun();
+    own.world.setCodespace(own.name, { _looksLeft: 0 });
+    own.world.pass(2 * HOUR);
+    assert.deepEqual(await acts(own.delete(plan.id), 'the same yes after GitHub lost it'), DELETED(own));
+    assert.equal(own.orders(), 1, 'no second order');
+    assert.equal(await own.record(), null, 'its record is cleared up');
+  });
 });
 
 describe('an agent at work', { concurrency: 6 }, () => {
