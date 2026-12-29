@@ -87,7 +87,7 @@ read_clock() {
   fi
 }
 
-# Nobody writes into this pipe: reading it with a time limit waits a second without starting a process.
+# Nobody writes into this pipe (only a test's tick): reading it with a time limit waits a second without starting a process.
 if [ -n "${CODESPACES_FOR_ORCA_CONNECT_TICK:-}" ]; then
   exec 5<>"$CODESPACES_FOR_ORCA_CONNECT_TICK" || exit 1
 else
