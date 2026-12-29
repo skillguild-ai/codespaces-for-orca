@@ -44,6 +44,9 @@ export function createCore({
   wait = sleep,
   // The clock by which the locks of the records give up: see takeLock. Only a test gives one.
   lockClock,
+  // The times and the clock of the ways to the desktop: see openForwards. Only a test gives them.
+  forwardTimes,
+  forwardClock,
 } = {}) {
   const gh = openGh(command);
   const orca = openOrca(orcaCommand);
@@ -57,7 +60,7 @@ export function createCore({
   const orders = openStore(join(recordsDir, 'orders'), () => false);
   const connectionTo = (host) => [ssh, host, 'bash', '-ls'];
   const unreadable = openUnreadable(recordsDir);
-  const forwards = openForwards({ dir: recordsDir, ssh });
+  const forwards = openForwards({ dir: recordsDir, ssh, times: forwardTimes, clock: forwardClock });
   const core = { recordsDir, gh, orca, records, unreadable, plans, copies, orders, connection, connectionTo, forwards, now, wait, draft, show, entry, list };
   core.closePorts = (name) => closePorts(core, name);
   core.checkWay = checkWay;

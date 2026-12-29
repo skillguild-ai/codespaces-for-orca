@@ -22,16 +22,24 @@ const PORT_THERE = 6080; // template/desktop.sh
 // The same port again when it is free: Orca lets the person allow an address with its port for good.
 const PORTS_HERE = Array.from({ length: 10 }, (_, i) => 46080 + i);
 const PAGE = '/vnc.html';
-const PAUSE_MS = 250;
-// Orca ends the plugin's process 2 seconds after it told it to end.
-const KILL_AFTER_MS = 1_000;
-// One that sends no whole request in this time is ended. Node looks for such ones only twice a minute otherwise.
-const TIMES = { headersTimeout: 5_000, requestTimeout: 5_000, connectionsCheckingInterval: 1_000 };
+// A test gives other times, and a clock of its own. The last three go to Node's server, which keeps its own time.
+const TIMES = {
+  pauseMs: 250,
+  // Orca ends the plugin's process 2 seconds after it told it to end.
+  killAfterMs: 1_000,
+  // One that sends no whole request in this time is ended. Node looks for such ones only twice a minute otherwise.
+  headersTimeout: 5_000,
+  requestTimeout: 5_000,
+  connectionsCheckingInterval: 1_000,
+};
+const CLOCK = { now: () => Date.now(), setTimeout: (work, ms) => setTimeout(work, ms), clearTimeout: (timer) => clearTimeout(timer) };
 // Of what ssh says. Much more is kept than is told, so that no token is cut before it is taken out.
 const SAID_KEPT = 100_000;
 const SAID_LIMIT = 2_000;
 
-export function openForwards({ dir, ssh }) {
+export function openForwards({ dir, ssh, times, clock: given }) {
+  const clock = given ?? CLOCK;
+  const { pauseMs, killAfterMs, ...serverTimes } = { ...TIMES, ...times };
   const ways = new Map();
   let onEnd = () => {};
 
@@ -82,7 +90,7 @@ export function openForwards({ dir, ssh }) {
     child.stdin.on('error', () => {});
     child.stderr.setEncoding('utf8').on('data', (text) => (said = (said + text).slice(-SAID_KEPT)));
 
-    const server = createServer(TIMES, (request, response) => {
+    const server = createServer(serverTimes, (request, response) => {
       if (!letIn(request)) return void response.writeHead(403, { connection: 'close' }).end();
       // `trailer` announces headers behind the body. `pipe` passes none on, and Node throws for one without chunks.
       const { method, url: path, headers: { cookie, trailer, ...headers } } = request;
@@ -129,7 +137,7 @@ export function openForwards({ dir, ssh }) {
       const own = `127.0.0.1:${here.localPort}`;
       if (wanted !== own || ![undefined, `http://${own}`].includes(origin)) return false;
       if (![undefined, 'same-origin', 'none'].includes(site)) return false;
-      clearTimeout(idle);
+      clock.clearTimeout(idle);
       open.add(here);
       return true;
     }
@@ -141,9 +149,9 @@ export function openForwards({ dir, ssh }) {
       return isShut;
     }
     const wait = () => {
-      clearTimeout(idle);
+      clock.clearTimeout(idle);
       if (open.size > 0 || isEnding) return;
-      idle = setTimeout(end, idleMs);
+      idle = clock.setTimeout(end, idleMs);
       idle.unref();
     };
 
@@ -153,7 +161,7 @@ export function openForwards({ dir, ssh }) {
         isEnding = isEnded = true;
         over();
         if (error) said = error.message;
-        clearTimeout(idle);
+        clock.clearTimeout(idle);
         await shut();
         await rm(socket, { force: true }).catch(() => {});
         resolve();
@@ -166,17 +174,17 @@ export function openForwards({ dir, ssh }) {
     function end() {
       isEnding = true;
       over();
-      clearTimeout(idle);
+      clock.clearTimeout(idle);
       child.stdin.end();
       shut();
-      const timer = setTimeout(() => child.kill('SIGKILL'), KILL_AFTER_MS);
+      const timer = clock.setTimeout(() => child.kill('SIGKILL'), killAfterMs);
       timer.unref();
-      ended.then(() => clearTimeout(timer));
+      ended.then(() => clock.clearTimeout(timer));
       return ended;
     }
 
     async function reach(readyMs, name) {
-      const until = Date.now() + readyMs;
+      const until = clock.now() + readyMs;
       let why = 'It did not answer in time.';
       try {
         for (;;) {
@@ -185,7 +193,7 @@ export function openForwards({ dir, ssh }) {
             why = `The connection ended.${words ? ` ssh said: ${words}` : ''}`;
             break;
           }
-          if (await answers(socket, Math.max(1, until - Date.now()))) {
+          if (await answers(socket, Math.max(1, until - clock.now()), given)) {
             const port = await listen(server);
             if (isEnding) {
               await shut();
@@ -195,8 +203,8 @@ export function openForwards({ dir, ssh }) {
             wait();
             return `http://127.0.0.1:${port}${PAGE}`;
           }
-          if (Date.now() >= until) break;
-          await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, PAUSE_MS))]);
+          if (clock.now() >= until) break;
+          await Promise.race([ended, new Promise((resolve) => clock.setTimeout(resolve, pauseMs))]);
         }
       } catch (error) {
         why = error.message;
@@ -230,17 +238,23 @@ export function openForwards({ dir, ssh }) {
   };
 }
 
-// Whether the page of the desktop comes through the socket.
-function answers(socketPath, timeout) {
+// Whether the page of the desktop comes through the socket. `timeout` is the idle time of its socket, or, with the
+// clock of a test, the time from the start of the question.
+function answers(socketPath, timeout, clock) {
   return new Promise((resolve) => {
-    const request = get({ socketPath, path: PAGE, timeout, headers: { host: '127.0.0.1' }, agent: false }, (response) => {
+    const idle = clock ? {} : { timeout };
+    const request = get({ socketPath, path: PAGE, ...idle, headers: { host: '127.0.0.1' }, agent: false }, (response) => {
       response.resume();
       resolve(response.statusCode === 200);
       request.destroy();
     });
+    const limit = clock?.setTimeout(() => request.destroy(), timeout);
     request.on('timeout', () => request.destroy());
     request.on('error', () => resolve(false));
-    request.on('close', () => resolve(false));
+    request.on('close', () => {
+      clock?.clearTimeout(limit);
+      resolve(false);
+    });
   });
 }
 
