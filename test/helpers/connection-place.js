@@ -296,6 +296,7 @@ export async function makePlace(t, { odd = '' } = {}) {
       const [command] = says.get('proxycommand');
       assert.ok(command, `ssh finds a ProxyCommand for ${host}`);
       const callsFrom = small.calls().length;
+      const startedFrom = small.started().length;
       const statusFile = path.join(root, `proxy-status-${cleanups.length}`);
       const child = spawn(
         '/bin/sh',
@@ -359,6 +360,7 @@ export async function makePlace(t, { odd = '' } = {}) {
       const temporary = path.join(root, 'temporary');
       fs.mkdirSync(temporary, { recursive: true });
       const callsFrom = small.calls().length;
+      const startedFrom = small.started().length;
       const seamEnv = {};
       const clockFile = clock !== undefined ? at('clock') : null;
       let apiPipeFd = null;
@@ -518,11 +520,20 @@ export async function makePlace(t, { odd = '' } = {}) {
         /**
          * Waits for the script to end and for all of its output to be read: gives { code, ms }.
          */
-        async ends(what, { flushTicks = false, forbidPause = false } = {}) {
+        async ends(what, { flushTicks = false, forbidPause = false, forbidConnect = false } = {}) {
+          const checkNoConnect = () => {
+            if (!forbidConnect) return;
+            const started = small.started().slice(startedFrom);
+            assert.ok(
+              !started.includes('codespace ssh'),
+              `the script started a connection instead of ending after ${what}: ${started.join(', ')}`,
+            );
+          };
           await until(() => {
             if (forbidPause) {
               assert.equal(run.pauses(), 0, `the script paused before ending after ${what}`);
             }
+            checkNoConnect();
             if (isOver()) return true;
             if (flushTicks && tickFd !== null) {
               const seen = run.pauses();
@@ -533,6 +544,7 @@ export async function makePlace(t, { odd = '' } = {}) {
           if (forbidPause) {
             assert.equal(run.pauses(), 0, `the script paused before ending after ${what}`);
           }
+          checkNoConnect();
           await until(() => {
             probeAndCheckGh();
             return isReadToTheEnd();

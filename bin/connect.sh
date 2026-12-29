@@ -26,7 +26,7 @@ finish() {
   trap '' HUP INT TERM
   [ -z "$child$relay" ] && return
   kill $child $relay 2>/dev/null
-  alive && pause
+  alive && read -t 1 -r _ <&5
   alive && kill -9 $child $relay 2>/dev/null
 }
 alive() { kill -0 $child 2>/dev/null || kill -0 $relay 2>/dev/null; }
@@ -103,41 +103,43 @@ pause() {
 
 # GitHub's answer counts only when `gh` also ended well, all within 30 seconds. Each round reads one
 # line or waits a second, so that a signal is heard in between.
-exec 6< <(
-  exec 3<&- 4>&- 5<&- 2>/dev/null
-  "$gh" api --hostname github.com "user/codespaces/$name" --jq .state &
-  api_pid=$!
-  echo "process $api_pid"
-  if [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ]; then
-    (while IFS= read -r _; do echo tick; done <>"$CODESPACES_FOR_ORCA_CONNECT_API_PIPE") &
-    ticker=$!
-    wait "$api_pid"
-    rc=$?
-    kill "$ticker" 2>/dev/null
-    wait "$ticker" 2>/dev/null
-    echo "ended $rc"
-  else
-    wait "$api_pid"
-    echo "ended $?"
-  fi
-)
 state= ended=
-for ((round = 0; round < max_rounds; round++)); do
-  read_clock
-  ((now < limit_seconds)) || break
-  [ -z "${CODESPACES_FOR_ORCA_CONNECT_TRACE:-}" ] || echo "api $round" >>"$CODESPACES_FOR_ORCA_CONNECT_TRACE"
-  read -t "$round_seconds" -r line <&6 || continue
-  [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ] && [ "$line" = tick ] && continue
-  case $line in
-    'process '*) child=${line#process } ;;
-    'ended '*) ended=${line#ended } && break ;;
-    *) state=$line ;;
-  esac
-done
-exec 6<&-
-[ -n "$ended" ] || kill -9 $child 2>/dev/null
-[ "$ended" = 0 ] || state=
-child=
+read_clock
+if ((now < limit_seconds)); then
+  exec 6< <(
+    exec 3<&- 4>&- 5<&- 2>/dev/null
+    "$gh" api --hostname github.com "user/codespaces/$name" --jq .state &
+    api_pid=$!
+    echo "process $api_pid"
+    if [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ]; then
+      (while IFS= read -r _; do echo tick; done <>"$CODESPACES_FOR_ORCA_CONNECT_API_PIPE") &
+      ticker=$!
+      wait "$api_pid"
+      rc=$?
+      kill "$ticker" 2>/dev/null
+      wait "$ticker" 2>/dev/null
+      echo "ended $rc"
+    else
+      wait "$api_pid"
+      echo "ended $?"
+    fi
+  )
+  for ((round = 0; round < max_rounds; round++)); do
+    [ -z "$child" ] || { read_clock; ((now < limit_seconds)) || break; }
+    [ -z "${CODESPACES_FOR_ORCA_CONNECT_TRACE:-}" ] || echo "api $round" >>"$CODESPACES_FOR_ORCA_CONNECT_TRACE"
+    read -t "$round_seconds" -r line <&6 || continue
+    [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ] && [ "$line" = tick ] && continue
+    case $line in
+      'process '*) child=${line#process } ;;
+      'ended '*) ended=${line#ended } && break ;;
+      *) state=$line ;;
+    esac
+  done
+  exec 6<&-
+  [ -n "$ended" ] || [ -z "$child" ] || kill -9 $child 2>/dev/null
+  [ "$ended" = 0 ] || state=
+  child=
+fi
 [ "$state" = Available ] || refuse "GitHub says about the Codespace $name: ${state:-no answer}. Not starting it."
 may_connect
 
