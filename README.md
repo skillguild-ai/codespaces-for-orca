@@ -102,7 +102,7 @@ With more than one Codespace, say which one. Its name is in the panel.
 
 **A bot that lives there.** Usually your bot stays on your Mac and sends work to the Codespace. While your Mac sleeps, that bot sleeps too, and gives no new work. When work with many steps must go on without your Mac, let a bot live there. Say: "Make a Codespace for octo-person/hello where bots live." When it is connected, make a bot as in step 2, and choose the Codespace in the field **Host**. A bot on your Mac still starts and stops it.
 
-**After an update of the plugin**, a chat that was open before goes on with the old tools, and can show an old price. Start a new chat with your bot, or close the old chat and open it again.
+**After an update of the plugin**, a chat whose tools started before the update goes on with the old version's tools until it starts them again, and can show an old price. A chat that starts its tools after the update gets the new version. So start a new chat with your bot, or close the old chat and open it again.
 
 ## When it is on, and when it stops
 
@@ -178,7 +178,7 @@ Whatever you set, GitHub stops a Codespace after 12 hours.
 
 These are built, but nobody has tried them yet the way this page says it:
 
-- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made a Codespace with 2 cores after a yes to each, said it was ready after one click on **Connect**, and showed the plan of the deletion and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try. On 2026-12-28 a new Codespace went in one go from the plan to a worker that reported back, with OpenCode and its free online model and no sign-in; its deletion is still to come. In another try, Orca connected again by itself within about 30 seconds after the plugin started a stopped Codespace, without a click
+- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made a Codespace with 2 cores after a yes to each, said it was ready after one click on **Connect**, and showed the plan of the deletion and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try. On 2026-12-28 a new Codespace went in one go from the plan to a worker that reported back, with OpenCode and its free online model and no sign-in. On 2026-12-29 it was deleted after the plan and a yes, and then the plugin, GitHub and Orca's list of hosts had no Codespace left. In another try, Orca connected again by itself within about 30 seconds after the plugin started a stopped Codespace, without a click
 - step 1 in **Settings**, updating the plugin there, and removing it. It was put in with `orca plugin install`, the way for the terminal
 - closing a chat and opening it again after an update
 - the buttons **Give the tools** and **Take them back** in the panel. The tools were given with a command
