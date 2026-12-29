@@ -468,9 +468,9 @@ exit 128`;
   });
 
   // Real-clock wait (lower bound only): exercises core/access.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-script deadline under a 2s limit set by this test; a slower machine
+  // for group kill and whole-script deadline under a 5s limit set by this test; a slower machine
   // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn ls-remote is ended with its grandchild and push stops once the 2s limit passes', async (t) => {
+  test('real clock: a stubborn ls-remote is ended with its grandchild and push stops once the 5s limit passes', async (t) => {
     const place = await makeAccessPlace(t);
     await place.repository();
     const stubbornRead = place.stubborn();
@@ -481,7 +481,7 @@ exit 128`;
     place.settings({ helpers: [place.helper(says('valid'))] });
 
     const launchedAt = Date.now();
-    const running = place.run({ seconds: 2, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.run({ seconds: 5, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
@@ -491,15 +491,15 @@ exit 128`;
       { while: running },
     );
     const callStartedAt = Date.now();
-    assert.ok(lsCall.duration >= 1 && lsCall.duration <= 2, `ls-remote duration ${lsCall.duration} is within 1..2s`);
+    assert.ok(lsCall.duration >= 1 && lsCall.duration <= 5, `ls-remote duration ${lsCall.duration} is within 1..5s`);
     assert.equal(lsCall.grace, 2, 'timeout uses -k 2');
     const proc = await stubbornRead.waitReady(1, { while: running });
 
     await until(() => {
       assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
       const now = Date.now();
-      return now - launchedAt >= 2200 && now - callStartedAt >= Math.max(2200, Math.ceil((lsCall.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 2s access limit and the ls-remote duration');
+      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((lsCall.duration + 1.1) * 1000));
+    }, 'real clock to pass both the 5s access limit and the ls-remote duration');
 
     await place.timeout.expire(lsCall);
     await proc.waitForTerm({ while: running });

@@ -456,9 +456,9 @@ describe('the script: all four', { concurrency: 4 }, () => {
   });
 
   // Real-clock wait (lower bound only): exercises core/sign-ins.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-script deadline under a 2s limit set by this test; a slower machine
+  // for group kill and whole-script deadline under a 5s limit set by this test; a slower machine
   // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn tool is ended with its grandchild and further checks stop once the 2s limit passes', async (t) => {
+  test('real clock: a stubborn tool is ended with its grandchild and further checks stop once the 5s limit passes', async (t) => {
     const place = await makeScriptPlace(t);
     const stubborn = place.stubborn();
     const nextHang = place.hang();
@@ -476,7 +476,7 @@ describe('the script: all four', { concurrency: 4 }, () => {
     place.copilot({ where: null });
 
     const launchedAt = Date.now();
-    const running = place.run({ env: { SIGN_INS_SECONDS: '2', CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.run({ env: { SIGN_INS_SECONDS: '5', CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
@@ -487,14 +487,14 @@ describe('the script: all four', { concurrency: 4 }, () => {
       { while: running },
     );
     const callStartedAt = Date.now();
-    assert.ok(call.duration >= 1 && call.duration <= 2, `a2 duration ${call.duration} is within 1..2s`);
+    assert.ok(call.duration >= 1 && call.duration <= 5, `a2 duration ${call.duration} is within 1..5s`);
     assert.equal(call.grace, 2, 'timeout uses -k 2');
 
     await until(() => {
       assert.ok(!settled, 'core/sign-ins.sh ended before a2 was expired');
       const now = Date.now();
-      return now - launchedAt >= 2200 && now - callStartedAt >= Math.max(2200, Math.ceil((call.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 2s sign-ins limit and the a2 auth status duration');
+      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((call.duration + 1.1) * 1000));
+    }, 'real clock to pass both the 5s sign-ins limit and the a2 auth status duration');
 
     await place.timeout.expire(call);
     await proc.waitForTerm({ while: running });

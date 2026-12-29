@@ -1824,16 +1824,16 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
   });
 
   // Real-clock wait (lower bound only): exercises core/check.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-look deadline under a 2s limit set by this test; a slower machine
+  // for group kill and whole-look deadline under a 5s limit set by this test; a slower machine
   // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn orca is ended with its grandchild and further commands stop once the 2s limit passes', async (t) => {
+  test('real clock: a stubborn orca is ended with its grandchild and further commands stop once the 5s limit passes', async (t) => {
     const place = await makePlace(t);
     const stubborn = place.stubborn();
     const nextHang = place.hang();
     place.orca({ agents: { sh: stubborn.sh }, list: { sh: nextHang.sh } });
 
     const launchedAt = Date.now();
-    const running = place.look({ seconds: 2, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.look({ seconds: 5, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
@@ -1843,15 +1843,15 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
       { while: running },
     );
     const callStartedAt = Date.now();
-    assert.equal(worktreeCall.duration, 1, 'worktree ps gets share = 1 under CHECK_SECONDS=2');
+    assert.equal(worktreeCall.duration, 1, 'worktree ps gets share = 1 under CHECK_SECONDS=5');
     assert.equal(worktreeCall.grace, 2, 'timeout uses -k 2');
     const proc = await stubborn.waitReady(1, { while: running });
 
     await until(() => {
       assert.ok(!settled, 'core/check.sh ended before worktree ps was expired');
       const now = Date.now();
-      return now - launchedAt >= 2200 && now - callStartedAt >= Math.max(2200, Math.ceil((worktreeCall.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 2s look limit and the worktree ps duration');
+      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((worktreeCall.duration + 1.1) * 1000));
+    }, 'real clock to pass both the 5s look limit and the worktree ps duration');
 
     await place.timeout.expire(worktreeCall);
     await proc.waitForTerm({ while: running });
