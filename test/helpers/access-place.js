@@ -73,6 +73,11 @@ exec ${quoted(real)} "$@"
       '[credential]', '\thelper =',
       `[url "${forReading}"]`, '\tinsteadOf = https://github.com/',
       ...(forPushing ? [`[url "${forPushing}"]`, '\tpushInsteadOf = https://github.com/'] : []),
+      // As in check-place.js: no detached clean-up of git after a push into "GitHub" outlives the step. Here,
+      // not in the person's ~/.gitconfig, which the tests write as the person has it.
+      '[maintenance]', '\tauto = false',
+      '[gc]', '\tauto = 0',
+      '[receive]', '\tautoGc = false',
       '',
     ].join('\n'));
   }

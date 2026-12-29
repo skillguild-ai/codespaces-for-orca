@@ -33,6 +33,11 @@ export async function makePlace(t) {
     '[commit]', '\tgpgSign = false',
     '[protocol "file"]', '\tallow = always',
     `[url "${github}/"]`, '\tinsteadOf = https://github.com/',
+    // No clean-up of git's own after a push, a commit or a fetch: it runs detached (git 2.56.1 on CI),
+    // outlives the step of the test, and makes and removes files (objects/maintenance.lock) meanwhile.
+    '[maintenance]', '\tauto = false',
+    '[gc]', '\tauto = 0',
+    '[receive]', '\tautoGc = false',
     '',
   ].join('\n'));
 
