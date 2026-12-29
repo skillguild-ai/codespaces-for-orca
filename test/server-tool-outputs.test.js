@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { startPanel } from '../core/panel.js';
 import { MARK, markFor, templateFiles } from '../core/template.js';
+import { runningFrom } from './helpers/children.js';
 import { makeNoticePlace } from './helpers/notice-place.js';
 import {
   HOST, lineWith, lookAnswer, makeServerPlace, PERSONS_CONFIG, planIn, refuses, REPOSITORY,
@@ -718,7 +718,8 @@ describe('a GitHub token in a malformed or wrong call', { concurrency: 2 }, () =
     assert.equal(plainBad.error?.code, -32602);
     assert.deepEqual(linksIn(plainBad.error.message), [], 'no revocation advice when no token was sent: no link at all');
 
-    await pause(200);
+    // Each answer comes after the work of its call. A stand-in that was started and has not written itself down yet still runs.
+    assert.deepEqual(await runningFrom(path.join(server.home, '..', 'bin')), [], 'no stand-in of gh or orca runs');
     assert.deepEqual(server.called(), [], 'neither gh nor orca ran');
   });
 });

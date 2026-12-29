@@ -8,10 +8,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { writeLauncher } from '../core/tool-launcher.js';
-import { makeServerPlace, planIn, REPOSITORY, tells, WORDS } from './helpers/server-place.js';
+import { makeServerPlace, patiently, planIn, REPOSITORY, tells, WORDS } from './helpers/server-place.js';
 import { assertNothingOf, atEnd, madeUpToken, RANGER, temporaryFolder, TOKEN_KINDS, until } from './helpers/world.js';
 
 const SERVER = fileURLToPath(new URL('../bin/server.js', import.meta.url));
@@ -180,13 +179,17 @@ test('a notification gets no answer, and up to the first call of a tool neither 
   server.send({ jsonrpc: '2.0', method: 'notifications/of-a-kind-that-nobody-knows', params: { requestId: 1 } });
   await server.isWell();
   await server.ask(request(2, 'tools/list'));
-  await pause(300); // a program that was started has the time to write itself down
+  // The server ends only once all that it began has ended: a program that it started has written itself down by then.
+  assert.deepEqual(await server.ends(), { code: 0, signal: null });
+  assert.deepEqual(server.answers().map(({ id }) => id), [1, 'well?', 2], 'no answer to a notification');
   assert.deepEqual(server.called(), []);
 
   // The other side: a look, also with no word about its arguments, does ask `gh`. It fails here.
-  const { result } = await server.ask(request(3, 'tools/call', { name: 'codespaces_look' }));
+  const other = await startServer(t);
+  await other.ask(initialize(1, VERSIONS[0]));
+  const { result } = await other.ask(request(3, 'tools/call', { name: 'codespaces_look' }));
   assert.equal(result?.isError, true);
-  assert.ok(server.called().some((line) => line.startsWith('gh ')), `called: ${server.called()}`);
+  assert.ok(other.called().some((line) => line.startsWith('gh ')), `called: ${other.called()}`);
 });
 
 test('what is no good request gets its error, and the next one is answered', async (t) => {
@@ -261,7 +264,8 @@ test('arguments: a wrong one gives -32602 with its name and never its value, and
     assert.equal(answer.error?.code, -32602, `arguments that are no object gave ${JSON.stringify(answer)}`);
     assert.ok(!JSON.stringify(answer).includes(SECRET), 'the value is in the answer');
   }
-  await pause(300); // a program that was started has the time to write itself down
+  // The server ends only once all that it began has ended: a program that it started has written itself down by then.
+  assert.deepEqual(await server.ends(), { code: 0, signal: null });
   assert.deepEqual(server.called(), []);
   assert.ok(!server.errors().includes(SECRET), 'the value is on standard error');
 });
@@ -306,8 +310,10 @@ test('several at once: each request gets one answer with its own id, however its
   ];
   const bytes = Buffer.from(sent.map(([message]) => `${JSON.stringify(message)}\n`).join(''));
   const cut = bytes.indexOf('漢') + 1; // in the middle of a line and of a character
+  const whole = bytes.subarray(0, cut).toString('latin1').split('\n').length - 1;
   server.write(bytes.subarray(0, cut));
-  await pause(200);
+  // The server has read the first part once it has answered each whole request in it. The one that is cut waits for the rest.
+  assert.equal((await server.untilAnswers(whole)).length, whole, 'an answer to each whole request before the cut, and none to the one that is cut');
   server.write(bytes.subarray(cut));
 
   await server.untilAnswers(sent.length);
@@ -369,8 +375,11 @@ test('nobody reads the answers any more during a creation: the work goes to its 
 
   child.stdout.destroy();
   await once(child.stdout, 'close');
+  const asked = world.journal().length;
   send(request(2, 'ping')); // its answer finds nobody, while the creation is still held
-  await pause(500);
+  // The server reads its lines in order: once the look after the ping has asked gh, the ping was taken in. Its answer finds nobody too.
+  send(call(3, 'codespaces_look', {}));
+  await patiently(() => end || world.journal().slice(asked).some(({ path: where }) => where === 'user/codespaces'), 'the look after the ping to ask gh for the list');
   child.stdin.end();
   world.release('create');
   await place.flyUntil(() => end, 'the end of the server');

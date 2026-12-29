@@ -15,8 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { trackChildren } from './helpers/children.js';
-import { programRuns, realPause, stopTimers, untilAtRest } from './helpers/clock.js';
+import { programRuns, realPause, settle, stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
 import { addRepository, LISTS, makeNoticePlace } from './helpers/notice-place.js';
+import { isQuiet, QUIET_TURNS, untilQuiet } from './helpers/quiet.js';
 import { note, runToEnd } from './helpers/waiting.js';
 import { assertAnswers, BAD, lockFolder, makeOrca, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram } from './helpers/tool-programs.js';
 import { atEnd, lockRefused, RANGER, temporaryFolder, until } from './helpers/world.js';
@@ -48,8 +49,9 @@ const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
  * One start of Orca on `platform`, with what the plugin stored before.
- * `answers` replaces the answer of a method, by name. `before(shown)` runs while `activate` still waits,
- * `meanwhile(shown)` after it, before the worker is told to stop. `log` gets what the worker logs.
+ * `answers` replaces the answer of a method, by name. `before(shown, isBack)` runs while `activate` still waits
+ * (`isBack()` says whether it came back), `meanwhile(shown)` after it, before the worker is told to stop. `log` gets
+ * what the worker logs.
  * Returns what the person got to see, and what is stored at the moment `activate` resolves:
  * the next start gets only that, as after a real restart.
  */
@@ -98,10 +100,11 @@ async function start({ platform, stored = {}, answers = {}, before = () => {}, m
   const children = trackChildren();
   try {
     let rejectedWith = null;
+    let isBack = false;
     const starting = (async () => activate(orca))().catch((error) => {
       rejectedWith = error;
-    });
-    await before(shown);
+    }).finally(() => (isBack = true));
+    await before(shown, () => isBack);
     await starting;
     const result = {
       rejectedWith,
@@ -264,16 +267,22 @@ async function makeHome(t) {
 }
 
 /**
- * Waits for a condition while the timers stand still. Their time goes on by itself, slower than the real
- * one: something may wait for a lock, and no program may reach its time limit sooner than it really would.
- * With no deadline: see helpers/waiting.js.
+ * Waits for a condition while the timers stand still. Their time goes on only when the work waits for nothing but a
+ * timer (it is quiet, see helpers/quiet.js): then one that waits for a lock tries again, and no program reaches its time limit,
+ * because none runs but those that the test holds. Real time moves nothing. With no deadline: see helpers/waiting.js.
  */
-async function untilStill(clock, condition, what) {
+async function untilStill(clock, condition, what, held = () => 0) {
   const done = note(what);
   try {
-    while (!(await condition())) {
-      await realPause(20);
-      clock.tick(5);
+    for (let quiet = 0; !(await condition()); ) {
+      await nextTurn();
+      quiet = isQuiet(held()) ? quiet + 1 : 0;
+      if (quiet === 0) {
+        await realPause(5); // the end of what is under way; it decides nothing
+      } else if (quiet === QUIET_TURNS) {
+        clock.tick(5);
+        quiet = 0;
+      }
     }
   } finally {
     done();
@@ -288,7 +297,7 @@ async function untilStill(clock, condition, what) {
 async function nextPass(clock, ms, isHeld = () => false) {
   const before = clock.timesSet(15_000);
   clock.tick(ms);
-  await untilStill(clock, () => clock.timesSet(15_000) - before >= (isHeld() ? 1 : 2), 'the end of the pass');
+  await untilStill(clock, () => clock.timesSet(15_000) - before >= (isHeld() ? 1 : 2), 'the end of the pass', () => (isHeld() ? 1 : 0));
 }
 const portsWereSeen = ({ world }) => world.calls().some(({ kind }) => kind === 'ports');
 
@@ -304,7 +313,7 @@ for (const [name, options] of [
       ...options,
       async meanwhile(shown) {
         clock.tick(14_999);
-        await realPause(500); // a look would start real programs, and that takes a while
+        await untilQuiet('the end of what the tick began'); // a look that it began has started its programs, and they wrote themselves down
         assert.deepEqual([place.asked(), shown], [[], []], 'nothing before the time');
         await nextPass(clock, 1);
         assert.deepEqual([portsWereSeen(place), shown], [true, []]);
@@ -323,7 +332,7 @@ test('watch: deactivate stops it, also twice, and activate can start it again', 
     worker.deactivate();
     worker.deactivate();
     clock.tick(60_000);
-    await realPause(500);
+    await untilQuiet('the end of what the tick began');
     assert.deepEqual([place.asked(), shown], [[], []]);
   };
   await start({ platform: 'darwin', meanwhile: stopped });
@@ -424,7 +433,8 @@ test('news, from end to end: the watch finds a connection, and its bot gets one 
       if (!isHeld()) await nextPass(clock, 15_000, isHeld); // the news can have looked just before that
       assert.equal(letters().length, 1, 'the letter is on its way');
       await nextPass(clock, 15_000, isHeld);
-      await realPause(500); // a second letter would have gone out by now
+      // A second pass would have written its letter down by the time all else is quiet, also when it is held too.
+      await untilQuiet('the end of what the tick began', { held: () => 1, unless: () => letters().length > 1 });
       assert.equal(letters().length, 1, 'no second pass while the first one is at work');
 
       const before = clock.timesSet(15_000);
@@ -486,10 +496,11 @@ test('round: a stop that was cut off is ended by the worker after a minute, and 
   const place = await makeUnfinishedStop(t);
   const { world, one } = place;
   const clock = stopTimers(t);
+  const begun = Date.now();
   const { unhandled } = await startStill(clock, {
     async meanwhile() {
       clock.tick(59_999);
-      await realPause(500);
+      await untilQuiet('the end of what the tick began');
       assert.deepEqual([world.calls(), (await place.record(one)).power], [[], 'stopping'], 'nothing before the time');
       clock.tick(1);
       await untilStill(clock, () => world.stops().length > 0, 'the stop to go out');
@@ -505,7 +516,8 @@ test('round: a stop that was cut off is ended by the worker after a minute, and 
   assert.deepEqual([world.stops().length, world.starts().length, world.onGitHub()[0].state], [1, 0, 'Shutdown']);
   const { order, reason, stoppedAt, kept } = await place.record(one);
   assert.deepEqual([order, reason.code, kept], [undefined, 'asked', ['as it is']]);
-  assert.ok(Math.abs(Date.now() - Date.parse(stoppedAt)) < 60_000, stoppedAt);
+  const ended = Date.now();
+  assert.ok(begun <= Date.parse(stoppedAt) && Date.parse(stoppedAt) <= ended, `${stoppedAt} lies in the test, from ${new Date(begun).toISOString()} to ${new Date(ended).toISOString()}`);
 });
 
 test('round: one that fails is logged, and ends neither the worker nor the rounds after it', async (t) => {
@@ -543,7 +555,7 @@ test('round: deactivate ends it, twice and also in the middle of one, and activa
     worker.deactivate();
     worker.deactivate();
     clock.tick(120_000);
-    await realPause(500);
+    await untilQuiet('the end of what the tick began', { unless: () => place.rounds() > count });
     assert.equal(place.rounds(), count, 'no new round');
   };
   await start({ platform: 'darwin', meanwhile: () => noMore(0) }); // the timers go on standing still
@@ -552,7 +564,8 @@ test('round: deactivate ends it, twice and also in the middle of one, and activa
   await startStill(clock, {
     async meanwhile() {
       clock.tick(59_999);
-      await realPause(300);
+      // A round that came now would be held at its first call, after it was written down.
+      await untilQuiet('the end of what the tick began', { unless: () => place.rounds() > 0 });
       assert.equal(place.rounds(), 0, 'a minute from the second start, and not from the first');
       clock.tick(1);
       await untilStill(clock, () => existsSync(join(world.childOptions.github, 'reached-call')), 'the round after the second start');
@@ -764,17 +777,28 @@ test('launcher: in Bun, activate comes back in time although three programs hang
   const hanging = folders.map((each) => writeHanging(t, join(each, 'node')));
   onlyThere(t, { PATH: folders });
   pretendBun(t);
-  const began = performance.now();
-  let took;
+  const clock = stopTimers(t);
   const { rejectedWith, unhandled } = await start({
     platform: 'darwin',
+    // Orca gives a worker 10 seconds for it. The worker comes back after 5 seconds of its timers, and not sooner:
+    // each program that hangs costs 5 seconds of them too, so a worker that waited for the search would need 15.
+    async before(shown, isBack) {
+      await untilInRealTime(() => hanging[0].alive().length > 0, 'the search to start the first program');
+      clock.tick(4_999);
+      await settle();
+      assert.equal(isBack(), false, 'activate is still under way after 4999 ms');
+      clock.tick(1);
+      await settle();
+      assert.equal(isBack(), true, 'activate came back after 5 seconds, while the search goes on');
+      assert.deepEqual(hanging[2].started(), [], 'the third program was not tried yet');
+    },
     async meanwhile() {
-      took = performance.now() - began;
-      await until(() => hanging[0].started().length > 0, 'the search to begin');
+      for (const next of hanging.slice(1)) {
+        await untilInRealTime(() => next.alive().length > 0, 'the search to start the next program');
+        clock.tick(5_000);
+      }
     },
   });
-  // Orca gives a worker 10 seconds for it.
-  assert.ok(took < 8_000, `activate took ${Math.round(took)} ms`);
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
   await until(() => hanging.every(({ alive }) => alive().length === 0), 'the end of the programs that hang');
 });

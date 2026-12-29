@@ -4,6 +4,7 @@
 // so that is where it looks. spawnSync and execFileSync do not, and are not seen.
 import { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { runToEnd } from './waiting.js';
 
 /**
  * From now on, notes each child process that this process starts and that gets a pid. Gives
@@ -46,4 +47,15 @@ export function trackChildren(t) {
   };
   t?.after(() => tracker.stop());
   return tracker;
+}
+
+/**
+ * The processes that run now with `folder` in their command line, of any parent: such as stand-ins of `gh` and `orca`
+ * from there, which a test started and which may not have written themselves down yet. Gives their pids.
+ */
+export async function runningFrom(folder) {
+  const { status, stdout, stderr } = await runToEnd('/usr/bin/pgrep', ['-f', folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')]);
+  if (status === 1) return []; // none
+  if (status !== 0) throw new Error(`pgrep failed (${status}): ${stderr}`);
+  return stdout.trim().split('\n').map(Number);
 }
