@@ -436,7 +436,7 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
     const moment = place.began() + 5000;
 
     place.inputAt(moment);
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
+    await place.looks(3);
     assert.equal(place.seenInput(), moment, 'at the first look');
 
     await place.looks(10);
@@ -448,9 +448,10 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
     clockSet(place);
     place.desktop();
     await place.up();
-    place.inputAt(place.hasRun(5));
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
-    const first = place.seenInput();
+    const first = place.hasRun(5);
+    place.inputAt(first);
+    await place.looks(3);
+    assert.equal(place.seenInput(), first, 'the first input');
 
     // Some time without an input.
     const moment = place.clockAt(first + 6000);

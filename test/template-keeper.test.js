@@ -187,11 +187,32 @@ describe('keeper.sh: when it calls', { concurrency: 5 }, () => {
     place.keeper();
     await waitFor(() => place.log().length > 1, 'the keeper to run');
     const until = now + 60;
+    const counts = `call ok; agents: none; stay on until ${utc(until)}`;
     place.stayOn(until, { writtenAt: now });
-    await says(place, `call ok; agents: none; stay on until ${utc(until)}`, 'the time counts');
+    await says(place, counts, 'the time counts');
 
+    // From now on the keeper waits between two rounds until the test lets it go, and the clock moves meanwhile.
+    let pause = place.holdSleeps('60');
+    let seen = 0;
+    const between = async () => {
+      await waitFor(() => pause.held().length > seen, 'the keeper to wait between two rounds');
+      seen = pause.held().length;
+      return [place.log().length, place.calls.length];
+    };
+    let [lines, calls] = await between();
+    /** The clock goes to this moment while the keeper waits. Gives the first line after it, and the calls of that round. */
+    const goOnAt = async (seconds) => {
+      const before = [lines, calls];
+      place.clockAt(seconds * 1000);
+      pause.letGo();
+      pause = place.holdSleeps('60');
+      [lines, calls] = await between();
+      return [place.log()[before[0]]?.slice(21), calls - before[1]];
+    };
+    assert.equal((await goOnAt(until - 1))[0], counts, 'the next round, one second before the end');
     // It counts only while it is later than now.
-    place.clockAt(until * 1000);
+    assert.deepEqual(await goOnAt(until), ['nobody at work; agents: none', 0], 'the next round, at the end: no call');
+    pause.letGo();
     await saysWithoutCall(place, 'nobody at work; agents: none', 'the time is over');
   });
 
