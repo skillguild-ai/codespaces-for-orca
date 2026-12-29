@@ -308,6 +308,7 @@ describe('the question before a deletion', { concurrency: 8 }, () => {
     child.go();
     await own.world.reached('DELETE', child.done().catch(() => {}));
     await child.kill();
+    own.isGone(); // GitHub has it no longer: asking again gives the begun plan, with the time of its yes
     const again = await own.plan();
     assert.equal(again.begun, true);
     says(again, '2026-12-22 18:08 UTC');
