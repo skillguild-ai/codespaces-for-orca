@@ -1,10 +1,14 @@
 # Change log
 
-## Unreleased
+## 0.1.2 (2026-12-29)
 
 - A plan of a new Codespace, a deletion, the template's copy or a new size holds for 24 hours, not 15 minutes. It is still used once, and at the yes the plugin still looks again and does nothing when something changed.
 - A deletion that was begun but not confirmed looks at the Codespace again before it is tried once more. When what would be lost changed, or the new look is not complete, also when the first look was not complete either, it asks again with a new plan.
 - An agent that began to work on a Codespace after its deletion plan was shown stops the deletion, and the new plan names it, also when another agent of the same name was at work before.
+- The panel shows a newer answer also when each answer takes longer than the minute between two looks. Before, it could keep the first one, such as "On for 0 min".
+- A bot chosen again in the panel while **Give the tools** or **Take them back** still runs for it shows its state after that change, not before.
+- The README says more exactly what keeps a Codespace on while your Mac is closed: an agent that Orca reports as working. It also says that a Codespace that is on can keep a deleted secret until its next start. Its list of what nobody has tried yet has the results of the newer trials on a real Codespace.
+- The design names the two nearest plugins in Orca's catalog in full, and records the results of the trials on a real Codespace.
 
 ## 0.1.1 (2026-12-26)
 
