@@ -204,7 +204,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
       const place = await makeCheckedPlace(t);
       await place.setPower('on');
       place.small.behave({ api, ignoresSignals: true });
-      const run = await place.start({ clock: 0, limitSeconds: 30, maxRounds: 32, roundSeconds: 3600, trace: true });
+      const run = await place.start({ clock: 0, roundSeconds: 3600, trace: true });
       await asked(place, run);
       await run.waitForApiRound(settledRound);
       run.setClock(29);
@@ -214,6 +214,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
       assert.ok(isAlive(place.small.asks()[0].pid), 'gh is still alive at 29 seconds');
       run.setClock(30);
       await run.stepApi();
+      assert.equal(run.apiRounds(), settledRound + 1, 'no round after 30 seconds');
       await refuses(run, { what: '30 seconds without an answer' });
       assert.deepEqual(place.small.started(), ['api --hostname'], 'asked once, and no connection');
     });
@@ -223,7 +224,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     const place = await makeCheckedPlace(t);
     await place.setPower('on');
     place.small.behave({ api: 'hold' });
-    const run = await place.start({ clock: 0, limitSeconds: 30, maxRounds: 32, roundSeconds: 3600, trace: true });
+    const run = await place.start({ clock: 0, roundSeconds: 3600, trace: true });
     await asked(place, run);
     await run.waitForApiRound(2);
     run.setClock(29);
@@ -247,6 +248,7 @@ describe('connect.sh', { concurrency: 12 }, () => {
     assert.ok(!run.isOver(), 'still running before the round cap is hit');
     assert.ok(isAlive(place.small.asks()[0].pid), 'gh is still alive before the round cap');
     await run.stepApi();
+    assert.equal(run.apiRounds(), 3, 'no round past the cap');
     await refuses(run, { what: 'the round cap was reached' });
     assert.deepEqual(place.small.started(), ['api --hostname'], 'asked once, and no connection');
   });
