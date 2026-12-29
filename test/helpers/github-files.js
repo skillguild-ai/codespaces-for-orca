@@ -45,6 +45,18 @@ export function filesIn(folder) {
     fs.renameSync(`${file}.${process.pid}`, file);
   };
   const writeClock = (ms) => writeWhole(clockFile, String(ms));
+  // "clock runs since" holds the real time at which the clock began to run, or, while a stop is under way,
+  // "stopped at" and the time where it stops. No file: the clock stands.
+  const readMarker = () => {
+    let text;
+    try {
+      text = fs.readFileSync(at('clock runs since'), 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    return text.startsWith('stopped at ') ? { stoppedAt: Number(text.slice('stopped at '.length)) } : { since: Number(text) };
+  };
 
   return {
     state: () => locked(load),
@@ -64,30 +76,29 @@ export function filesIn(folder) {
     },
     /**
      * The clock stands, and only the test moves it. After `letClockRun` it also goes on by itself.
-     * Read without the lock, so another process may stop the clock in the middle: `stopClock` writes the clock and
-     * then removes "clock runs since". When the clock changed meanwhile, the two reads do not belong together: read again.
+     * Read without the lock, so another process may stop the clock in the middle. A stop says the time where the
+     * clock stops in "clock runs since" first, in one step, and only then writes it to "clock" and removes the file.
+     * A read of the running clock counts only when "clock runs since" still says the same after the time was taken.
      */
     now() {
       for (;;) {
+        const marker = readMarker();
+        if (marker?.stoppedAt !== undefined) return new Date(marker.stoppedAt);
         const ms = readClock();
-        let since = null;
-        try {
-          since = Number(fs.readFileSync(at('clock runs since'), 'utf8'));
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
         const real = realNow();
-        if (readClock() === ms) return new Date(ms + (since === null ? 0 : real - since));
+        if (JSON.stringify(readMarker()) === JSON.stringify(marker)) return new Date(ms + (marker ? real - marker.since : 0));
       }
     },
     letClockRun: () => writeWhole(at('clock runs since'), String(realNow())),
     /** The clock stands again where it is, and only the test (or a jump of the server's clock) moves it. */
     stopClock: () =>
       locked(() => {
-        const since = at('clock runs since');
-        if (!fs.existsSync(since)) return;
-        writeClock(readClock() + realNow() - Number(fs.readFileSync(since, 'utf8')));
-        fs.rmSync(since);
+        const marker = readMarker();
+        if (!marker) return;
+        const stoppedAt = marker.stoppedAt ?? readClock() + realNow() - marker.since;
+        writeWhole(at('clock runs since'), `stopped at ${stoppedAt}`);
+        writeClock(stoppedAt);
+        fs.rmSync(at('clock runs since'));
       }),
     advance: (ms) => locked(() => writeClock(readClock() + ms)),
     /** For the order of the steps: what stood in the record and the SSH configuration just now. */
