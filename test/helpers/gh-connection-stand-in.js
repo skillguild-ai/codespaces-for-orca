@@ -17,6 +17,7 @@ const kind = argv[0] === 'api' ? 'api' : argv[0] === 'codespace' && argv[1] === 
 if (behaviour.ignoresSignals) {
   for (const signal of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(signal, () => log({ event: 'signal', signal }));
 }
+process.on('SIGUSR1', () => log({ event: 'survived' }));
 // Not one that a test forgot may stay on the computer.
 setTimeout(() => process.exit(99), 120_000).unref();
 const stayForever = () => setInterval(() => {}, 1_000);
