@@ -467,63 +467,98 @@ exit 128`;
     }
   });
 
-  // Real-clock wait (lower bound only): exercises core/access.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-script deadline under a 5s limit set by this test; a slower machine
-  // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn ls-remote is ended with its grandchild and push stops once the 5s limit passes', async (t) => {
+  // Real-clock wait (lower bound only, zero upper bound): exercises core/access.sh's
+  // real-clock whole-script deadline under a 1s limit; a slow start before ls-remote
+  // still passes because the script cuts off ls-remote and push alike.
+  test('real clock: push stops once the 1s whole-access limit passes', async (t) => {
     const place = await makeAccessPlace(t);
     await place.repository();
-    const stubbornRead = place.stubborn();
-    const nextHang = place.hang();
+    const firstHang = place.hang();
+    const secondHang = place.hang();
     place.gitHubIs(place.folder);
-    place.doesInstead('ls-remote', stubbornRead.sh);
-    place.doesInstead('push', nextHang.sh);
+    place.doesInstead('ls-remote', firstHang.sh);
+    place.doesInstead('push', secondHang.sh);
     place.settings({ helpers: [place.helper(says('valid'))] });
 
     const launchedAt = Date.now();
-    const running = place.run({ seconds: 5, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.run({ seconds: 1, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
-    const lsCall = await place.timeout.waitForCall(
+    const handled = new Set();
+    const spuriousSecond = new Set();
+    while (!settled) {
+      const next = await until(() => {
+        const call = place.timeout.calls().find(
+          (c) => !handled.has(c.id) && (c.argv.includes('ls-remote') || c.argv.includes('push')),
+        );
+        if (call) return call;
+        return settled ? 'done' : null;
+      }, 'ls-remote, spurious push, or end of core/access.sh');
+      if (next === 'done') break;
+      handled.add(next.id);
+      if (next.argv.includes('ls-remote')) {
+        assert.equal(next.duration, 1, 'ls-remote is clamped to 1s under ACCESS_SECONDS=1');
+        assert.equal(next.grace, 2, 'timeout uses -k 2');
+        await firstHang.waitReady(1, { while: running });
+        const callStartedAt = Date.now();
+        await until(() => {
+          assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
+          const now = Date.now();
+          return now - callStartedAt >= 1500 && now - launchedAt >= 1500;
+        }, 'real clock to pass the 1s whole-access limit');
+        await place.timeout.expire(next);
+      } else {
+        spuriousSecond.add(next.id);
+        await place.timeout.expire(next);
+      }
+    }
+
+    assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'real clock deadline');
+    assert.equal(spuriousSecond.size, 0, 'whole access budget exhausted: push must not start under timeout');
+    assert.equal(secondHang.count(), 0, 'push was cut off by real-clock deadline');
+    if (firstHang.count() > 0) await firstHang.assertEnded('hanging ls-remote');
+  });
+
+  // Real-clock wait (lower bound only, no short whole-budget upper bound): exercises
+  // core/access.sh's SECONDS/EPOCHREALTIME ran_out check and process-group kill using
+  // the 1s per-call step seam with the default 3600s whole-access budget.
+  test('real clock: a stubborn ls-remote is ended with its grandchild after a 1s step timeout', async (t) => {
+    const place = await makeAccessPlace(t);
+    await place.repository();
+    const stubbornRead = place.stubborn();
+    place.gitHubIs(place.folder);
+    place.doesInstead('ls-remote', stubbornRead.sh);
+    place.doesInstead('push', null);
+    place.settings({ helpers: [place.helper(says('valid'))] });
+
+    const running = place.run({ env: { CODESPACES_FOR_ORCA_CLOCK: '', CODESPACES_FOR_ORCA_STEP_SECONDS: '1' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const call = await place.timeout.waitForCall(
       (c) => c.argv.includes('ls-remote'),
       'stubborn ls-remote',
       { while: running },
     );
-    const callStartedAt = Date.now();
-    assert.ok(lsCall.duration >= 1 && lsCall.duration <= 5, `ls-remote duration ${lsCall.duration} is within 1..5s`);
-    assert.equal(lsCall.grace, 2, 'timeout uses -k 2');
+    assert.equal(call.duration, 1, 'ls-remote gets 1s from CODESPACES_FOR_ORCA_STEP_SECONDS=1');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
     const proc = await stubbornRead.waitReady(1, { while: running });
+    const callStartedAt = Date.now();
 
     await until(() => {
       assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
-      const now = Date.now();
-      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((lsCall.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 5s access limit and the ls-remote duration');
+      return Date.now() - callStartedAt >= 1500;
+    }, 'real clock to pass the 1s step limit');
 
-    await place.timeout.expire(lsCall);
+    await place.timeout.expire(call);
     await proc.waitForTerm({ while: running });
     assert.ok(isAlive(proc.pid), 'stubborn ls-remote ignored TERM');
     assert.ok(isAlive(proc.grandchildPid), 'stubborn ls-remote grandchild still runs after TERM');
-    await place.timeout.killAfterGrace(lsCall);
+    await place.timeout.killAfterGrace(call);
 
-    // Drain any spurious push call so a broken real-clock deadline fails by assertion, not hang.
-    const expiredPush = new Set();
-    while (!settled) {
-      const next = await until(() => {
-        const call = place.timeout.calls().find((c) => c.argv.includes('push') && !expiredPush.has(c.id));
-        if (call) return call;
-        return settled ? 'done' : null;
-      }, 'end of core/access.sh or spurious push call');
-      if (next === 'done') break;
-      expiredPush.add(next.id);
-      await place.timeout.expire(next);
-    }
-
-    assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'real clock');
+    assertTold(await running, { read: false, push: true, reason: 'not-reached' }, 'real clock group kill');
     await stubbornRead.assertEnded('stubborn ls-remote');
-    assert.equal(expiredPush.size, 0, 'whole access budget exhausted: push must not start under timeout');
-    assert.equal(nextHang.count(), 0, 'push was cut off by real-clock deadline');
   });
 
   test('without git, jq or timeout there is no answer but an error that names what is missing', async (t) => {

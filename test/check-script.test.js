@@ -1823,62 +1823,99 @@ describe('the script: agents and bots of Orca', { concurrency: 6 }, () => {
     }
   });
 
-  // Real-clock wait (lower bound only): exercises core/check.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-look deadline under a 5s limit set by this test; a slower machine
-  // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn orca is ended with its grandchild and further commands stop once the 5s limit passes', async (t) => {
+  // Real-clock wait (lower bound only, zero upper bound): exercises core/check.sh's
+  // real-clock whole-look deadline under a 1s limit; a slow start before the first call
+  // still passes because the script cuts off worktree ps and agent list alike.
+  test('real clock: further commands stop once the 1s whole-look limit passes', async (t) => {
     const place = await makePlace(t);
-    const stubborn = place.stubborn();
-    const nextHang = place.hang();
-    place.orca({ agents: { sh: stubborn.sh }, list: { sh: nextHang.sh } });
+    const firstHang = place.hang();
+    const secondHang = place.hang();
+    place.orca({ agents: { sh: firstHang.sh }, list: { sh: secondHang.sh } });
 
     const launchedAt = Date.now();
-    const running = place.look({ seconds: 5, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.look({ seconds: 1, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
-    const worktreeCall = await place.timeout.waitForCall(
-      (c) => c.argv.includes('worktree') && c.argv.includes('ps'),
-      'orca worktree ps',
-      { while: running },
-    );
-    const callStartedAt = Date.now();
-    assert.equal(worktreeCall.duration, 1, 'worktree ps gets share = 1 under CHECK_SECONDS=5');
-    assert.equal(worktreeCall.grace, 2, 'timeout uses -k 2');
-    const proc = await stubborn.waitReady(1, { while: running });
-
-    await until(() => {
-      assert.ok(!settled, 'core/check.sh ended before worktree ps was expired');
-      const now = Date.now();
-      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((worktreeCall.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 5s look limit and the worktree ps duration');
-
-    await place.timeout.expire(worktreeCall);
-    await proc.waitForTerm({ while: running });
-    assert.ok(isAlive(proc.pid), 'stubborn orca ignored TERM');
-    assert.ok(isAlive(proc.grandchildPid), 'stubborn orca grandchild still runs after TERM');
-    await place.timeout.killAfterGrace(worktreeCall);
-
-    // Drain any spurious agent list call so a broken real-clock deadline fails by assertion, not hang.
-    const expiredList = new Set();
+    const handled = new Set();
+    const spuriousSecond = new Set();
     while (!settled) {
       const next = await until(() => {
-        const call = place.timeout.calls().find((c) => c.argv.includes('agent') && c.argv.includes('list') && !expiredList.has(c.id));
+        const call = place.timeout.calls().find(
+          (c) => !handled.has(c.id) && (
+            (c.argv.includes('worktree') && c.argv.includes('ps')) ||
+            (c.argv.includes('agent') && c.argv.includes('list'))
+          ),
+        );
         if (call) return call;
         return settled ? 'done' : null;
-      }, 'end of core/check.sh or spurious agent list call');
+      }, 'worktree ps, spurious agent list, or end of core/check.sh');
       if (next === 'done') break;
-      expiredList.add(next.id);
-      await place.timeout.expire(next);
+      handled.add(next.id);
+      if (next.argv.includes('worktree') && next.argv.includes('ps')) {
+        assert.equal(next.duration, 1, 'worktree ps gets 1s under CHECK_SECONDS=1');
+        assert.equal(next.grace, 2, 'timeout uses -k 2');
+        await firstHang.waitReady(1, { while: running });
+        const callStartedAt = Date.now();
+        await until(() => {
+          assert.ok(!settled, 'core/check.sh ended before worktree ps was expired');
+          const now = Date.now();
+          return now - callStartedAt >= 1500 && now - launchedAt >= 1500;
+        }, 'real clock to pass the 1s whole-look limit');
+        await place.timeout.expire(next);
+      } else {
+        spuriousSecond.add(next.id);
+        await place.timeout.expire(next);
+      }
     }
 
     const { answer } = await running;
 
     assert.equal(answer.agents, null);
     assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
+    assert.equal(spuriousSecond.size, 0, 'whole look budget exhausted: agent list must not start under timeout');
+    assert.equal(secondHang.count(), 0, 'agent list was cut off by real-clock deadline');
+    if (firstHang.count() > 0) await firstHang.assertEnded('hanging worktree ps');
+  });
+
+  // Real-clock wait (lower bound only, no short whole-budget upper bound): exercises
+  // core/check.sh's SECONDS/EPOCHREALTIME ran_out check and process-group kill using
+  // the 1s per-call step seam with the default 3600s whole-look budget.
+  test('real clock: a stubborn orca is ended with its grandchild after a 1s step timeout', async (t) => {
+    const place = await makePlace(t);
+    const stubborn = place.stubborn();
+    place.orca({ agents: { sh: stubborn.sh }, list: agentList([]) });
+
+    const running = place.look({ env: { CODESPACES_FOR_ORCA_CLOCK: '', CODESPACES_FOR_ORCA_STEP_SECONDS: '1' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const call = await place.timeout.waitForCall(
+      (c) => c.argv.includes('worktree') && c.argv.includes('ps'),
+      'orca worktree ps',
+      { while: running },
+    );
+    assert.equal(call.duration, 1, 'worktree ps gets 1s from CODESPACES_FOR_ORCA_STEP_SECONDS=1');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
+    const proc = await stubborn.waitReady(1, { while: running });
+    const callStartedAt = Date.now();
+
+    await until(() => {
+      assert.ok(!settled, 'core/check.sh ended before worktree ps was expired');
+      return Date.now() - callStartedAt >= 1500;
+    }, 'real clock to pass the 1s step limit');
+
+    await place.timeout.expire(call);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn orca ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn orca grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(call);
+
+    const { answer } = await running;
+
+    assert.deepEqual(reasons(answer, 'agents'), ['timed-out']);
+    assert.deepEqual(answer.bots, []);
     await stubborn.assertEnded('stubborn orca');
-    assert.equal(expiredList.size, 0, 'whole look budget exhausted: agent list must not start under timeout');
-    assert.equal(nextHang.count(), 0, 'agent list was cut off by real-clock deadline');
   });
 
   test('an answer of orca that is not understood is never taken for "no agents" or "no bots"', async (t) => {

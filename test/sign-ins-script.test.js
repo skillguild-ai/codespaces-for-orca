@@ -455,19 +455,19 @@ describe('the script: all four', { concurrency: 4 }, () => {
     await h2.assertEnded('a3 hanging check');
   });
 
-  // Real-clock wait (lower bound only): exercises core/sign-ins.sh's SECONDS/EPOCHREALTIME path
-  // for group kill and whole-script deadline under a 5s limit set by this test; a slower machine
-  // only elapses more real time, never flipping the result.
-  test('real clock: a stubborn tool is ended with its grandchild and further checks stop once the 5s limit passes', async (t) => {
+  // Real-clock wait (lower bound only, zero upper bound): exercises core/sign-ins.sh's
+  // real-clock whole-script deadline under a 1s limit; a slow start before a2 still passes
+  // because the script cuts off a2 and a3 alike.
+  test('real clock: further checks stop once the 1s whole-sign-ins limit passes', async (t) => {
     const place = await makeScriptPlace(t);
-    const stubborn = place.stubborn();
-    const nextHang = place.hang();
+    const firstHang = place.hang();
+    const secondHang = place.hang();
     place.claude({
       active: 'a1',
       accounts: [
         { id: 'a1', is: 'out', createdAt: 1 },
-        { id: 'a2', is: { sh: stubborn.sh }, createdAt: 3 },
-        { id: 'a3', is: { sh: nextHang.sh }, createdAt: 2 },
+        { id: 'a2', is: { sh: firstHang.sh }, createdAt: 3 },
+        { id: 'a3', is: { sh: secondHang.sh }, createdAt: 2 },
       ],
       system: 'out',
     });
@@ -476,53 +476,89 @@ describe('the script: all four', { concurrency: 4 }, () => {
     place.copilot({ where: null });
 
     const launchedAt = Date.now();
-    const running = place.run({ env: { SIGN_INS_SECONDS: '5', CODESPACES_FOR_ORCA_CLOCK: '' } });
+    const running = place.run({ env: { SIGN_INS_SECONDS: '1', CODESPACES_FOR_ORCA_CLOCK: '' } });
     let settled = false;
     running.then(() => { settled = true; }, () => { settled = true; });
 
-    const proc = await stubborn.waitReady(1, { while: running });
-    const call = await place.timeout.waitForCall(
-      (c) => c.argv.includes('auth') && c.argv.includes('status') && !c.done,
-      'stubborn claude auth status for a2',
-      { while: running },
-    );
-    const callStartedAt = Date.now();
-    assert.ok(call.duration >= 1 && call.duration <= 5, `a2 duration ${call.duration} is within 1..5s`);
-    assert.equal(call.grace, 2, 'timeout uses -k 2');
-
-    await until(() => {
-      assert.ok(!settled, 'core/sign-ins.sh ended before a2 was expired');
-      const now = Date.now();
-      return now - launchedAt >= 5200 && now - callStartedAt >= Math.max(5200, Math.ceil((call.duration + 1.1) * 1000));
-    }, 'real clock to pass both the 5s sign-ins limit and the a2 auth status duration');
-
-    await place.timeout.expire(call);
-    await proc.waitForTerm({ while: running });
-    assert.ok(isAlive(proc.pid), 'stubborn claude ignored TERM');
-    assert.ok(isAlive(proc.grandchildPid), 'stubborn claude grandchild still runs after TERM');
-    await place.timeout.killAfterGrace(call);
-
-    // Drain any spurious a3 call so a broken real-clock deadline fails by assertion, not hang.
-    const expiredNext = new Set();
+    const handled = new Set();
+    const spuriousSecond = new Set();
     while (!settled) {
       const next = await until(() => {
-        const spurious = place.timeout.calls().find(
-          (c) => c.id > call.id && c.argv.includes('auth') && c.argv.includes('status') && !c.done && !expiredNext.has(c.id),
+        const call = place.timeout.calls().find(
+          (c) => !handled.has(c.id) &&
+            c.argv.includes('auth') &&
+            c.argv.includes('status') &&
+            c.argv.some((a) => a.includes('/a2/') || a.includes('/a3/')),
         );
-        if (spurious) return spurious;
+        if (call) return call;
         return settled ? 'done' : null;
-      }, 'end of core/sign-ins.sh or spurious a3 auth status call');
+      }, 'claude a2 auth status, spurious a3 auth status, or end of core/sign-ins.sh');
       if (next === 'done') break;
-      expiredNext.add(next.id);
-      await place.timeout.expire(next);
+      handled.add(next.id);
+      if (next.argv.some((a) => a.includes('/a2/'))) {
+        assert.equal(next.duration, 1, 'a2 is clamped to 1s under SIGN_INS_SECONDS=1');
+        assert.equal(next.grace, 2, 'timeout uses -k 2');
+        await firstHang.waitReady(1, { while: running });
+        const callStartedAt = Date.now();
+        await until(() => {
+          assert.ok(!settled, 'core/sign-ins.sh ended before a2 was expired');
+          const now = Date.now();
+          return now - callStartedAt >= 1500 && now - launchedAt >= 1500;
+        }, 'real clock to pass the 1s whole-sign-ins limit');
+        await place.timeout.expire(next);
+      } else {
+        spuriousSecond.add(next.id);
+        await place.timeout.expire(next);
+      }
     }
 
     const { tools } = await running;
 
     assertTold(tools.claude, { signedIn: null, account: null, reason: 'timed-out' }, 'claude');
-    await stubborn.assertEnded('stubborn claude');
-    assert.equal(expiredNext.size, 0, 'whole sign-ins budget exhausted: a3 must not start under timeout');
-    assert.equal(nextHang.count(), 0, 'a3 was cut off by real-clock deadline');
+    assert.equal(spuriousSecond.size, 0, 'whole sign-ins budget exhausted: a3 must not start under timeout');
+    assert.equal(secondHang.count(), 0, 'a3 was cut off by real-clock deadline');
+    if (firstHang.count() > 0) await firstHang.assertEnded('hanging claude a2');
+  });
+
+  // Real-clock wait (lower bound only, no short whole-budget upper bound): exercises
+  // core/sign-ins.sh's SECONDS/EPOCHREALTIME ran_out check and process-group kill using
+  // the 1s per-call step seam with the default 3600s whole-sign-ins budget.
+  test('real clock: a stubborn tool is ended with its grandchild after a 1s step timeout', async (t) => {
+    const place = await makeScriptPlace(t);
+    place.claude({ system: 'in' });
+    const stubborn = place.stubborn();
+    place.codex({ system: { sh: stubborn.sh } });
+
+    const running = place.run({ env: { CODESPACES_FOR_ORCA_CLOCK: '', CODESPACES_FOR_ORCA_STEP_SECONDS: '1' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const call = await place.timeout.waitForCall(
+      (c) => c.argv.includes('login') && c.argv.includes('status'),
+      'stubborn codex login status',
+      { while: running },
+    );
+    assert.equal(call.duration, 1, 'codex gets 1s from CODESPACES_FOR_ORCA_STEP_SECONDS=1');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
+    const proc = await stubborn.waitReady(1, { while: running });
+    const callStartedAt = Date.now();
+
+    await until(() => {
+      assert.ok(!settled, 'core/sign-ins.sh ended before codex was expired');
+      return Date.now() - callStartedAt >= 1500;
+    }, 'real clock to pass the 1s step limit');
+
+    await place.timeout.expire(call);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn codex ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn codex grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(call);
+
+    const { tools } = await running;
+
+    assertTold(tools.codex, { signedIn: null, reason: 'timed-out' }, 'codex');
+    assertTold(tools.claude, { signedIn: true }, 'claude');
+    await stubborn.assertEnded('stubborn codex');
   });
 
   test('without jq or timeout there is no answer but an error that names what is missing', async (t) => {
