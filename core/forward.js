@@ -37,7 +37,8 @@ const CLOCK = { now: () => Date.now(), setTimeout: (work, ms) => setTimeout(work
 const SAID_KEPT = 100_000;
 const SAID_LIMIT = 2_000;
 
-export function openForwards({ dir, ssh, times, clock = CLOCK }) {
+export function openForwards({ dir, ssh, times, clock: given }) {
+  const clock = given ?? CLOCK;
   const { pauseMs, killAfterMs, ...serverTimes } = { ...TIMES, ...times };
   const ways = new Map();
   let onEnd = () => {};
@@ -192,7 +193,7 @@ export function openForwards({ dir, ssh, times, clock = CLOCK }) {
             why = `The connection ended.${words ? ` ssh said: ${words}` : ''}`;
             break;
           }
-          if (await answers(socket, Math.max(1, until - clock.now()), clock)) {
+          if (await answers(socket, Math.max(1, until - clock.now()), given)) {
             const port = await listen(server);
             if (isEnding) {
               await shut();
@@ -237,18 +238,21 @@ export function openForwards({ dir, ssh, times, clock = CLOCK }) {
   };
 }
 
-// Whether the page of the desktop comes through the socket within `timeout` by the clock.
+// Whether the page of the desktop comes through the socket. `timeout` is the idle time of its socket, or, with the
+// clock of a test, the time from the start of the question.
 function answers(socketPath, timeout, clock) {
   return new Promise((resolve) => {
-    const request = get({ socketPath, path: PAGE, headers: { host: '127.0.0.1' }, agent: false }, (response) => {
+    const idle = clock ? {} : { timeout };
+    const request = get({ socketPath, path: PAGE, ...idle, headers: { host: '127.0.0.1' }, agent: false }, (response) => {
       response.resume();
       resolve(response.statusCode === 200);
       request.destroy();
     });
-    const limit = clock.setTimeout(() => request.destroy(), timeout);
+    const limit = clock?.setTimeout(() => request.destroy(), timeout);
+    request.on('timeout', () => request.destroy());
     request.on('error', () => resolve(false));
     request.on('close', () => {
-      clock.clearTimeout(limit);
+      clock?.clearTimeout(limit);
       resolve(false);
     });
   });
