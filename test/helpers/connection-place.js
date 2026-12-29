@@ -164,18 +164,21 @@ async function watchFamilies() {
 }
 
 // Node gives a child sockets, and a named pipe of macOS does not always tell Node its end. ssh
-// gives real pipes: so does this, with a `cat` on each side that stands for ssh. What the script
-// says goes to the files `out` and `errors`; `out.end` and `errors.end` are there when nobody
-// holds that stream any more and all of it is in the file. The words come from a file, so that
-// no process but the script has the temporary folder in its command.
+// gives real pipes: so does this, with a `cat` on each side that stands for ssh. All three streams
+// are pipes without a name: on macOS a `cat` that reads a named pipe can, rarely, wait for ever
+// after its last writer closed it (issue 35). What the script says goes to the files `out` and
+// `errors`; `out.end` and `errors.end` are there when nobody holds that stream any more and all of
+// it is in the file. Inside, fd 4 is the way to `out`, while the script's standard error goes to
+// the `cat` of `errors`. The words come from a file, so that no process but the script has the
+// temporary folder in its command.
 const launcher = (at, words, leave) => `exec 2>/dev/null
 as() { exec /bin/sh -c 'echo $$ > "$0.new"; mv "$0.new" "$0"; cd /; exec "$@"' "$@"; }
-script() { as ${quoted(at('script'))} ${words.map(quoted).join(' ')} 2> ${quoted(at('errors.pipe'))}; }
-mkfifo ${quoted(at('errors.pipe'))}
-{ cat < ${quoted(at('errors.pipe'))} > ${quoted(at('errors'))}; : > ${quoted(at('errors.end'))}; } &
+script() { as ${quoted(at('script'))} ${words.map(quoted).join(' ')}; }
 (as ${quoted(at('reader'))} cat) | {
-  ${leave ? `exec 3<&0; /bin/sh -c 'echo $PPID' > ${quoted(at('starter'))}; script <&3 3<&- &` : `(script); echo $? > ${quoted(at('code.new'))}; mv ${quoted(at('code.new'))} ${quoted(at('code'))}`}
-} | { (as ${quoted(at('writer'))} cat) > ${quoted(at('out'))}; : > ${quoted(at('out.end'))}; }
+  {
+    ${leave ? `exec 3<&0; /bin/sh -c 'echo $PPID' > ${quoted(at('starter'))}; script <&3 3<&- 2>&1 >&4 4>&- &` : `(script) 2>&1 >&4 4>&-; echo $? > ${quoted(at('code.new'))}; mv ${quoted(at('code.new'))} ${quoted(at('code'))}`}
+  } | { cat > ${quoted(at('errors'))}; : > ${quoted(at('errors.end'))}; } >/dev/null 4>&-
+} 4>&1 | { (as ${quoted(at('writer'))} cat) > ${quoted(at('out'))}; : > ${quoted(at('out.end'))}; }
 `;
 
 function killNow(pid) {
@@ -413,6 +416,10 @@ export async function makePlace(t, { odd = '' } = {}) {
       };
 
       const isReadToTheEnd = () => ['out.end', 'errors.end'].every((name) => fs.existsSync(at(name)));
+      // For the note of a wait that does not end: which stream, and what of the script may hold it.
+      const stillOpen = () => ['out', 'errors'].filter((name) => !fs.existsSync(at(`${name}.end`))).join(' and ');
+      const stillThere = () =>
+        [...run.family].filter(([each]) => isAlive(each)).map(([each, command]) => `${each} ${command}`).join(' | ') || 'no process that was seen';
       const isSilent = () => Boolean(isOver()) && isReadToTheEnd();
       const length = () => fs.statSync(at('out')).size;
       const said = () => `it said: ${run.errors.trim() || 'nothing'}`;
@@ -537,7 +544,7 @@ export async function makePlace(t, { odd = '' } = {}) {
           await until(() => {
             probeAndCheckGh();
             return isReadToTheEnd();
-          }, 'all that the script said');
+          }, () => `all that the script said; still open: ${stillOpen()}; of the script still there: ${stillThere()}`);
           probeAndCheckGh();
           return exited;
         },
