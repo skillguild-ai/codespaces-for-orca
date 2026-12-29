@@ -361,9 +361,14 @@ export async function makePlace(t, { odd = '' } = {}) {
       const callsFrom = small.calls().length;
       const seamEnv = {};
       const clockFile = clock !== undefined ? at('clock') : null;
+      let apiPipeFd = null;
       if (clockFile) {
         fs.writeFileSync(clockFile, `${clock}\n`);
         seamEnv.CODESPACES_FOR_ORCA_CLOCK = clockFile;
+        const apiPipe = at('api-tick');
+        execFileSync('mkfifo', ['-m', '600', apiPipe]);
+        apiPipeFd = fs.openSync(apiPipe, fs.constants.O_RDWR);
+        seamEnv.CODESPACES_FOR_ORCA_CONNECT_API_PIPE = apiPipe;
       }
       const traceFile = trace ? at('trace') : null;
       if (traceFile) {
@@ -459,19 +464,10 @@ export async function makePlace(t, { odd = '' } = {}) {
           }, `api round ${n}`);
         },
         async stepApi() {
+          assert.ok(apiPipeFd !== null, 'stepApi requires start({ clock })');
           const before = run.apiRounds();
-          let lastSentAt = 0;
-          await until(() => {
-            if (run.apiRounds() > before || isOver()) return true;
-            const now = Date.now();
-            if (now - lastSentAt >= 100) {
-              lastSentAt = now;
-              try {
-                process.kill(pid, 'SIGUSR1');
-              } catch {}
-            }
-            return false;
-          }, `api round past ${before}`);
+          fs.writeSync(apiPipeFd, '\n');
+          await until(() => run.apiRounds() > before || isOver(), `api round past ${before}`);
         },
         async waitForPause(n) {
           await until(() => {
@@ -571,10 +567,12 @@ export async function makePlace(t, { odd = '' } = {}) {
         for (const left of await leftOf(root, run.family, pid)) killNow(left.pid);
         child.kill('SIGKILL');
         child.stdin.destroy(); // so that the two `cat` end
-        if (tickFd !== null) {
-          try {
-            fs.closeSync(tickFd);
-          } catch {}
+        for (const fd of [tickFd, apiPipeFd]) {
+          if (fd !== null) {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
         }
       });
       if (leave) {

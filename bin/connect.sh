@@ -68,25 +68,66 @@ may_connect() {
 }
 may_connect
 
+# Optional test-only limits and clock; ssh never sets them.
+limit_seconds=30
+[[ ${CODESPACES_FOR_ORCA_CONNECT_LIMIT_SECONDS:-} =~ ^[1-9][0-9]*$ ]] && limit_seconds=$((10#$CODESPACES_FOR_ORCA_CONNECT_LIMIT_SECONDS))
+max_rounds=32
+[[ ${CODESPACES_FOR_ORCA_CONNECT_MAX_ROUNDS:-} =~ ^[1-9][0-9]*$ ]] && max_rounds=$((10#$CODESPACES_FOR_ORCA_CONNECT_MAX_ROUNDS))
+round_seconds=1
+[[ ${CODESPACES_FOR_ORCA_CONNECT_ROUND_SECONDS:-} =~ ^[1-9][0-9]*$ ]] && round_seconds=$((10#$CODESPACES_FOR_ORCA_CONNECT_ROUND_SECONDS))
+
+read_clock() {
+  if [ -n "${CODESPACES_FOR_ORCA_CLOCK:-}" ]; then
+    now=
+    IFS= read -r now <"$CODESPACES_FOR_ORCA_CLOCK" 2>/dev/null || [ -n "$now" ] || now=0
+    [[ $now =~ ^[0-9]+$ ]] || now=0
+    now=$((10#$now))
+  else
+    now=$SECONDS
+  fi
+}
+
 # Nobody writes into this pipe: reading it with a time limit waits a second without starting a process.
-pipe=${record%/*}/.connect.$$
-rm -f "$pipe"
-mkfifo -m 600 "$pipe" && exec 5<>"$pipe" || exit 1
-rm -f "$pipe"
-pause() { read -t 1 -r _ <&5; }
+if [ -n "${CODESPACES_FOR_ORCA_CONNECT_TICK:-}" ]; then
+  exec 5<>"$CODESPACES_FOR_ORCA_CONNECT_TICK" || exit 1
+else
+  pipe=${record%/*}/.connect.$$
+  rm -f "$pipe"
+  mkfifo -m 600 "$pipe" && exec 5<>"$pipe" || exit 1
+  rm -f "$pipe"
+fi
+pause() {
+  [ -z "${CODESPACES_FOR_ORCA_CONNECT_TRACE:-}" ] || echo pause >>"$CODESPACES_FOR_ORCA_CONNECT_TRACE"
+  read -t "$round_seconds" -r _ <&5
+}
 
 # GitHub's answer counts only when `gh` also ended well, all within 30 seconds. Each round reads one
 # line or waits a second, so that a signal is heard in between.
 exec 6< <(
   exec 3<&- 4>&- 5<&- 2>/dev/null
   "$gh" api --hostname github.com "user/codespaces/$name" --jq .state &
-  echo "process $!"
-  wait $!
-  echo "ended $?"
+  api_pid=$!
+  echo "process $api_pid"
+  if [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ]; then
+    (while IFS= read -r _; do echo tick; done <>"$CODESPACES_FOR_ORCA_CONNECT_API_PIPE") &
+    ticker=$!
+    wait "$api_pid"
+    rc=$?
+    kill "$ticker" 2>/dev/null
+    wait "$ticker" 2>/dev/null
+    echo "ended $rc"
+  else
+    wait "$api_pid"
+    echo "ended $?"
+  fi
 )
 state= ended=
-for ((round = 0; round < 32 && SECONDS < 30; round++)); do
-  read -t 1 -r line <&6 || continue
+for ((round = 0; round < max_rounds; round++)); do
+  read_clock
+  ((now < limit_seconds)) || break
+  [ -z "${CODESPACES_FOR_ORCA_CONNECT_TRACE:-}" ] || echo "api $round" >>"$CODESPACES_FOR_ORCA_CONNECT_TRACE"
+  read -t "$round_seconds" -r line <&6 || continue
+  [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ] && [ "$line" = tick ] && continue
   case $line in
     'process '*) child=${line#process } ;;
     'ended '*) ended=${line#ended } && break ;;
