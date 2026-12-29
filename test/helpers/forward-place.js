@@ -12,6 +12,7 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { openForwards } from '../../core/forward.js';
 import { settle } from './clock.js';
 import { noted } from './waiting.js';
 import { atEnd, elsewhere, isAlive, makeWorld, startChild, until } from './world.js';
@@ -179,6 +180,13 @@ export async function makeForwardPlace(t, count = 1) {
       const each = all.map(({ host, desktop }, i) => [host, { web: desktop.port, ...(i === 0 && how) }]);
       fs.writeFileSync(path.join(github, 'forward.json'), JSON.stringify(Object.fromEntries(each)));
     },
+    /** The ways alone, as the core has them (`openForwards`), on `place.clock`, ended with the test as a core is. */
+    forwards() {
+      clock.pauseIs(PAUSE_MS);
+      const forwards = openForwards({ dir: recordsDir, ssh, clock });
+      cores.push({ closeDesktops: forwards.close });
+      return forwards;
+    },
     /** Works in the real time, as programs and connections do, but for the ways, which go by `place.clock`. */
     core(options) {
       clock.pauseIs(options?.forwardTimes?.pauseMs ?? PAUSE_MS);
@@ -198,6 +206,7 @@ export async function makeForwardPlace(t, count = 1) {
       await settle();
       assert.ok(clock.pending().includes(KILL_AFTER_MS), `the KILL delay is on the clock of the test: ${clock.pending()}`);
       clock.tick(KILL_AFTER_MS);
+      assert.ok(run.killed || hasEnded(run), 'SIGKILL when the KILL delay is over');
     },
     /** Another process with a core that opens the way to the first one. `said('opened')` has the answer. */
     async child() {
@@ -237,10 +246,13 @@ export async function makeForwardPlace(t, count = 1) {
   };
   place.behave({});
   // What a failed test left open. Before the look of `world` whether all programs ended. The time of the ways is
-  // over, so that a KILL delay passes at once.
+  // over, so that a KILL delay passes at once; and each ssh that is still there is killed here too, so that the end
+  // comes also when that of the core is what is broken.
   atEnd(t, async () => {
     clock.over();
-    await noted(Promise.allSettled(cores.map((core) => core.closeDesktops?.())), 'closeDesktops of every core, at the end of the test');
+    const closing = Promise.allSettled(cores.map((core) => core.closeDesktops?.()));
+    for (const run of place.sshes()) if (!hasEnded(run)) run.kill('SIGKILL');
+    await noted(closing, 'closeDesktops of every core, at the end of the test');
     for (const { pid } of place.runs()) {
       try {
         process.kill(pid, 'SIGKILL');

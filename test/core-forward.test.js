@@ -10,7 +10,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { settle, untilAtRest } from './helpers/clock.js';
 import {
-  addresses, ask, connect, connectionsOf, GREETING, hasEnded, KILL_AFTER_MS, makeForwardPlace, PAGE, question, serverOf, SOCKET, speak, test,
+  addresses, ask, connect, connectionsOf, GREETING, hasEnded, KILL_AFTER_MS, makeForwardPlace, PAGE, PAUSE_MS, question, serverOf, SOCKET, speak, test,
 } from './helpers/forward-place.js';
 import { manyBytes } from './helpers/connection-place.js';
 import { assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, madeUpToken, settledOf, until } from './helpers/world.js';
@@ -442,7 +442,7 @@ describe('openDesktop', { concurrency: 4 }, () => {
   ]) {
     test(`${what}: that is an error, nothing is left behind, and the next call begins anew`, async (t) => {
       const place = await makeForwardPlace(t);
-      const { desktop, name } = place.all[0];
+      const { desktop, name, socket } = place.all[0];
       const usual = desktop.status;
       if (status) desktop.status = status;
       place.behave(how);
@@ -454,6 +454,19 @@ describe('openDesktop', { concurrency: 4 }, () => {
       // The one that ends by itself needs no time to pass.
       if (!how.says) {
         await until(() => place.sshes().length > 0 && place.runs().length > 0, 'the start of ssh');
+        if (status) {
+          // Once ssh listens, each look reaches the desktop: one that failed before may pause once more. The page
+          // that never comes is asked once; another page is asked again after the first one.
+          const wanted = status() === null ? 1 : 2;
+          await until(() => fs.existsSync(socket), 'ssh to listen on its socket');
+          const from = clock.mark();
+          const pauses = () => clock.setSince(from).filter((ms) => ms === PAUSE_MS).length;
+          await until(() => {
+            assert.equal(ended(), false, `the calls ended while the desktop was asked ${desktop.asked} times`);
+            return desktop.asked >= wanted || pauses() > wanted;
+          }, `the desktop to be asked ${wanted} times`);
+          assert.ok(desktop.asked >= wanted, `the desktop is asked ${wanted} times before the time is up, and was asked ${desktop.asked} times in ${pauses()} looks since ssh listens`);
+        }
         await settle();
         assert.ok(clock.setSince(0).includes(readyMs), `the first look has the whole time as its limit, on the clock of the test: ${clock.setSince(0)}`);
         assert.equal(ended(), false, 'it waits while the time stands');
@@ -524,7 +537,7 @@ describe('openDesktop', { concurrency: 4 }, () => {
   test('a click while the old way is on its way out gets one that works, also after the old one is gone', async (t) => {
     const place = await makeForwardPlace(t);
     const { name } = place.all[0];
-    place.behave({ leavingMs: 1_200 }); // by the clock of ssh, which is not the core's
+    place.behave({ leavingMs: NEVER_MS });
     const core = place.core();
     const old = await core.openDesktop(name, { idleMs: IDLE_MS });
     place.clock.tick(IDLE_MS);
@@ -536,9 +549,40 @@ describe('openDesktop', { concurrency: 4 }, () => {
     oldSsh.on('exit', () => (startedWhileThere = place.sshes().length - 1));
     await place.leaving();
     place.behave({});
-    const { address } = await core.openDesktop(name);
+    const opening = core.openDesktop(name);
+    await place.killDelayPasses(oldSsh);
+    const { address } = await opening;
     assert.ok(hasEnded(oldSsh), 'the old ssh has ended');
     assert.equal(startedWhileThere, 0, 'no new ssh starts while the old one is on its way out');
+    assert.ok(listens(address), 'the new way listens');
+    assert.deepEqual(await pageOf(address), [200, PAGE]);
+  });
+
+  test('a way that is opened again while the old one is on its way out is prepared only once the old one is gone', async (t) => {
+    const place = await makeForwardPlace(t);
+    const { clock } = place;
+    const [{ id, host, name }] = place.all;
+    place.behave({ leavingMs: NEVER_MS });
+    const forwards = place.forwards();
+    let prepared = 0;
+    const times = { idleMs: IDLE_MS, readyMs: 30_000, prepare: async () => { prepared += 1; } };
+    const old = await forwards.open({ id, host, name }, times);
+    clock.tick(IDLE_MS);
+    await settle();
+    assert.equal(listens(old), false, 'the old way ends when its time is up');
+    const [oldSsh] = place.sshes();
+    assert.ok(oldSsh.stdin.writableEnded, 'the old ssh is told to end');
+    await place.leaving();
+    place.behave({});
+    const opening = forwards.open({ id, host, name }, times);
+    await settle();
+    assert.equal(prepared, 1, 'the second call does not prepare while the old ssh is there');
+    assert.equal(place.sshes().length, 1, 'nor does it start ssh');
+    assert.ok(isAlive(oldSsh.pid), 'the old ssh is still on its way out');
+    await place.killDelayPasses(oldSsh);
+    const address = await opening;
+    assert.ok(hasEnded(oldSsh), 'the old ssh has ended');
+    assert.deepEqual([prepared, place.sshes().length], [2, 2], 'then it is prepared, and its own ssh starts');
     assert.ok(listens(address), 'the new way listens');
     assert.deepEqual(await pageOf(address), [200, PAGE]);
   });
@@ -684,22 +728,29 @@ describe('the end is a quick one', () => {
   const ORCA_GIVES_MS = 2_000;
 
   /** The ssh, which never leaves by itself, is alive and not killed before the KILL delay; killed with it; and then closeDesktops resolves. */
-  async function killedWithTheDelay(place, ssh, closing) {
-    const closed = settledOf(closing);
+  /** closeDesktops, watched from its start: whether it has resolved, and what was left at that moment. */
+  function closeWatched(place, core, ssh) {
+    const watch = { closing: core.closeDesktops(), closed: false };
+    watch.closing.then(() => Object.assign(watch, { closed: true, left: place.left(), sshEnded: hasEnded(ssh) }), () => (watch.closed = true));
+    return watch;
+  }
+
+  async function killedWithTheDelay(place, ssh, watch) {
     assert.ok(isAlive(ssh.pid) && !ssh.killed, 'ssh is still there before the KILL delay');
-    assert.equal(closed(), false, 'closeDesktops waits for ssh');
+    assert.equal(watch.closed, false, 'closeDesktops waits for ssh');
     place.clock.tick(KILL_AFTER_MS - 1);
     await settle();
     assert.ok(!ssh.killed && !hasEnded(ssh), 'not before the KILL delay');
+    assert.equal(watch.closed, false, 'closeDesktops still waits for ssh');
     place.clock.tick(1);
     assert.ok(ssh.killed, 'SIGKILL when the KILL delay is over');
     await until(() => hasEnded(ssh), 'the end of ssh');
     assert.equal(ssh.signalCode, 'SIGKILL');
     assert.equal(isAlive(ssh.pid), false);
     await untilAtRest();
-    assert.ok(closed(), 'closeDesktops resolves then, with no more time');
-    await closing;
-    assert.deepEqual(place.left(), []);
+    assert.ok(watch.closed, 'closeDesktops resolves then, with no more time');
+    await watch.closing;
+    assert.deepEqual([watch.left, watch.sshEnded], [[], true], 'all is gone when closeDesktops resolves');
   }
 
   test('closeDesktops with a page open, and an ssh that never leaves by itself: the page is let go at once, ssh is killed after the KILL delay, and that is all it waits for', async (t) => {
@@ -715,7 +766,7 @@ describe('the end is a quick one', () => {
     browser.socket.on('close', () => order.push('the page is let go'));
     ssh.on('exit', () => order.push('ssh ends'));
     const mark = clock.mark();
-    const closing = core.closeDesktops();
+    const watch = closeWatched(place, core, ssh);
     await settle();
     assert.equal(listens(address), false, 'the port is closed');
     assert.equal(await connectionsOf(server), 0, 'the page is let go at once');
@@ -725,7 +776,7 @@ describe('the end is a quick one', () => {
     assert.deepEqual(waits, [KILL_AFTER_MS], 'the end waits on the clock for the KILL delay and nothing else');
     assert.ok(waits.reduce((sum, ms) => sum + ms, 0) < ORCA_GIVES_MS, `under the ${ORCA_GIVES_MS} ms that Orca gives`);
     await place.leaving();
-    await killedWithTheDelay(place, ssh, closing);
+    await killedWithTheDelay(place, ssh, watch);
     assert.deepEqual(order, ['the page is let go', 'ssh ends']);
   });
 
@@ -737,11 +788,11 @@ describe('the end is a quick one', () => {
     opening.catch(() => {}); // it is looked at below
     await until(() => place.sshes().length > 0 && place.runs().length > 0, 'the start of ssh');
     const [ssh] = place.sshes();
-    const closing = core.closeDesktops();
+    const watch = closeWatched(place, core, ssh);
     assert.ok(ssh.stdin.writableEnded, 'ssh is told to end');
     await settle();
     assert.ok(place.clock.pending().includes(KILL_AFTER_MS), `the KILL delay is on the clock of the test: ${place.clock.pending()}`);
-    await killedWithTheDelay(place, ssh, closing);
+    await killedWithTheDelay(place, ssh, watch);
     await opening;
   });
 
