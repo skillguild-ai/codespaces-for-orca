@@ -171,6 +171,7 @@ export async function makeForwardPlace(t, count = 1) {
   fs.writeFileSync(ssh, `#!/bin/sh\nexec ${[process.execPath, standIn, github].map((word) => `'${word}'`).join(' ')} "$@"\n`, { mode: 0o755 });
 
   const cores = [];
+  const servers = listening.getStore(); // those of this test, also once the test is over
   const clock = makeForwardClock();
   runsOf.set(ssh, []);
   const place = {
@@ -253,6 +254,12 @@ export async function makeForwardPlace(t, count = 1) {
     const closing = Promise.allSettled(cores.map((core) => core.closeDesktops?.()));
     for (const run of place.sshes()) if (!hasEnded(run)) run.kill('SIGKILL');
     await noted(closing, 'closeDesktops of every core, at the end of the test');
+    // A server that a broken end left listening would keep this process alive.
+    const left = [...(servers ?? [])].filter((server) => server.listening);
+    await noted(Promise.all(left.map((server) => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }))), 'the servers left listening, at the end of the test');
     for (const { pid } of place.runs()) {
       try {
         process.kill(pid, 'SIGKILL');
