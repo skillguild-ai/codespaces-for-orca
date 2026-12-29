@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertPlan, makeOwn, test, testGate, YES } from './helpers/change-place.js';
-import { elsewhere, failsWith, FOUR_CORES, gitHubTime, HOUR, machine, MINUTE, ORGANIZATION, TWO_CORES } from './helpers/world.js';
+import { elsewhere, failsWith, FOUR_CORES, gitHubTime, HOUR, machine, MINUTE, ORGANIZATION, SECOND, TWO_CORES } from './helpers/world.js';
 
 const EIGHT_CORES = machine('premiumLinux', 8, 64);
 const make = (t, options) => makeOwn(t, { allows: ['PATCH'], ...options });
@@ -230,7 +230,7 @@ describe('the yes to another size', { concurrency: 8 }, () => {
       assert.deepEqual([power, kept], [before.power, before.kept]);
       for (const other of [own.sibling, own.stranger]) assert.equal(own.onGitHub(other.name).machine.name, 'basicLinux32gb');
 
-      own.world.pass(HOUR);
+      own.world.pass(25 * HOUR); // after the 24 hours of the plan
       assert.equal((await change(own, id, 'again')).status, 'changed');
       assert.equal(own.world.orders().length, 1, 'a second yes sends nothing');
     });
@@ -314,7 +314,7 @@ describe('the yes to another size', { concurrency: 8 }, () => {
     });
   }
 
-  test('no clear answer, and a later call: the new size, the 15 minutes and the facts count', async (t) => {
+  test('no clear answer, and a later call: the new size, the 24 hours and the facts count', async (t) => {
     const lost = async () => {
       const own = await make(t);
       const { id } = await planOf(own);
@@ -324,7 +324,7 @@ describe('the yes to another size', { concurrency: 8 }, () => {
       return { own, id };
     };
     const [there, late, other] = [await lost(), await lost(), await lost()];
-    for (const { own } of [there, late]) own.world.pass(HOUR);
+    for (const { own } of [there, late]) own.world.pass(24 * HOUR + SECOND);
     there.own.world.setCodespace(there.own.name, { machine: FOUR_CORES });
     assert.equal((await change(there.own, there.id)).status, 'changed', 'it is there, whatever the time');
     assert.equal((await there.own.record()).machine, FOUR_CORES.name);

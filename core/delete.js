@@ -11,7 +11,7 @@ import { checkCodespace } from './check.js';
 import { WAY_ERRORS } from './connection.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
-import { losses, lossText } from './losses.js';
+import { losses, lossText, nameOf, onlyThere } from './losses.js';
 import { clock } from './on-time.js';
 import { holdsUntil } from './plan.js';
 import { codespaceOf, DELETED, holds, mustHold, PLAN_WAIT_MS, replace, sameAccount, withPlan } from './two-steps.js';
@@ -29,7 +29,8 @@ export async function planDelete(core, name, options) {
   if (error && error.code !== 'not-found') throw error;
 
   const begun = await begunPlan(core, name, account, codespace);
-  if (begun && (!codespace || codespace.state === DELETED || holds(core, begun))) {
+  // While GitHub still has it, the old yes does not count without a new look: a new plan comes below.
+  if (begun && (!codespace || codespace.state === DELETED)) {
     const { id, expiresAt, looked, look, lost, yes } = begun;
     return {
       id,
@@ -160,12 +161,26 @@ export async function isBeingDeleted(core, id) {
   return false;
 }
 
-// What the person said yes to. That it is the same Codespace of the same account is clear before.
+const isKnown = ({ looked, lost }) => ['now', 'before'].includes(looked) && Boolean(lost);
+// Current, and everything there looked at: what the plan's warning that not everything could be looked at goes by.
+const isComplete = (plan) => isKnown(plan) && Boolean(plan.look) && onlyThere(plan.look.answer, plan.lost).isWhole;
+
+// What the person said yes to. That it is the same Codespace of the same account is clear before. An agent
+// at work now that was not in the plan counts too; one that stopped does not. Agents are told apart by their
+// address where they have one, else by their name, and each of the plan stands for one at most.
 function samePromise(plan, fresh) {
-  const known = (looked) => (['now', 'before'].includes(looked) ? 'known' : looked);
-  const promise = ({ looked, lost }) => JSON.stringify([known(looked), lost]);
-  return promise(plan) === promise(fresh);
+  const promise = (one) => JSON.stringify([isKnown(one) ? 'known' : one.looked, one.lost]);
+  const atWork = ({ look }) => (look?.answer?.agents ?? []).filter(({ state }) => state === 'working').map((agent) => agent.address ?? nameOf(agent));
+  const before = atWork(plan);
+  const isOld = (agent) => {
+    const at = before.indexOf(agent);
+    if (at >= 0) before.splice(at, 1);
+    return at >= 0;
+  };
+  return promise(plan) === promise(fresh) && atWork(fresh).every(isOld);
 }
+
+const CHANGED = 'What is on the Codespace, the agents at work there, or whether that is known, is no longer what the plan said.';
 
 // ---- The second step
 
@@ -182,24 +197,29 @@ export const deleteCodespace = (core, order = {}) =>
     if (!codespace) return gone(core, file, { ...plan, yes }, order);
     const fresh = await draftDeletion(core, plan.account, codespace, order);
     if (!samePromise(plan, fresh)) {
-      const why = plan.looked === 'gone' ? 'GitHub has the Codespace after all.' : 'What is on the Codespace, or whether that is known, is no longer what the plan said.';
+      const why = plan.looked === 'gone' ? 'GitHub has the Codespace after all.' : CHANGED;
       await replace(core, file, plan, fresh, why);
     }
     const { record } = await core.records.read(codespace.id);
     return remove(core, file, await file.write({ ...plan, status: 'sent', yes, power: record?.power }), order, { isFirst: true });
   });
 
-// An earlier call was cut off, or GitHub did not confirm it. The order may be with GitHub or not.
+// An earlier call was cut off, or GitHub did not confirm it. The order may be with GitHub or not. While GitHub
+// still has it, work may have come there since: it goes on only when a new look sees what the plan said.
 async function goOn(core, file, plan, order) {
   await sameAccount(core, plan).catch((error) => {
     throw error.code === 'other-account' ? error : notConfirmed(plan, error.what);
   });
-  if (holds(core, plan)) return remove(core, file, plan, order, { isFirst: false });
   const seen = await look(core, plan);
   if (seen.error) throw notConfirmed(plan, seen.error.what);
   if (!seen.codespace) return gone(core, file, plan, order);
   const fresh = await draftDeletion(core, plan.account, seen.codespace, order);
-  return replace(core, file, plan, fresh, 'The yes to this deletion is older than 15 minutes, and GitHub still has the Codespace. It may have been used since.');
+  if (!holds(core, plan)) {
+    return replace(core, file, plan, fresh, 'The deletion plan is older than 24 hours. GitHub still has the Codespace, and it may have been used since.');
+  }
+  // The yes was to what the plan said. A look that is not complete is never enough for it.
+  if (!isComplete(fresh) || !samePromise(plan, fresh)) return replace(core, file, plan, fresh, CHANGED);
+  return remove(core, file, plan, order, { isFirst: false });
 }
 
 async function remove(core, file, plan, order, { isFirst }) {

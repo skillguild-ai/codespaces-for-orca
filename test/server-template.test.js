@@ -4,7 +4,7 @@
 import { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeServerPlace, planIn, refuses, REPOSITORY, tells, test, WORDS } from './helpers/server-place.js';
-import { MINUTE } from './helpers/world.js';
+import { HOUR, SECOND } from './helpers/world.js';
 
 const FILES = ['agent-tools', 'devcontainer.json', 'keeper.sh', 'start.sh'];
 const IMAGE = 'mcr.microsoft.com/devcontainers/base:ubuntu-24.04'; // stands in devcontainer.json
@@ -57,19 +57,20 @@ describe('codespace_template', { concurrency: 4 }, () => {
     assert.deepEqual(await place.all(), before);
   });
 
-  test('GitHub refused the yes: the same yes writes it within 15 minutes, and after them it does nothing more', async (t) => {
-    for (const [minutes, isWritten] of [[14, true], [16, false]]) {
+  test('GitHub refused the yes: the same yes writes it within 24 hours, and after them it does nothing more', async (t) => {
+    for (const [later, isWritten] of [[24 * HOUR - SECOND, true], [24 * HOUR + SECOND, false]]) {
       const place = await makeServerPlace(t);
+      place.world.stopClock(); // only the test moves the clock, so that no real time decides the second inside
       const plan = planIn(tells(await ask(place, { agentTools: ['claude'] })));
       const yes = ['codespace_yes', { plan, words: WORDS }];
       const { main: before } = place.git.heads();
       place.git.nextMove({ refused: [422, 'Repository rule violations found'] });
       refuses(await place.ranger(...yes), 'Repository rule violations found');
       const sent = place.orders().length;
-      place.world.pass(minutes * MINUTE);
+      place.world.pass(later);
       const answer = await place.ranger(...yes);
       if (isWritten) tells(answer, 'codespace_new');
-      else refuses(answer, /\b15 minutes\b/);
+      else refuses(answer, /\bolder than 24 hours\b/);
       assert.equal(place.git.heads().main !== before, isWritten);
       assert.equal(place.orders().length > sent, isWritten);
     }

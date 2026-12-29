@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {
   branch, codeIn, lookAnswer, makeServerPlace, PERSONS_CONFIG, planIn, refuses, REPOSITORY, tells, test, turnedAway, WORDS,
 } from './helpers/server-place.js';
-import { MINUTE, ORGANIZATION, SECOND } from './helpers/world.js';
+import { HOUR, ORGANIZATION, SECOND } from './helpers/world.js';
 
 const WHERE = '.devcontainer/devcontainer.json';
 /**
@@ -84,17 +84,19 @@ describe('two steps', { concurrency: 4 }, () => {
       assert.deepEqual(again, first, 'and the second yes gets the answer of the first');
     });
 
-    test(`${name}: after 15 minutes a plan holds no more, and a new one does`, async (t) => {
+    test(`${name}: the plan says that it holds for 24 hours and once; after them it holds no more, and a new one does`, async (t) => {
       const place = await makeServerPlace(t);
       prepare(place);
       const before = await place.all();
-      const old = planIn(tells(await place.ranger(...ask(place))));
-      place.world.pass(15 * MINUTE + SECOND);
-      refuses(await place.ranger('codespace_yes', { plan: old, words: WORDS }));
+      const old = planIn(tells(await place.ranger(...ask(place)), 'It holds for 24 hours and once.'));
+      place.world.pass(24 * HOUR + SECOND);
+      refuses(await place.ranger('codespace_yes', { plan: old, words: WORDS }), /\bolder than 24 hours\b/);
       assert.deepEqual(await place.all(), before);
 
+      // From here only the test moves the clock, so that no real time decides the second inside.
+      place.world.stopClock();
       const plan = planIn(tells(await place.ranger(...ask(place))));
-      place.world.pass(14 * MINUTE);
+      place.world.pass(24 * HOUR - SECOND);
       tells(await place.ranger('codespace_yes', { plan, words: WORDS }));
       assert.deepEqual(place.orders(), [order]);
       await done(place);

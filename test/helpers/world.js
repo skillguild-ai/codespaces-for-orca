@@ -248,6 +248,16 @@ export async function failsWith(promise, code) {
   return error;
 }
 
+/** The call acts: a refusal, such as of a plan that ended too early, fails the test with its code. Gives the answer. */
+export async function acts(promise, what = 'the call') {
+  try {
+    return await promise;
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error;
+    return assert.fail(`${what} acts, but it was refused: ${error?.code ?? inspect(error)}: ${error?.message}`);
+  }
+}
+
 /** Everything that is in the files of a folder, whatever they are called. */
 export function allBytesIn(folder) {
   return fs
@@ -568,6 +578,7 @@ cat '${forLook('says')}' || exit 255
     mark: files.mark,
     unmark: files.unmark,
     letClockRun: files.letClockRun,
+    stopClock: files.stopClock,
     release: (point) => {
       files.mark(`release-${point}`);
       letGo(point);

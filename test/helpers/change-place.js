@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { it } from 'node:test';
 import { inspect } from 'node:util';
-import { elsewhere, failsWith, makeWorld, MINUTE, SECOND, startChild } from './world.js';
+import { acts, elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './world.js';
 import { assertTimes } from './texts.js';
 
 export const test = it;
@@ -68,28 +68,29 @@ export function testGate({ make, plan, act, method, args, order, change, done })
 
   test('gate: the first call changes nothing; without words nothing is done, and the plan still holds', async (t) => {
     const { own, one } = await ready(t);
-    assert.equal(one.expiresAt, new Date(own.world.now() + 15 * MINUTE).toISOString());
+    assert.equal(one.expiresAt, new Date(own.world.now() + 24 * HOUR).toISOString());
     for (const yes of [undefined, null, '', '  \n', true, 1, {}]) {
       await failsWith(act(own, { planId: one.id, yes }), 'yes-missing');
     }
     await own.unchanged();
 
-    own.world.pass(15 * MINUTE - SECOND);
+    own.world.pass(24 * HOUR - SECOND);
     const at = new Date(own.world.now()).toISOString();
-    await act(own, { planId: one.id, yes: YES });
+    await acts(act(own, { planId: one.id, yes: YES }), 'a yes a second before the 24 hours end');
     await done(own);
     const { yes } = JSON.parse(fs.readFileSync(own.planFile(one.id), 'utf8'));
     assert.equal(yes?.words, YES);
     assert.ok(yes.at >= at && yes.at <= new Date(own.world.now()).toISOString(), `the time of the yes: ${yes.at}`);
   });
 
-  test('gate: a plan that is not there, is damaged, or is older than 15 minutes', async (t) => {
+  test('gate: a plan that is not there, is damaged, or is older than 24 hours', async (t) => {
     const { own, one } = await ready(t);
     for (const planId of [`${one.id}0`, 'no-such-plan', `../plans/${one.id}`, 'f'.repeat(16), '', undefined, null, 7]) {
       await failsWith(act(own, { planId, yes: YES }), 'plan-not-found');
     }
-    own.world.pass(15 * MINUTE + SECOND);
-    await failsWith(act(own, { planId: one.id, yes: YES }), 'plan-expired');
+    own.world.pass(24 * HOUR + SECOND);
+    const expired = await failsWith(act(own, { planId: one.id, yes: YES }), 'plan-expired');
+    assert.match(expired.message, /\bolder than 24 hours\b/);
 
     const damaged = assertPlan(await plan(own));
     fs.writeFileSync(own.planFile(damaged.id), fs.readFileSync(own.planFile(damaged.id), 'utf8').slice(0, 40));
@@ -108,6 +109,23 @@ export function testGate({ make, plan, act, method, args, order, change, done })
     const { result, error } = await child.done();
     assert.equal(error, undefined);
     assert.ok(result.status);
+    await done(own);
+  });
+
+  test('plan changed, late: 23 hours after the showing a fact changes, so nothing is done, and there is a new plan for a new yes', async (t) => {
+    const { own, one } = await ready(t);
+    const [[name, happen, shows]] = change;
+    own.world.pass(23 * HOUR);
+    await happen(own, one);
+    own.before = undefined;
+    await own.unchanged();
+    const { newPlan } = await failsWith(act(own, { planId: one.id, yes: YES }), 'plan-changed');
+    await own.unchanged();
+    assert.notEqual(assertPlan(newPlan).id, one.id, name);
+    if (shows) assert.match(newPlan.text, shows, name);
+    assert.ok(Date.parse(newPlan.expiresAt) > own.world.now(), 'the new plan holds from now on');
+    await failsWith(act(own, { planId: one.id, yes: YES }), 'plan-used');
+    await act(own, { planId: newPlan.id, yes: YES });
     await done(own);
   });
 

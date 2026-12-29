@@ -64,7 +64,7 @@ The bot asks which agent tools you want there, and whether you want a desktop or
 - The **template**: a folder `.devcontainer/orca` that it adds to your repository on GitHub, on its main branch if you name no other. It says what is installed on the Codespace. From then on it is yours to change.
 - The **Codespace**: its size, its price, who pays, and when it stops.
 
-A plan holds for 15 minutes. *It went well when* the bot says that the Codespace is made, and gives you a name that starts with `codespace-`.
+A plan holds for 24 hours. *It went well when* the bot says that the Codespace is made, and gives you a name that starts with `codespace-`.
 
 **5. Connect Orca to it, once for each Codespace.** Open **Settings → Remote hosts**. The name is in the list **SSH Hosts**. Move the mouse over it and click **Connect**. This takes a few minutes and shows no progress. *It went well when* your bot tells you by itself that the Codespace is ready.
 

@@ -1112,17 +1112,21 @@ part('off, without an order', { concurrency: 8 }, () => {
   test('a deletion with a yes is at work: hands off, until its time is over', async (t) => {
     const own = await make(t, { allows: ['POST', 'start', 'DELETE'] });
     const connection = [own.world.childOptions.ssh, HOST];
+    const start = own.world.now();
     const plan = await own.world.core().planDelete(own.name, { connection });
     own.world.change((state) => { state.nextOrders = [{ works: false, network: true }]; });
     await assert.rejects(own.world.core().delete({ planId: plan.id, yes: YES, connection }), { code: 'delete-not-confirmed' });
     assert.equal((await own.record()).power, 'off');
 
-    own.world.pass(MINUTE);
-    await own.round();
-    const { power, order } = await own.record();
-    assert.deepEqual([power, order, own.sent(), own.world.connections().length], ['off', undefined, { stops: 0, starts: 0 }, 0]);
+    // Within the plan's 24 hours the deletion may still go on, so the round keeps its hands off.
+    for (const later of [MINUTE, 23 * HOUR - MINUTE]) {
+      own.world.pass(later);
+      await own.round();
+      const { power, order } = await own.record();
+      assert.deepEqual([power, order, own.sent(), own.world.connections().length], ['off', undefined, { stops: 0, starts: 0 }, 0], `${(own.world.now() - start) / HOUR} hours after the plan`);
+    }
 
-    own.world.pass(15 * MINUTE);
+    own.world.pass(HOUR + MINUTE); // past the 24 hours
     assert.equal(await own.round(), 'started-elsewhere', 'it is on and costs money, and nobody deletes it');
     await stands(own, 'on', 'started-elsewhere');
   });

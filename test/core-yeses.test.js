@@ -22,7 +22,7 @@ async function withPlans(t, plans) {
   fs.mkdirSync(folder, { recursive: true });
   plans.forEach((plan, i) => {
     const id = idOf(i + 1);
-    fs.writeFileSync(path.join(folder, `${id}.json`), typeof plan === 'string' ? plan : JSON.stringify({ id, expiresAt: at(15 * MINUTE), account: 'octo-person', ...plan }));
+    fs.writeFileSync(path.join(folder, `${id}.json`), typeof plan === 'string' ? plan : JSON.stringify({ id, expiresAt: at(24 * HOUR), account: 'octo-person', ...plan }));
   });
   return world;
 }

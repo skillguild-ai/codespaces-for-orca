@@ -104,7 +104,7 @@ export async function writeCopy({ gh, copies, now }, { id, yes } = {}) {
     // A commit from an earlier call that got no clear answer.
     if (value.commit && (await gh.branch(shown.repository, shown.branch)).head === value.commit) return used(value);
     if (!(now() <= new Date(value.expiresAt))) {
-      throw new PluginError('plan-expired', { what: 'This plan is older than 15 minutes.', state: NOTHING_WRITTEN, next: SHOW_AGAIN });
+      throw new PluginError('plan-expired', { what: 'This plan is older than 24 hours.', state: NOTHING_WRITTEN, next: SHOW_AGAIN });
     }
     const base = await checkPlace(gh, shown);
     if (value.used) {

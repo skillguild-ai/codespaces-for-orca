@@ -11,7 +11,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPlan, makeOwn, test, testGate, YES } from './helpers/change-place.js';
 import { stopTimers, untilInRealTime } from './helpers/clock.js';
-import { elsewhere, failsWith, HOUR, MINUTE, SECOND, settledOf } from './helpers/world.js';
+import { acts, elsewhere, failsWith, HOUR, MINUTE, SECOND, settledOf } from './helpers/world.js';
 import { assertInWords, reasonsOfTheLook } from './helpers/texts.js';
 
 const HOST = 'cs-one';
@@ -44,6 +44,8 @@ const fullAnswer = () => ({
   bots: [{ name: 'lives-here', id: 'id-1', agent: 'claude', paused: false }],
   notSeen: [{ what: 'files', where: '/workspaces/closed', reason: 'not-readable' }],
 });
+/** The same, with everything looked at: only on such a look does a retry go on with the same yes. */
+const wholeAnswer = () => ({ ...fullAnswer(), notSeen: [] });
 
 const PERSONS = 'Host work\n  User me\n  IdentityFile /tmp/mine\n\n# the end, without a line break';
 
@@ -96,7 +98,7 @@ async function make(t, { allows = ['DELETE'], also = [], ...options } = {}) {
     hasBlock: () => fs.readFileSync(world.sshConfig, 'utf8').includes(`codespaces-for-orca ${id} `),
     inOrca: () => world.change(({ orca: { hosts, environments } }) => ({ hosts, environments })),
     status: (planId) => JSON.parse(fs.readFileSync(own.planFile(planId), 'utf8')).status,
-    /** The plan's 15 minutes are over in this many milliseconds. */
+    /** The plan's 24 hours are over in this many milliseconds. */
     leaves: ({ expiresAt }, left) => world.pass(Date.parse(expiresAt) - world.now() - left),
     /** From now on GitHub has it no longer. */
     isGone: () => world.change((state) => { state.codespaces.find((one) => one.id === id)._looksLeft = 0; }),
@@ -308,6 +310,7 @@ describe('the question before a deletion', { concurrency: 8 }, () => {
     child.go();
     await own.world.reached('DELETE', child.done().catch(() => {}));
     await child.kill();
+    own.isGone(); // GitHub has it no longer: asking again gives the begun plan, with the time of its yes
     const again = await own.plan();
     assert.equal(again.begun, true);
     says(again, '2026-12-22 18:08 UTC');
@@ -582,18 +585,18 @@ describe('the deletion', { concurrency: 8 }, () => {
     assert.deepEqual(await (await waited(last)).call, DELETED(last), 'gone at the twelfth look');
 
     never.set({ looksUntilGone: null });
+    never.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id, pauses, call } = await waited(never);
     await failsWith(call, 'delete-not-confirmed');
     assert.deepEqual(pauses, Array(11).fill(5_000));
     await never.waits();
 
-    // Another call within the 15 minutes goes on: no new facts, the order again as it is still there.
+    // Another call within the 24 hours looks at the work again first: with nothing new there, the order goes again, as it is still there.
     never.leaves(never.shown, SECOND);
     const runs = never.runs();
-    never.says(cleanAnswer(), 'exit 255');
     never.set({ looksUntilGone: 1 });
-    assert.deepEqual(await never.delete(id, { connection: undefined }), DELETED(never));
-    assert.equal(never.runs(), runs, 'it did not look at the work again');
+    assert.deepEqual(await acts(never.delete(id), 'the same yes a second before the 24 hours end'), DELETED(never));
+    assert.ok(never.runs() > runs, 'it looked at the work again');
     await never.gone({ orders: 2 });
   });
 
@@ -622,6 +625,7 @@ describe('the deletion', { concurrency: 8 }, () => {
   ]) {
     test(`no clear answer, ${what}: only a look says whether it is gone`, async (t) => {
       const own = await make(t);
+      if (stillThere) own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await own.plan();
       if (stillThere) {
         own.order({ ...event, works: false });
@@ -650,6 +654,7 @@ describe('the deletion', { concurrency: 8 }, () => {
 
   test('another account is signed in: its 404 says nothing, before the order, while it looks, and later', async (t) => {
     const own = await make(t);
+    own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id } = await own.plan();
     const signIn = (login) => own.world.change((state) => { state.account = { ...state.account, login }; });
     await own.unchanged();
@@ -671,22 +676,46 @@ describe('the deletion', { concurrency: 8 }, () => {
     assert.deepEqual(await own.delete(id), DELETED(own));
   });
 
-  // While GitHub still has it, only within the 15 minutes; once it is gone, at any time.
+  /** A deletion whose process was killed at this point. */
+  async function killedAt(t, point) {
+    const own = await make(t);
+    own.set({ looksUntilGone: 0 });
+    const { id, begun } = await own.plan();
+    assert.ok(!begun);
+    own.set({ holdAt: point });
+    const child = await own.child('delete', [{ planId: id, yes: YES, connection: own.connection }]);
+    child.go();
+    await own.world.reached(point, child.done().catch(() => {}));
+    await child.kill();
+    assert.equal((await own.record())?.power, 'off');
+    assert.ok(own.hasBlock());
+    return { own, id };
+  }
+
+  // While GitHub still has it, the work there is looked at again, and asking again gives a new plan for a new yes.
+  test('killed at "DELETE", and GitHub still has it 23 hours later: asking again gives a new plan with a new look, and the old one is used up', async (t) => {
+    const { own, id } = await killedAt(t, 'DELETE');
+    own.set({ holdAt: null });
+    own.world.pass(23 * HOUR);
+    const runs = own.runs();
+    const again = await own.plan();
+    assert.notEqual(again.id, id, 'a new plan');
+    assert.ok(!again.begun, 'which needs a new yes');
+    assert.equal(again.looked, 'now');
+    assert.ok(own.runs() > runs, 'with a new look at the work');
+    assert.equal(own.orders(), 1, 'nothing more was sent');
+    await failsWith(own.delete(id), 'plan-used');
+    assert.equal(own.orders(), 1);
+    assert.deepEqual(await own.delete(again.id), DELETED(own));
+    await own.gone({ orders: 2 });
+  });
+
+  // Once it is gone, at any time.
   for (const [point, orders, later] of [
-    ['DELETE', 2, 10 * MINUTE], ['DELETE done', 1, HOUR], ['orca environment forget', 1, HOUR], ['orca host rm', 1, HOUR],
+    ['DELETE done', 1, 25 * HOUR], ['orca environment forget', 1, 25 * HOUR], ['orca host rm', 1, 25 * HOUR],
   ]) {
     test(`killed at "${point}": the same plan is given again, and goes on from there`, async (t) => {
-      const own = await make(t);
-      own.set({ looksUntilGone: 0 });
-      const { id, begun } = await own.plan();
-      assert.ok(!begun);
-      own.set({ holdAt: point });
-      const child = await own.child('delete', [{ planId: id, yes: YES, connection: own.connection }]);
-      child.go();
-      await own.world.reached(point, child.done().catch(() => {}));
-      await child.kill();
-      assert.equal((await own.record())?.power, 'off');
-      assert.ok(own.hasBlock());
+      const { own, id } = await killedAt(t, point);
 
       own.world.pass(later);
       const runs = own.runs();
@@ -822,7 +851,7 @@ describe('the plan is for one Codespace, not for its name', { concurrency: 8 }, 
     await own.cleared({ orders: 0 });
   });
 
-  for (const [when, later] of [['within the 15 minutes', MINUTE], ['after them', HOUR]]) {
+  for (const [when, later] of [['within the 24 hours', 23 * HOUR], ['after them', 25 * HOUR]]) {
     test(`sent, and another one has the name ${when}: no order for that one, and ours is finished`, async (t) => {
       const own = await make(t);
       const { id } = await begun(own);
@@ -866,16 +895,19 @@ describe('the plan is for one Codespace, not for its name', { concurrency: 8 }, 
       assert.notEqual(plan.id, old);
       assert.deepEqual([plan.codespace.id, plan.codespace.displayName], [other.id, 'came later']);
 
-      // Begun as well: now each of the two can be found only by the id.
+      // Begun as well, and the other one is still there: asking again gives a new plan for it, never the old one.
       await endsAfterTheOrder(own, plan.id, { network: true, works: false });
       const again = await own.plan();
-      assert.deepEqual([again.id, again.begun], [plan.id, true]);
+      assert.ok(!again.begun);
+      assert.ok(![plan.id, old].includes(again.id), 'a new plan');
+      assert.equal(again.codespace.id, other.id);
 
       assert.deepEqual(await own.delete(old), DELETED(own));
       assert.equal(own.onGitHub()?.id, other.id);
       assert.equal((await own.record(other.id))?.power, 'off');
       await own.cleared({ orders: 2 });
-      assert.deepEqual(await own.delete(plan.id), DELETED(own));
+      await failsWith(own.delete(plan.id), 'plan-used');
+      assert.deepEqual(await own.delete(again.id), DELETED(own));
       assert.equal(own.onGitHub(), null);
       assert.deepEqual(await own.world.records.read(other.id), { status: 'missing' });
     });
@@ -897,7 +929,10 @@ describe('the plan is for one Codespace, not for its name', { concurrency: 8 }, 
 
     signIn(own, 'octo-person');
     const again = await own.plan();
-    assert.deepEqual([again.id, again.begun], [id, true]);
+    assert.ok(!again.begun, 'GitHub still has ours: a new plan with a new look');
+    assert.notEqual(again.id, id);
+    assert.equal(again.codespace.id, own.id);
+    await failsWith(own.delete(id), 'plan-used');
     assert.equal(own.orders(), 1);
   });
 });
@@ -913,6 +948,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
   ]) {
     test(`refused, ${what}: the order before may work still, so it is not confirmed, and a later call finishes`, async (t) => {
       const own = await make(t);
+      own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await own.plan();
       own.set({ looksUntilGone: null }); // GitHub took the first one, and is slow
       await endsAfterTheOrder(own, id);
@@ -922,12 +958,12 @@ describe('a retry that fails', { concurrency: 8 }, () => {
       assert.equal(own.orders(), 2);
       await own.waits();
       assert.equal(own.status(id), 'sent');
-      const again = await own.plan();
-      assert.deepEqual([again.id, again.begun], [id, true]);
 
       own.world.trouble();
       own.isGone();
       own.world.pass(HOUR);
+      const again = await own.plan(); // GitHub has it no longer: the begun plan, as it was
+      assert.deepEqual([again.id, again.begun], [id, true]);
       assert.deepEqual(await own.delete(id), DELETED(own));
       await own.gone({ orders: 2 });
       assert.equal(JSON.parse(fs.readFileSync(own.planFile(id), 'utf8')).yes.words, 'the first yes');
@@ -941,6 +977,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
   ]) {
     test(`the first look fails, ${what}: no order goes out, and a later call goes on`, async (t) => {
       const own = await make(t);
+      own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
       const { id } = await begun(own);
       own.world.trouble(trouble);
       assert.match((await failsWith(own.delete(id), 'delete-not-confirmed')).message, said);
@@ -968,6 +1005,7 @@ describe('a retry that fails', { concurrency: 8 }, () => {
 
   test('GitHub is lost between the look at the work and the order: no order goes out', async (t) => {
     const own = await make(t);
+    own.says(wholeAnswer()); // a complete look, so that a retry may go on with the same yes
     const { id } = await own.plan();
     // The program that looks at the work is the last thing before it.
     const cut = path.join(own.world.root, 'cut.mjs');
@@ -989,7 +1027,7 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
   // "off": as the plugin left it, and the real connection lets nothing through. "on": the person started it meanwhile.
   for (const [word, looked] of [['off', 'failed'], ['on', 'now']]) {
     for (const road of ['delete', 'planDelete']) {
-      test(`after the 15 minutes it is still there, the word is "${word}", through ${road}: a new question, and the old yes is used up`, async (t) => {
+      test(`after the 24 hours it is still there, the word is "${word}", through ${road}: a new question, and the old yes is used up`, async (t) => {
         const own = await make(t);
         const old = await begun(own);
         await own.world.records.change(own.id, (record) => ({ ...record, power: word }));
@@ -998,9 +1036,12 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
         own.says(answer, looked === 'failed' ? 'exit 255' : '');
         own.leaves(old, -SECOND);
 
-        const plan = road === 'delete'
-          ? assertPlan((await failsWith(own.delete(old.id), 'plan-changed')).newPlan)
-          : await own.plan();
+        let plan;
+        if (road === 'delete') {
+          const refused = await failsWith(own.delete(old.id), 'plan-changed');
+          assert.match(refused.message, /\bThe deletion plan is older than 24 hours\./);
+          plan = assertPlan(refused.newPlan);
+        } else plan = await own.plan();
         assert.notEqual(plan.id, old.id);
         assert.ok(!plan.begun);
         assert.equal(plan.looked, looked);
@@ -1020,13 +1061,13 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
     }
   }
 
-  test('after the 15 minutes it is gone: it needs no new yes', async (t) => {
+  test('after the 24 hours it is gone: it needs no new yes', async (t) => {
     for (const goneAs of [null, 'Deleted']) {
       const own = await make(t);
       const { id } = await begun(own);
       own.set({ goneAs });
       own.isGone();
-      own.world.pass(HOUR);
+      own.world.pass(25 * HOUR);
       const again = await own.plan();
       assert.deepEqual([again.id, again.begun], [id, true]);
       assert.deepEqual(await own.delete(id), DELETED(own));

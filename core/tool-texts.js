@@ -72,7 +72,7 @@ export const planText = (plan, more) =>
     `Plan: ${plan.id}`,
     plan.begun
       ? 'Next: call codespace_yes with this plan and the words of that yes.'
-      : 'Next: show all of this to the person. After their yes to it, call codespace_yes with this plan and their own words. It holds for 15 minutes and once.',
+      : 'Next: show all of this to the person. After their yes to it, call codespace_yes with this plan and their own words. It holds for 24 hours and once.',
   );
 
 // ---- One Codespace
