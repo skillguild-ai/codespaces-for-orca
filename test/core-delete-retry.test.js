@@ -14,7 +14,7 @@ import { acts, failsWith, HOUR, makeWorld } from './helpers/world.js';
 const HOST = 'cs-one';
 const PERSONS = 'Host work\n  User me\n\n# the end, without a line break';
 const AT_WORK = 'At work there when the plugin looked: claude (busy-one).';
-const agent = (state) => ({ tool: 'claude', name: 'busy-one', state, since: null, confirmed: true, workspace: '/workspaces/hello', address: null });
+const agent = (state, address = null) => ({ tool: 'claude', name: 'busy-one', state, since: null, confirmed: true, workspace: '/workspaces/hello', address });
 /** What the look on the Codespace says: these changed files in its one worktree, and these agents. */
 const answer = ({ files = [], agents = [] } = {}) => ({
   check: 1, startedAt: '2026-12-22T17:00:01Z', endedAt: '2026-12-22T17:00:04Z',
@@ -154,6 +154,47 @@ describe('a begun deletion, while GitHub still has the Codespace', { concurrency
   });
 });
 
+// A retry reuses the yes only when its new look can tell what would be lost, and that is what the plan said.
+describe('a look that cannot tell what is there', { concurrency: 6 }, () => {
+  /** Before the plan: the look fails, or the Codespace is stopped and was never looked at. Gives what the plan says then. */
+  const BLIND = [
+    ['the look fails', (own) => own.cannotLook(), 'failed'],
+    ['it is stopped and was never looked at', (own) => own.world.turnOff(own.name), 'not-known'],
+  ];
+
+  for (const [what, blind, looked] of BLIND) {
+    test(`${what} before the plan: the first yes to its warning still deletes`, async (t) => {
+      const own = await make(t);
+      blind(own);
+      const plan = await own.plan();
+      assert.equal(plan.looked, looked);
+      assert.deepEqual(await acts(own.delete(plan.id), 'the first yes to a plan that warned'), DELETED(own));
+      assert.equal(own.orders(), 1);
+    });
+
+    test(`${what} before the plan, the first DELETE did not arrive, and two hours later the same yes comes again: no second DELETE, and a new plan`, async (t) => {
+      const own = await make(t);
+      blind(own);
+      const plan = await own.begun();
+      assert.equal(plan.looked, looked);
+      own.world.pass(2 * HOUR); // and the look can still not tell
+      const newPlan = await replaced(own, plan, 1);
+      assert.equal(newPlan.looked, looked);
+    });
+
+    test(`${what} before the plan, the first DELETE did not arrive, and GitHub has it no longer: the same yes clears up`, async (t) => {
+      const own = await make(t);
+      blind(own);
+      const plan = await own.begun();
+      own.world.setCodespace(own.name, { _looksLeft: 0 });
+      own.world.pass(2 * HOUR);
+      assert.deepEqual(await acts(own.delete(plan.id), 'the same yes after GitHub lost it'), DELETED(own));
+      assert.equal(own.orders(), 1, 'no second order');
+      assert.equal(await own.record(), null, 'its record is cleared up');
+    });
+  }
+});
+
 describe('an agent at work', { concurrency: 6 }, () => {
   for (const [what, before] of [['idle', [agent('waiting')]], ['not there', []]]) {
     test(`the first yes 23 hours after the plan: an agent that was ${what} is at work now, so no DELETE, and the new plan says so`, async (t) => {
@@ -174,6 +215,37 @@ describe('an agent at work', { concurrency: 6 }, () => {
     own.world.lookSays(answer({ agents: [agent('working')] }));
     const newPlan = await replaced(own, plan, 1);
     assert.ok(newPlan.text.includes(AT_WORK), newPlan.text);
+  });
+
+  // Agents are told apart by their address where they have one, else by their name; each of the plan counts once.
+  for (const [what, other] of [['idle', [agent('waiting', 'tab-2:pane-1')]], ['not there', []]]) {
+    test(`the probe of the review: one of two agents of the same name was at work, the other ${what}, and 23 hours later both are: no DELETE`, async (t) => {
+      const own = await make(t, answer({ agents: [agent('working', 'tab-1:pane-1'), ...other] }));
+      const plan = await own.plan();
+      own.world.pass(23 * HOUR);
+      own.world.lookSays(answer({ agents: [agent('working', 'tab-1:pane-1'), agent('working', 'tab-2:pane-1')] }));
+      const newPlan = await replaced(own, plan, 0);
+      const line = newPlan.text.split('\n').find((each) => each.startsWith('At work there when the plugin looked:')) ?? '';
+      assert.ok(line.split('busy-one').length - 1 >= 2, `both agents at work in:\n${newPlan.text}`);
+    });
+  }
+
+  test('the agent at work now has the name of the one at work in the plan, but another address: no DELETE', async (t) => {
+    const own = await make(t, answer({ agents: [agent('working', 'tab-1:pane-1')] }));
+    const plan = await own.plan();
+    own.world.pass(23 * HOUR);
+    own.world.lookSays(answer({ agents: [agent('working', 'tab-3:pane-1')] }));
+    const newPlan = await replaced(own, plan, 0);
+    assert.match(newPlan.text, /^At work there when the plugin looked: .*busy-one/m);
+  });
+
+  test('of two agents of the same name at work in the plan, one stopped: no reason to refuse, it is deleted', async (t) => {
+    const own = await make(t, answer({ agents: [agent('working', 'tab-1:pane-1'), agent('working', 'tab-2:pane-1')] }));
+    const plan = await own.plan();
+    own.world.pass(23 * HOUR);
+    own.world.lookSays(answer({ agents: [agent('working', 'tab-1:pane-1'), agent('done', 'tab-2:pane-1')] }));
+    assert.deepEqual(await acts(own.delete(plan.id), 'the yes after one agent stopped'), DELETED(own));
+    assert.equal(own.orders(), 1);
   });
 
   test('an agent that was at work in the plan and is idle now is no reason to refuse: it is deleted', async (t) => {
