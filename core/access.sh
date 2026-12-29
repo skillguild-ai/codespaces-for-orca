@@ -61,6 +61,9 @@ read_clock() {
 # Runs a command for at most 25 seconds, and never past the end of the whole look.
 limited() {
   local seconds=25 now left
+  if [[ ${CODESPACES_FOR_ORCA_STEP_SECONDS:-} =~ ^[1-9][0-9]*$ ]]; then
+    seconds=$((10#$CODESPACES_FOR_ORCA_STEP_SECONDS))
+  fi
   read_clock
   left=$((deadline - now))
   ((left >= 1)) || return 124

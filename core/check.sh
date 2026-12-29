@@ -60,6 +60,9 @@ read_clock() {
 limited() {
   local seconds=$1 now left
   shift
+  if [[ ${CODESPACES_FOR_ORCA_STEP_SECONDS:-} =~ ^[1-9][0-9]*$ ]]; then
+    seconds=$((10#$CODESPACES_FOR_ORCA_STEP_SECONDS))
+  fi
   read_clock
   left=$((deadline - now))
   ((left >= 1)) || return 124

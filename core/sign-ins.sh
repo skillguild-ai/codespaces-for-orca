@@ -54,6 +54,9 @@ read_clock() {
 # or it could read the list that the loop around it goes through.
 limited() {
   local seconds=15 now left
+  if [[ ${CODESPACES_FOR_ORCA_STEP_SECONDS:-} =~ ^[1-9][0-9]*$ ]]; then
+    seconds=$((10#$CODESPACES_FOR_ORCA_STEP_SECONDS))
+  fi
   read_clock
   left=$((deadline - now))
   ((left >= 1)) || return 124
