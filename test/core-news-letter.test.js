@@ -6,7 +6,7 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { stopTimers, untilInRealTime } from './helpers/clock.js';
+import { stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
 import { server } from './helpers/notice-place.js';
 import { agent, assertNews, left, makeNewsPlace, notShown, whyOf } from './helpers/news-place.js';
 import { assertNothingOf, botOf, lockRefused, madeUpToken, makeLockClock, MINUTE, RANGER, SECOND, settledOf, startChild, until } from './helpers/world.js';
@@ -270,7 +270,7 @@ describe('the letter', { concurrency: 6 }, () => {
       const sending = world.core().tellNews({ tell: place.tell });
       await world.reached(SEND, sending);
       const onItsWay = readFileSync(file, 'utf8');
-      const second = world.core();
+      const second = world.core({ lockClock: makeLockClock(t) });
       place.core = second;
       assert.deepEqual(await place.pass(2 * MINUTE - SECOND), QUIET);
       world.pass(2 * SECOND);
@@ -590,6 +590,9 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
     assert.deepEqual([groupKills(), isOver], [0, false], 'it still waits');
     clock.tick(1);
     assert.equal(groupKills(), 1, 'it waits no longer');
+    // Once the killed orca and the work on the files are over, the pass has ended too, with no more time.
+    await untilAtRest();
+    assert.ok(isOver, 'the pass ends after the kill');
     const { told, problems } = await passing;
     assert.deepEqual([told, problems.length], [['cs-one stopped person'], 1]);
     assert.ok(!problems[0].includes(place.letters()[0].text.slice(0, 60)), problems[0]);
@@ -598,4 +601,26 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
     place.world.release(SEND);
   }
   await assertPersonHasIt(place);
+});
+
+// By itself too. The limit is the whole 60 seconds: an answer in the last of them counts.
+test('an answer just before the 60 seconds are over: the letter went, and the person hears nothing', async (t) => {
+  const place = await makeDue(t);
+  place.world.change((state) => { state.holdAt = SEND; });
+  const clock = stopTimers(t);
+  try {
+    let isOver = false;
+    const passing = place.pass().finally(() => { isOver = true; });
+    passing.catch(() => {});
+    await untilInRealTime(() => wasReached(place) || isOver, 'the letter to be on its way, or the pass to end');
+    assert.ok(wasReached(place), 'the letter is on its way');
+    clock.tick(59_999);
+    place.world.release(SEND);
+    const { told, problems } = await passing;
+    assert.deepEqual([told, problems, place.shown], [['cs-one stopped bot'], [], []]);
+  } finally {
+    clock.letGo();
+    place.world.release(SEND);
+  }
+  assert.deepEqual([await place.pass(3 * MINUTE), place.letters().length, place.shown], [QUIET, 1, []]);
 });
