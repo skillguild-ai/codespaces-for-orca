@@ -9,8 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { writeLauncher } from '../core/tool-launcher.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { assertAnswers, lockFolder, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram, writeSlow } from './helpers/tool-programs.js';
-import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, until } from './helpers/world.js';
+import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, settledOf, until } from './helpers/world.js';
 
 const test = (name, work, options) => it(name, options, work);
 const SCOUT = botOf('0a000000-0000-4000-8000-0000000000b2', 'Scout');
@@ -266,10 +267,16 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     const hanging = writeHanging(t, path.join(first, 'node'));
     onlyThere(t, { PATH: [first, path.dirname(node)] });
     fs.rmSync(launcher);
+    const clock = stopTimers(t);
 
-    let timer;
-    const tooLate = new Promise((resolve) => { timer = setTimeout(resolve, 20_000, 'no answer within 20 seconds'); });
-    const answer = await Promise.race([core.botTools(RANGER.id), tooLate]).finally(() => clearTimeout(timer));
+    const looking = core.botTools(RANGER.id);
+    const ended = settledOf(looking);
+    await untilInRealTime(() => hanging.started().length > 0 || ended(), 'the program that hangs to be tried');
+    assert.equal(ended(), false, 'no answer while it hangs');
+    // The seconds that the name of the test allows: 5, the time that a program has to answer.
+    clock.tick(5_000);
+    const answer = await looking;
+    clock.letGo();
     assert.deepEqual(answer, { hasTools: false, isOwn: false });
     assert.ok(hanging.started().length > 0, 'it was tried');
     assert.equal(namedIn(launcher)?.program, node);

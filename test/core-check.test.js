@@ -2,15 +2,18 @@
 // codespaces, "What would be lost is told first", "Looking does not wake", "Codespaces made
 // elsewhere"; time-and-cost, "No stop in doubt"). Seam: `createCore(...).check(name, options)`.
 // `gh` is the stand-in with its small GitHub, and the connection is a small program that leaves a
-// mark when it runs and gives a fixed answer. The last test sends the real script to a real bash.
+// mark when it runs and gives a fixed answer. The tests "with the real script" send it to a real bash,
+// but the last, which reads the seconds that the core puts in front of it.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makePlace, SCRIPT } from './helpers/check-place.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import {
   allBytesIn, assertNothingOf, elsewhere, failsWith, gitHubTime, HOUR, isAlive, madeUpToken, makeWorld, MINUTE, SECOND,
-  TOKEN_KINDS, until,
+  settledOf, TOKEN_KINDS, until,
 } from './helpers/world.js';
 
 const test = it;
@@ -485,23 +488,6 @@ describe('check: what goes wrong', { concurrency: 6 }, () => {
     await failsAndKeeps(own, () => own.check(own.connection('', { end: `echo "refused: ${token}" >&2; exit 1` })), 'check-failed');
   });
 
-  test('the time limit ends the connection and what it started', async (t) => {
-    const own = await makeOwn(t);
-    await own.looked();
-    const pids = path.join(own.world.root, 'pids');
-    const stubborn = own.connection(goodAnswer(), {
-      sh: `trap '' TERM HUP; sleep 600 & echo "$$ $!" > ${quoted(`${pids}.new`)}; mv ${quoted(`${pids}.new`)} ${quoted(pids)}; wait`,
-    });
-    const startedAt = Date.now();
-
-    await failsAndKeeps(own, () => own.check(stubborn, { timeoutMs: 3000 }), 'check-timed-out');
-
-    assert.ok(Date.now() - startedAt < 20_000, 'it does not wait for the program');
-    for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
-      await until(() => !isAlive(pid), 'the connection and its child to be ended');
-    }
-  });
-
   test('an answer that is no JSON, or not of the right shape, is refused and not kept', async (t) => {
     const own = await makeOwn(t);
     await own.looked();
@@ -575,6 +561,34 @@ describe('check: what goes wrong', { concurrency: 6 }, () => {
         throw error;
       });
     }
+  });
+});
+
+// Alone: while it runs, the timers stand still for every test of this process.
+describe('check: what goes wrong, at the time limit', () => {
+  test('the time limit ends the connection and what it started', async (t) => {
+    const own = await makeOwn(t);
+    await own.looked();
+    const before = await own.record();
+    assert.ok(before.lastLook, 'there is a last look');
+    const [pids, alone] = [path.join(own.world.root, 'pids'), path.join(own.world.root, 'ended by itself')];
+    // Its child ends by itself after 50 seconds, and says so.
+    const stubborn = own.connection(goodAnswer(), {
+      sh: `trap '' TERM HUP; { sleep 50; : > ${quoted(alone)}; } & echo "$$ $!" > ${quoted(`${pids}.new`)}; mv ${quoted(`${pids}.new`)} ${quoted(pids)}; wait`,
+    });
+    const clock = stopTimers(t);
+
+    const checking = own.check(stubborn, { timeoutMs: 3000 });
+    const ended = settledOf(checking);
+    await untilInRealTime(() => fs.existsSync(pids) || ended(), 'the connection to start its child');
+    clock.tick(3000);
+    await failsWith(checking, 'check-timed-out');
+
+    assert.deepEqual((await own.record()).lastLook, before.lastLook, 'the last look stays');
+    for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
+      await untilInRealTime(() => !isAlive(pid), 'the connection and its child to be ended');
+    }
+    assert.equal(fs.existsSync(alone), false, 'the limit ended the child, it did not end by itself');
   });
 });
 
@@ -667,7 +681,13 @@ describe('check: with the real script', { concurrency: 2 }, () => {
   });
 
   test('a short time limit still leaves the script 5 seconds', async (t) => {
-    const { own, bash, assertTold } = await withPlace(t);
-    assertTold(await own.check(bash, { timeoutMs: 15_000 }));
+    const own = await makeOwn(t);
+    const to = own.connection();
+    const answer = await own.check(to, { timeoutMs: 15_000 });
+
+    assert.deepEqual(answer?.look?.answer, goodAnswer(), 'the answer is told');
+    const [before, after] = to.input().split(fs.readFileSync(SCRIPT, 'utf8'));
+    assert.notEqual(after, undefined, 'the whole script was sent');
+    assert.equal(execFileSync('/bin/bash', ['-c', `${before}\nprintf '%s' "$CHECK_SECONDS"`], { encoding: 'utf8' }), '5');
   });
 });

@@ -5,14 +5,16 @@ import { describe, it, test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { runCommand } from '../core/command.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import {
-  assertNothingOf, assertNoToken, atEnd, everythingIn, failsWith, isAlive, madeUpToken, mixed, temporaryFolder,
+  assertNothingOf, assertNoToken, atEnd, everythingIn, failsWith, isAlive, madeUpToken, mixed, settledOf, temporaryFolder,
   textWithTokens, TOKEN_KINDS, until,
 } from './helpers/world.js';
 
 const test = nodeTest;
+// The longest time that setTimeout keeps, about 24 days: a limit for a test that is not about the limit.
+const NO_LIMIT = 2 ** 31 - 1;
 
 function program(folder, name, text) {
   const file = path.join(folder, name);
@@ -63,13 +65,15 @@ test('answer: both outputs come back apart and whole, also when they are long', 
 
 test('standard input: closed, so a program that asks something ends instead of waiting', async (t) => {
   const folder = await temporaryFolder(t);
+  // Should its input stay open, it ends by itself after 50 seconds, with another answer.
   const asks = script(folder, `
+    setTimeout(() => { console.log('the input stayed open'); process.exit(); }, 50_000).unref();
     let got = 0;
     for await (const piece of process.stdin) got += piece.length;
     console.log('read ' + got);
   `);
 
-  assert.equal((await runCommand(process.execPath, [asks], { timeoutMs: 20_000 }))?.stdout, 'read 0\n');
+  assert.equal((await runCommand(process.execPath, [asks], { timeoutMs: NO_LIMIT }))?.stdout, 'read 0\n');
 });
 
 test('error: a program that does not exist', async (t) => {
@@ -100,21 +104,27 @@ test('error: a program that was killed did not succeed', async (t) => {
 
 test('time limit: a program that takes too long is dead when the error comes, also one that will not go', async (t) => {
   const folder = await temporaryFolder(t);
-  const pidFile = path.join(folder, 'pid');
+  const [pidFile, alone] = [path.join(folder, 'pid'), path.join(folder, 'ended by itself')];
+  // After 50 seconds it ends by itself, and says so.
   const stubborn = program(folder, 'stubborn',
-    `#!/bin/sh\ntrap '' TERM INT HUP\necho $$ > '${pidFile}'\nexec sleep 50\n`);
+    `#!/bin/sh\ntrap '' TERM INT HUP\necho $$ > '${pidFile}.new'\nmv '${pidFile}.new' '${pidFile}'\nsleep 50\n: > '${alone}'\n`);
+  const clock = stopTimers(t);
 
-  const started = Date.now();
-  await failsWith(runCommand(stubborn, [], { timeoutMs: 1500 }), 'command-timed-out');
+  const running = runCommand(stubborn, [], { timeoutMs: 1500 });
+  const ended = settledOf(running);
+  await untilInRealTime(() => fs.existsSync(pidFile) || ended(), 'the program to start');
+  clock.tick(1500);
+  await failsWith(running, 'command-timed-out');
 
-  assert.ok(Date.now() - started < 25_000, 'the limit ended it, not the program itself');
+  assert.equal(fs.existsSync(alone), false, 'the limit ended it, not the program itself');
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   assert.ok(pid > 0, 'the program had started');
   assert.equal(isAlive(pid), false, 'and it is dead');
 });
 
 // Issue 38, point 3. The programs print a set amount, so that a test which fails fills no memory. Then they
-// stay for the seconds given, unless something ends them.
+// stay for the seconds given, unless something ends them. They note when they have printed all, and when they have
+// stayed so long.
 const MB = 1_000_000;
 const SAID = 'made-up-output ';
 // It hears no friendly word, and writes the next piece only when the last one is gone. With `parent` it begins
@@ -134,7 +144,8 @@ const PRINTER = `
     toOut -= piece.length;
     toErr -= piece.length;
   }
-  setTimeout(() => {}, Number(seconds) * 1000);
+  fs.writeFileSync(pids + '.printed', '');
+  setTimeout(() => fs.writeFileSync(pids + '.stayed', ''), Number(seconds) * 1000);
 `;
 // Starts a program in a session of its own, which has the same outputs, and ends well at once.
 const APART = `
@@ -145,7 +156,8 @@ const APART = `
 
 /**
  * A program that starts the printer and ends well before that prints: in its own process group, or `apart`, in a
- * session of its own. `pids()` are the printers that began. They are ended with the test, whatever became of it.
+ * session of its own. `pids()` are the printers that began, `printed()` and `stayed()` whether the printer has printed
+ * all and stayed its two minutes. They are ended with the test, whatever became of it.
  */
 async function makeLeaver(t, { out = 0, err = 0, apart }) {
   const folder = await temporaryFolder(t);
@@ -158,14 +170,12 @@ async function makeLeaver(t, { out = 0, err = 0, apart }) {
   const leaver = program(folder, 'leaver', apart
     ? `#!/bin/sh\nexec ${node} '${program(folder, 'apart.mjs', APART)}' ${printer}\n`
     : `#!/bin/sh\n${printer} $$ &\nexit 0\n`);
-  return { leaver, pids };
+  const noted = (what) => () => fs.existsSync(`${pidFile}.${what}`);
+  return { leaver, pids, printed: noted('printed'), stayed: noted('stayed') };
 }
 
-/** What the call gives, but of an answer only its length, and a word when it is still not over after 20 seconds. */
-const inTime = (running) => Promise.race([
-  running.then(({ stdout, stderr }) => `${stdout.length + stderr.length} characters`),
-  pause(20_000, 'nothing after 20 seconds', { ref: false }),
-]);
+/** What the call gives, but of an answer only its length. */
+const onlyLength = (running) => running.then(({ stdout, stderr }) => `${stdout.length + stderr.length} characters`);
 
 describe('too much output', { concurrency: 5 }, () => {
   for (const [what, { out = 0, err = 0, stays = 60, start }] of [
@@ -184,9 +194,8 @@ describe('too much output', { concurrency: 5 }, () => {
       // One more in the group, which prints nothing.
       const talker = program(folder, 'talker', `#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\nprintf '%s ' $! $$ >> '${pidFile}'\n${start?.(printer) ?? `exec ${printer}`}\n`);
 
-      const running = runCommand(talker, [], { timeoutMs: 10_000 });
       // Only its length, so that a test that fails does not print the answer.
-      const error = await failsWith(running.then(({ stdout, stderr }) => `${stdout.length + stderr.length} characters`), 'command-too-much-output');
+      const error = await failsWith(onlyLength(runCommand(talker, [], { timeoutMs: NO_LIMIT })), 'command-too-much-output');
 
       assert.match(error.message, /talker/, 'it names the command');
       assert.match(error.message, /too much/i);
@@ -198,51 +207,69 @@ describe('too much output', { concurrency: 5 }, () => {
   }
 
   it('from a session of its own, after the program itself ended well: the same error, and at once', async (t) => {
-    const { leaver, pids } = await makeLeaver(t, { out: 40 * MB, apart: true });
-    const error = await failsWith(inTime(runCommand(leaver, [], { timeoutMs: 50_000 })), 'command-too-much-output');
+    const { leaver, pids, stayed } = await makeLeaver(t, { out: 40 * MB, apart: true });
+    const error = await failsWith(onlyLength(runCommand(leaver, [], { timeoutMs: NO_LIMIT })), 'command-too-much-output');
     assert.ok(!everythingIn(error).includes(SAID.trim()), 'nothing that was printed is in the error');
     assert.equal(pids().length, 1, 'it had started');
+    assert.equal(stayed(), false, 'the call did not wait until the printer ended');
   });
 
   // design.md: at most 4 million characters are kept, of both outputs together.
   it('3 million characters on both outputs together come back whole, and a little over 4 million are too many', async (t) => {
     const folder = await temporaryFolder(t);
     const printer = script(folder, PRINTER);
-    const print = (each) => runCommand(process.execPath, [printer, path.join(folder, 'pids'), each, each, 0], { timeoutMs: 20_000 });
+    const print = (each) => runCommand(process.execPath, [printer, path.join(folder, 'pids'), each, each, 0], { timeoutMs: NO_LIMIT });
 
     const { stdout, stderr } = await print(1.5 * MB);
     for (const output of [stdout, stderr]) assert.ok(output === SAID.repeat(100_000), `${output.length} characters came back`);
-    await failsWith(inTime(print(2.1 * MB)), 'command-too-much-output');
+    await failsWith(onlyLength(print(2.1 * MB)), 'command-too-much-output');
   });
 });
 
-describe('time limit: a program ended well, and what it started holds its outputs', { concurrency: 2 }, () => {
+// One after the other: while one runs, the timers stand still for the whole process.
+describe('time limit: a program ended well, and what it started holds its outputs', () => {
   for (const [what, apart] of [['in its process group', false], ['in a session of its own', true]]) {
     it(`${what}: the call fails at the limit, and what came until then is no answer`, async (t) => {
-      const { leaver, pids } = await makeLeaver(t, { out: 1, apart });
-      await failsWith(inTime(runCommand(leaver, [], { timeoutMs: 5_000 })), 'command-timed-out');
+      const { leaver, pids, printed, stayed } = await makeLeaver(t, { out: 1, apart });
+      const clock = stopTimers(t);
+      const running = runCommand(leaver, [], { timeoutMs: 5_000 });
+      const ended = settledOf(running);
+      // The printer prints once the program has ended.
+      await untilInRealTime(() => printed() || ended(), 'the program to end, and its printer to print');
+      clock.tick(5_000);
+      await failsWith(onlyLength(running), 'command-timed-out');
       assert.equal(pids().length, 1, 'it had started');
       // What left the group is out of reach.
-      if (!apart) await until(() => !pids().some(isAlive), 'the end of all in its group');
+      if (!apart) await untilInRealTime(() => !pids().some(isAlive), 'the end of all in its group');
+      assert.equal(stayed(), false, apart ? 'the call did not wait until the printer ended' : 'the limit ended the printer too');
     });
   }
 });
 
-for (const [name, text, options, code] of [
-  ['that fails', 'exit 1', {}, 'command-failed'],
-  ['that takes too long', 'exec sleep 50', { timeoutMs: 1500 }, 'command-timed-out'],
-  ['that does not exist', null, {}, 'command-missing'],
+// On the clock of the test, so that only the case that takes too long meets its limit.
+for (const [name, text, limit, code] of [
+  ['that fails', 'exit 1', null, 'command-failed'],
+  ['that takes too long', 'exec sleep 50', 1500, 'command-timed-out'],
+  ['that does not exist', null, null, 'command-missing'],
 ]) {
   test(`no token: none in the error of a program ${name}, printed or given`, async (t) => {
     const folder = await temporaryFolder(t);
     const tokens = TOKEN_KINDS.map(madeUpToken);
     const file = path.join(folder, 'leaky');
+    const printed = path.join(folder, 'printed');
     if (text) {
-      program(folder, 'leaky', `#!/bin/sh\nfor each in "$@"; do echo "out $each."; echo "problem with $each." >&2; done\n${text}\n`);
+      program(folder, 'leaky', `#!/bin/sh\nfor each in "$@"; do echo "out $each."; echo "problem with $each." >&2; done\n: > '${printed}'\n${text}\n`);
     }
+    const clock = stopTimers(t);
 
+    const running = runCommand(file, tokens, limit ? { timeoutMs: limit } : {});
+    if (limit) {
+      const ended = settledOf(running);
+      await untilInRealTime(() => fs.existsSync(printed) || ended(), 'the program to print');
+      clock.tick(limit);
+    }
     // `failsWith` looks for a token in every part of the error, its cause and its stack too.
-    const error = await failsWith(runCommand(file, tokens, options), code);
+    const error = await failsWith(running, code);
 
     for (const token of tokens) assert.ok(!error.message.includes(token));
     if (code === 'command-failed') {

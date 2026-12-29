@@ -10,8 +10,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeAccessPlace, REPOSITORY, SCRIPT, serverThat } from './helpers/access-place.js';
 import { everyFile } from './helpers/check-place.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { assertNothingPrivate, fakeToken, makeSignInsWorld, PRIVATE } from './helpers/sign-ins-place.js';
-import { assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, until } from './helpers/world.js';
+import { assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, settledOf, until } from './helpers/world.js';
 
 const test = it;
 const REASONS = ['not-reached', 'no-helper', 'other-helper', 'no-token', 'not-valid', 'not-allowed'];
@@ -266,16 +267,6 @@ describe('checkAccess: the script gives no answer', { concurrency: 6 }, () => {
     assertNothingOf(token, everythingIn(error), 'the error');
   });
 
-  test('the time limit ends the connection and what it started', async (t) => {
-    const place = await makeAccessWorld(t);
-    const pids = path.join(place.world.root, 'pids');
-    const connection = place.connection(WORKS, { sh: `trap '' TERM HUP; sleep 600 & echo "$$ $!" > '${pids}.new'; mv '${pids}.new' '${pids}'; wait` });
-    await failsWith(place.checkAccess(REPOSITORY, { connection, timeoutMs: 3000 }), 'access-timed-out');
-    // On a busy computer the limit can come before the first line of the program.
-    const started = fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number) : [];
-    for (const pid of started) await until(() => !isAlive(pid), 'the connection and its child to be ended');
-  });
-
   test('an answer of another form is refused, and not repeated', async (t) => {
     const place = await makeAccessWorld(t);
     const SAID = 'words-of-the-answer';
@@ -298,6 +289,26 @@ describe('checkAccess: the script gives no answer', { concurrency: 6 }, () => {
       });
       assert.ok(!everythingIn(error).includes(SAID), `${name}: the answer is not in the error`);
     }
+  });
+});
+
+// Alone: while it runs, the timers stand still for every test of this process.
+describe('checkAccess: the script gives no answer, at the time limit', () => {
+  test('the time limit ends the connection and what it started', async (t) => {
+    const place = await makeAccessWorld(t);
+    const [pids, alone] = [path.join(place.world.root, 'pids'), path.join(place.world.root, 'ended by itself')];
+    // Its child ends by itself after 50 seconds, and says so.
+    const connection = place.connection(WORKS, { sh: `trap '' TERM HUP; { sleep 50; : > '${alone}'; } & echo "$$ $!" > '${pids}.new'; mv '${pids}.new' '${pids}'; wait` });
+    const clock = stopTimers(t);
+    const checking = place.checkAccess(REPOSITORY, { connection, timeoutMs: 3000 });
+    const ended = settledOf(checking);
+    await untilInRealTime(() => fs.existsSync(pids) || ended(), 'the connection to start its child');
+    clock.tick(3000);
+    await failsWith(checking, 'access-timed-out');
+    for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
+      await untilInRealTime(() => !isAlive(pid), 'the connection and its child to be ended');
+    }
+    assert.equal(fs.existsSync(alone), false, 'the limit ended the child, it did not end by itself');
   });
 });
 

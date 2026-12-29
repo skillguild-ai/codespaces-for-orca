@@ -9,7 +9,7 @@ import path from 'node:path';
 import { realPause, stopTimers } from './helpers/clock.js';
 import { server } from './helpers/notice-place.js';
 import { agent, assertNews, left, makeNewsPlace, notShown, whyOf } from './helpers/news-place.js';
-import { assertNothingOf, botOf, lockRefused, madeUpToken, MINUTE, RANGER, SECOND, startChild } from './helpers/world.js';
+import { assertNothingOf, botOf, lockRefused, madeUpToken, makeLockClock, MINUTE, RANGER, SECOND, startChild, until } from './helpers/world.js';
 
 // All of this stands in the environment of each letter here, and one alone may reach `orca`.
 const USER_DATA = '/made-up/orca user data';
@@ -351,9 +351,21 @@ describe('the letter', { concurrency: 6 }, () => {
     const holder = await startChild(t, 'hold', { ...place.world.childOptions, id: busy.id });
     holder.go();
     await holder.said('holding');
+    // The locks of the pass wait on a clock that only this test moves.
+    const clock = makeLockClock(t);
+    place.core = place.world.core({ lockClock: clock });
 
-    const passing = place.pass();
-    await Promise.race([passing, realPause(5_000)]);
+    let settled = false;
+    const passing = place.pass().finally(() => {
+      settled = true;
+    });
+    passing.catch(() => {}); // looked at below
+    await until(() => clock.waits() > 0 || settled, 'the pass to wait for the busy record');
+    assert.ok(!settled, 'the pass waits for the busy record');
+    // Its wait is over, and the lock is still held: the pass goes on to its end, and waits for it no more.
+    clock.tick(1_000);
+    await clock.triedAgain(() => settled);
+    assert.ok(settled, 'the pass ended, though the busy record is still locked');
     assert.deepEqual(place.letters().map(({ text }) => text.includes(free.repository)), [true], 'only the other one, and that in time');
     const { told, problems } = await passing;
     assert.deepEqual([told, problems.length, place.shown], [['cs-two stopped bot'], 1, []]);

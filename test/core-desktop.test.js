@@ -7,8 +7,9 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import {
-  allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, madeUpToken, makeWorld, until,
+  allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, isAlive, madeUpToken, makeWorld, settledOf,
 } from './helpers/world.js';
 
 const test = it;
@@ -213,23 +214,6 @@ describe('the password of the desktop', { concurrency: 6 }, () => {
     }
   });
 
-  test('the time limit ends the connection and what it started, also when the password was already said', async (t) => {
-    const { world, connection, ask } = await makeOwn(t, PASSWORD);
-    const pids = path.join(world.root, 'pids');
-    const stubborn = connection({
-      end: `trap '' TERM HUP; sleep 600 & echo "$$ $!" > ${quoted(`${pids}.new`)}; mv ${quoted(`${pids}.new`)} ${quoted(pids)}; wait`,
-    });
-    const startedAt = Date.now();
-
-    const error = await failsWith(ask(stubborn, { timeoutMs: 3000 }), 'desktop-timed-out');
-
-    assert.ok(Date.now() - startedAt < 20_000, 'it does not wait for the program');
-    saysNothingOf(PASSWORD, error);
-    for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
-      await until(() => !isAlive(pid), 'the connection and its child to be ended');
-    }
-  });
-
   test('it goes nowhere else: not into the records, and not into what another program is started with', async (t) => {
     const { world, connection, ask } = await makeOwn(t, PASSWORD);
     const to = connection();
@@ -240,5 +224,30 @@ describe('the password of the desktop', { concurrency: 6 }, () => {
     assert.ok(names.length > 0, 'there are records');
     assert.ok(!`${names}\n${allBytesIn(world.recordsDir)}`.includes(PASSWORD), 'it is not in the records folder');
     assert.ok(!JSON.stringify([world.calls(), world.looks(), to.arguments()]).includes(PASSWORD), 'it is in no argument');
+  });
+});
+
+// Alone: while it runs, the timers stand still for every test of this process.
+describe('the password of the desktop, at the time limit', () => {
+  test('the time limit ends the connection and what it started, also when the password was already said', async (t) => {
+    const { world, connection, ask } = await makeOwn(t, PASSWORD);
+    const [pids, alone] = [path.join(world.root, 'pids'), path.join(world.root, 'ended by itself')];
+    // After the password. Its child ends by itself after 50 seconds, and says so.
+    const stubborn = connection({
+      end: `trap '' TERM HUP; { sleep 50; : > ${quoted(alone)}; } & echo "$$ $!" > ${quoted(`${pids}.new`)}; mv ${quoted(`${pids}.new`)} ${quoted(pids)}; wait`,
+    });
+    const clock = stopTimers(t);
+
+    const asking = ask(stubborn, { timeoutMs: 3000 });
+    const ended = settledOf(asking);
+    await untilInRealTime(() => fs.existsSync(pids) || ended(), 'the connection to say the password and start its child');
+    clock.tick(3000);
+    const error = await failsWith(asking, 'desktop-timed-out');
+
+    saysNothingOf(PASSWORD, error);
+    for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
+      await untilInRealTime(() => !isAlive(pid), 'the connection and its child to be ended');
+    }
+    assert.equal(fs.existsSync(alone), false, 'the limit ended the child, it did not end by itself');
   });
 });
