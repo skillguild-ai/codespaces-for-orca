@@ -40,10 +40,11 @@ export function filesIn(folder) {
   const load = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   const readClock = () => Number(fs.readFileSync(clockFile, 'utf8'));
   // Written beside and renamed, so that a reader without the lock never sees half a number.
-  const writeClock = (ms) => {
-    fs.writeFileSync(`${clockFile}.${process.pid}`, String(ms));
-    fs.renameSync(`${clockFile}.${process.pid}`, clockFile);
+  const writeWhole = (file, text) => {
+    fs.writeFileSync(`${file}.${process.pid}`, text);
+    fs.renameSync(`${file}.${process.pid}`, file);
   };
+  const writeClock = (ms) => writeWhole(clockFile, String(ms));
 
   return {
     state: () => locked(load),
@@ -79,7 +80,7 @@ export function filesIn(folder) {
         if (readClock() === ms) return new Date(ms + (since === null ? 0 : real - since));
       }
     },
-    letClockRun: () => fs.writeFileSync(at('clock runs since'), String(realNow())),
+    letClockRun: () => writeWhole(at('clock runs since'), String(realNow())),
     /** The clock stands again where it is, and only the test (or a jump of the server's clock) moves it. */
     stopClock: () =>
       locked(() => {
