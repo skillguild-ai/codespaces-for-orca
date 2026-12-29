@@ -11,7 +11,8 @@ import { inspect } from 'node:util';
 import { PluginError } from '../core/errors.js';
 import { shortName } from '../core/foreign-text.js';
 import { openRecords } from '../core/records.js';
-import { settle, stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
+import { settle, stopTimers } from './helpers/clock.js';
+import { untilQuiet } from './helpers/quiet.js';
 import { assertNoToken, atEnd, madeUpToken, until } from './helpers/world.js';
 
 const test = it;
@@ -634,21 +635,23 @@ describe('worker.mjs', () => {
     const worker = await import('../worker.mjs');
     const seen = makeOrca();
     const clock = stopTimers(t);
-    const shown = (count) => untilInRealTime(() => seen.bar.length >= count, `update number ${count} of the status bar`);
+    const texts = () => seen.bar.map(({ text }) => text);
+    // A look reads the records, then tells the status bar: once the work is quiet, a look that was begun is told.
+    const quiet = (what) => untilQuiet(`the end of the work ${what}`);
 
     await worker.default(seen.orca);
-    await shown(1);
+    await quiet('of the start');
+    assert.deepEqual(texts(), ['1 Codespace on'], 'the number at the start');
     assert.deepEqual([[...seen.handlers.keys()].sort(), [...seen.commands.keys()]], [REQUESTS, ['show']]);
     await note(8, 'on');
     clock.tick(60_000);
-    await shown(2);
-    assert.deepEqual(seen.bar.map(({ text }) => text), ['1 Codespace on', '2 Codespaces on']);
+    await quiet('that the minute began');
+    assert.deepEqual(texts(), ['1 Codespace on', '2 Codespaces on'], 'the number after a minute');
     await worker.deactivate();
     await note(9, 'on');
     clock.tick(60_000);
-    // A look that the tick began reads the records at once: once nothing is under way, it has told the status bar.
-    await untilAtRest();
-    assert.equal(seen.bar.length, 2, 'no look after the end');
+    await quiet('after the end');
+    assert.deepEqual(texts(), ['1 Codespace on', '2 Codespaces on'], 'no look after the end');
   });
 });
 

@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { trackChildren } from './helpers/children.js';
 import { programRuns, realPause, settle, stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
 import { addRepository, LISTS, makeNoticePlace } from './helpers/notice-place.js';
+import { isQuiet, QUIET_TURNS, untilQuiet } from './helpers/quiet.js';
 import { note, runToEnd } from './helpers/waiting.js';
 import { assertAnswers, BAD, lockFolder, makeOrca, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram } from './helpers/tool-programs.js';
 import { atEnd, lockRefused, RANGER, temporaryFolder, until } from './helpers/world.js';
@@ -265,20 +266,9 @@ async function makeHome(t) {
   return place;
 }
 
-/** So many turns in a row with nothing real under way: between two steps of the same work there can be one. */
-const QUIET_TURNS = 20;
-/**
- * Nothing real is under way in this process: no work on a file, and no program but the `held` ones, which the test
- * holds on purpose. What the worker does then can only wait for a timer, or for a held program.
- */
-function isQuiet(held) {
-  const busy = process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise'].includes(what));
-  return busy.every((what) => what === 'ProcessWrap') && busy.length <= held;
-}
-
 /**
  * Waits for a condition while the timers stand still. Their time goes on only when the work waits for nothing but a
- * timer (it is quiet, see `isQuiet`): then one that waits for a lock tries again, and no program reaches its time limit,
+ * timer (it is quiet, see helpers/quiet.js): then one that waits for a lock tries again, and no program reaches its time limit,
  * because none runs but those that the test holds. Real time moves nothing. With no deadline: see helpers/waiting.js.
  */
 async function untilStill(clock, condition, what, held = () => 0) {
@@ -293,24 +283,6 @@ async function untilStill(clock, condition, what, held = () => 0) {
         clock.tick(5);
         quiet = 0;
       }
-    }
-  } finally {
-    done();
-  }
-}
-
-/**
- * Waits, while the timers stand still, until the work is quiet (`isQuiet`), with `held` programs held on purpose. A
- * program that a tick started has ended by then, and written itself down. `unless` ends the wait at once, such as a
- * call that is held although it should never have come. With no deadline: see helpers/waiting.js.
- */
-async function untilQuiet(what, { held = () => 0, unless = () => false } = {}) {
-  const done = note(what);
-  try {
-    for (let quiet = 0; quiet < QUIET_TURNS && !(await unless()); ) {
-      await nextTurn();
-      quiet = isQuiet(held()) ? quiet + 1 : 0;
-      if (quiet === 0) await realPause(5); // the end of what is under way; it decides nothing
     }
   } finally {
     done();

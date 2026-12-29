@@ -13,12 +13,16 @@ import { atEnd, temporaryFolder, until } from './helpers/world.js';
 const test = it;
 const LIMIT = 45_000;
 
-/** Runs a program under the clock, while the time flies. It writes "begun" itself, and "rang" when its timer of 45 seconds is over. */
-async function run(t, body) {
+/**
+ * Runs a program under the clock, while the time flies. It writes "begun" itself, and "rang" when its timer of 45 seconds
+ * is over; `sayAt(word)` writes the word with the time of its clock. With `clockRuns: false` the clock stands until
+ * `letRun()`: then only a jump moves it.
+ */
+async function run(t, body, { clockRuns = true } = {}) {
   const root = await temporaryFolder(t);
   const files = filesIn(path.join(root, 'small github'));
   files.create({}, Date.parse('2026-12-22T17:00:00.000Z'));
-  files.letClockRun();
+  if (clockRuns) files.letClockRun();
   files.mark('time flies');
   const [program, slow] = [path.join(root, 'program.mjs'), path.join(root, 'slow')];
   execFileSync('/usr/bin/mkfifo', [slow]); // who reads it waits until somebody writes
@@ -28,6 +32,7 @@ import fs from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 const [slow, quick] = ${JSON.stringify([slow, path.join(root, 'quick')])};
 const say = (word) => fs.writeSync(1, word + '\\n');
+const sayAt = (word) => say(word + ' ' + Date.now());
 const limit = () => setTimeout(() => say('rang'), ${LIMIT});
 ${body}
 `);
@@ -49,7 +54,12 @@ ${body}
     says: (word) => until(() => said.includes(word), `the program says "${word}"`),
     has: (word) => said.includes(word),
     /** What it said, word by word. */
-    said: () => said.split('\n').filter(Boolean),
+    said: () => said.split('\n').filter(Boolean).map((line) => line.split(' ')[0]),
+    /** The time of its clock that it said with this word. */
+    at: (word) => Number(said.split('\n').find((line) => line.startsWith(`${word} `))?.split(' ')[1]),
+    /** The time of the clock now. */
+    clock: () => files.now().getTime(),
+    letRun: () => files.letClockRun(),
     /** How far the clock went beside the time that really passed. */
     jumped: () => files.now().getTime() - from - (Date.now() - real),
   };
@@ -67,12 +77,17 @@ describe('the clock of the tool server in the tests', { concurrency: 2 }, () => 
     ['readFile of node:fs', 'new Promise((resolve) => fs.readFile(slow, resolve))'],
   ]) {
     test(`one ${what} that takes long: no jump before its end, and one after it`, async (t) => {
-      const one = await run(t, `limit(); const work = ${read}; say('begun'); await work; say('read');`);
+      const one = await run(t, `limit(); const work = ${read}; sayAt('begun'); await work; sayAt('read');`, { clockRuns: false });
       await one.says('begun');
-      // At least a second of real time, in which the clock looks again and again. A jump would go to the timer, so it rings.
+      const armed = one.at('begun');
+      // At least a second of real time, in which the clock looks again and again. It stands: only a jump could move it.
       await pause(1_000);
       assert.deepEqual([one.has('read'), one.has('rang')], [false, false], 'no jump while a file was read');
+      assert.equal(one.clock(), armed, 'the clock stood while the file was read');
       fs.writeFileSync(one.slow, 'now\n');
+      await one.says('read');
+      assert.equal(one.at('read'), armed, 'the clock stood up to the end of the read');
+      one.letRun(); // so that the timer rings also without a jump, and nothing waits for ever
       await one.says('rang');
       assert.deepEqual(one.said(), ['begun', 'read', 'rang'], 'it rang after the end of the read');
     });
@@ -82,15 +97,18 @@ describe('the clock of the tool server in the tests', { concurrency: 2 }, () => 
     const one = await run(t, `
 process.stdin.once('data', async () => {
   limit();
-  say('begun');
+  sayAt('begun');
   const end = performance.now() + 3_000;
   while (performance.now() < end) await readFile(quick, 'utf8');
-  say('read');
+  sayAt('read');
 });
-say('idle');`);
+say('idle');`, { clockRuns: false });
     await one.says('idle');
     await pause(500); // at least so long that its last looks found nothing to do
     one.child.stdin.write('go\n');
+    await one.says('read');
+    assert.equal(one.at('read'), one.at('begun'), 'the clock stood while files were read');
+    one.letRun(); // so that the timer rings also without a jump, and nothing waits for ever
     await one.says('rang');
     // A jump while it read would go to the timer, so it would ring before the reading is over.
     assert.deepEqual(one.said(), ['idle', 'begun', 'read', 'rang'], 'no jump while files were read');
