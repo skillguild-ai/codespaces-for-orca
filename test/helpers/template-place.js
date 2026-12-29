@@ -5,7 +5,10 @@
 //          that takes the keeper's call. Nothing reaches a network.
 //   sleep  as it is, but a minute is as short as the test wants it, and so is everything else above
 //          2 seconds. `said/starts` has how long it should have been.
-//   flock, setsid   written in perl, only where the system has none (macOS).
+//   date   as it is, but once the test has set the clock (`clockAt`), "now" is that time.
+//   flock  as it is, and it writes down each call that can wait for its lock (`lockWaits`). Written
+//          in perl where the system has none (macOS).
+//   setsid   written in perl, only where the system has none (macOS).
 //   apt-get, dpkg, sudo   nothing is installed and nobody becomes root. The packages are made up.
 //   pgrep  sees only what the test started with `runs`: this computer can have a real Chrome.
 // The programs of the desktop are in desktop-place.js.
@@ -403,8 +406,21 @@ if [ $# = 1 ] && [ "$seconds" -gt 2 ]; then
   exec ${onSystem('sleep')} "$(cat ${quoted(minute)})"
 fi
 exec ${onSystem('sleep')} "$@"`);
-  if (!onSystem('flock')) write(path.join(bin, 'flock'), FLOCK, { mode: 0o755 });
+  // Each call that does not give up at once can wait for another one: its process group and its words.
+  const flock = onSystem('flock') ?? write(at('said', 'flock.pl'), FLOCK, { mode: 0o755 });
+  program(path.join(bin, 'flock'), `case " $* " in *' -n '* | *' --nonblock '*) ;; *) printf '%s\\t%s\\n' "$(ps -o pgid= -p $$ | tr -d ' ')" "$*" >> ${quoted(at('said', 'lock-waits'))} ;; esac
+exec ${quoted(flock)} "$@"`);
   if (!onSystem('setsid')) write(path.join(bin, 'setsid'), SETSID(pids), { mode: 0o755 });
+  // Once the test has set the clock, `date` tells its time, in whole seconds as the real one. What asks for the time of
+  // a file or of a given moment goes to the real one.
+  const clock = at('said', 'clock');
+  program(path.join(bin, 'date'), `if [ -e ${quoted(clock)} ]; then
+  case " $* " in *' -r'* | *' --reference'* | *' -d'* | *' --date'* | *' -f'* | *' --file'*) ;; *)
+    seconds=$(($(cat ${quoted(clock)}) / 1000))
+    exec ${onSystem('date')} ${process.platform === 'linux' ? '-d "@$seconds"' : '-r "$seconds"'} "$@" ;;
+  esac
+fi
+exec ${onSystem('date')} "$@"`);
 
   // ---- Packages, root, and the names of programs
 
@@ -582,6 +598,22 @@ ${last}
     get home() {
       return env.HOME;
     },
+    /**
+     * From now on "now" is this moment, in milliseconds since 1970, for `date` and for the stand-ins of the desktop
+     * (desktop-place.js), until the test sets another. Before that, they tell the computer's time. Gives the moment.
+     */
+    clockAt: (ms) => {
+      write(clock, `${Math.floor(ms)}\n`);
+      return Math.floor(ms);
+    },
+    /** The moment of the clock that the test set, or null. */
+    clockIs: () => (fs.existsSync(clock) ? Number(fs.readFileSync(clock, 'utf8')) : null),
+    /** For a stand-in: sh that moves the clock that the test set on by these milliseconds. */
+    movesClock: (ms) => `echo "$(($(cat ${quoted(clock)}) + ${Math.floor(ms)}))" > ${quoted(`${clock}.new`)} && mv -f ${quoted(`${clock}.new`)} ${quoted(clock)}`,
+    /** sh that prints "now" in milliseconds: the clock that the test set, or the computer's. */
+    NOW_MS: `if [ -e ${quoted(clock)} ]; then cat ${quoted(clock)}; else ${process.platform === 'linux' ? `${onSystem('date')} +%s%3N` : `perl -MTime::HiRes=time -e 'printf "%d", time * 1000'`}; fi`,
+    /** The calls of flock that can wait for their lock, in their order: { group, words }. `group` is the process group. */
+    lockWaits: () => linesOf(at('said', 'lock-waits')).map((line) => line.split('\t')).map(([group, words]) => ({ group: Number(group), words })),
     /** The real sleep, for a stand-in that waits or never answers. */
     SLEEP: onSystem('sleep'),
     /** For a stand-in that waits until the test lets it go on. */

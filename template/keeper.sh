@@ -116,14 +116,14 @@ terminals() {
 # A time counts up to 12 hours from now and from when the file was written. Names that nobody here knows do
 # no harm.
 settings() {
-  local file=$state/settings.json written
+  local file=$state/settings.json written now
   [ -e "$file" ] || return
-  written=$(date -r "$file" +%s) && jq -esr --argjson written "$written" '
+  written=$(date -r "$file" +%s) && now=$(date +%s) && jq -esr --argjson written "$written" --argjson now "$now" '
     if length != 1 or (.[0] | type) != "object" then error else .[0] end
     | (if .programsCount == null then false else .programsCount end) as $count
     | if ($count | type) != "boolean" then error else .stayOnUntil end
     | if . == null then "" else . as $text | fromdate
-      | if todate != $text or . > now + 43200 or . > $written + 43200 then error elif . > now then $text else "" end end
+      | if todate != $text or . > $now + 43200 or . > $written + 43200 then error elif . > $now then $text else "" end end
     | "\($count) \(.)"' "$file" 2>/dev/null || echo damaged
 }
 

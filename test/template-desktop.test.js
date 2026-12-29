@@ -23,11 +23,8 @@ function isOnlyForMe(place, file) {
   for (let at = file; at.startsWith(`${place.root}/`); at = path.dirname(at)) if ((fs.statSync(at).mode & 0o077) === 0) return true;
   return false;
 }
-/** The input was seen: the file has this moment, to about 2 seconds. */
-function assertMoment(place, moment, what) {
-  const seen = place.seenInput();
-  assert.ok(seen !== null && Math.abs(seen - moment) <= 2500, `${what}: ${seen === null ? 'no file' : `${Math.round(seen - moment)} ms beside it`}`);
-}
+/** The clock of the test, set to a whole second of now: desktop.sh notes an input in whole seconds. */
+const clockSet = (place) => place.clockAt(Math.floor(Date.now() / 1000) * 1000);
 /** An old file desktop-input, from before this desktop. */
 function oldInput(place) {
   const at = new Date(Date.now() - 3600_000);
@@ -339,6 +336,7 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
   test('websockify never runs: the pauses grow up to 5 minutes, the rest goes on, and an input is still noted', async (t) => {
     const place = await makeDesktopPlace(t);
     place.minuteIs(0.05);
+    clockSet(place);
     place.does('websockify', 'echo "somebody else is here already" >&2; exit 1');
     place.desktop();
     const others = async () => {
@@ -365,17 +363,20 @@ ${from === Infinity ? '' : `[ $(wc -l < ${place.mark(tries)}) -ge ${from} ] || `
     assert.deepEqual(await others(), before);
     assert.equal(place.starts(SERVER).length, 1);
 
-    const moment = Date.now();
+    const moment = place.hasRun(6);
     place.inputAt(moment);
     await place.looks(3); // what came before the last of them is written down
-    assertMoment(place, moment, 'the input');
+    assert.equal(place.seenInput(), moment, 'the input');
   });
 });
 
 describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () => {
   test('a server that is slow to start is no input, and an input after it is noted at its moment', async (t) => {
     const place = await makeDesktopPlace(t);
-    place.does('server', 'export SLOW=8');
+    clockSet(place);
+    // Each server begins to count and to answer 8 seconds after its start.
+    place.does('server', `export SLOW=1\n${place.movesClock(8000)}`);
+    place.serverAnswers();
     place.desktop();
     const before = await place.up();
     await place.looks();
@@ -387,23 +388,22 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
     await place.looks();
     assert.equal(place.seenInput(), old, 'after the new start of the server');
 
-    await place.hasRun(6);
-    const moment = Date.now();
+    const moment = place.hasRun(6);
     place.inputAt(moment);
-    await waitFor(() => place.seenInput() > old, 'the input');
-    assertMoment(place, moment, 'the input');
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'the input');
   });
 
   test('an answer of xprintidle that comes 4 seconds after it looked is no input', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     const old = oldInput(place);
     place.desktop();
     await place.up();
-    await place.hasRun(5);
+    place.hasRun(5);
 
-    // One that was ended before it answered does not count: the next one is slow again.
     const slow = place.mark('was slow');
-    place.does('answer', `if [ ! -e ${slow} ]; then ${place.SLEEP} 4; : > ${slow}; fi`);
+    place.does('answer', `if [ ! -e ${slow} ]; then ${place.movesClock(4000)}; : > ${slow}; fi`);
     await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer');
     await place.looks();
 
@@ -412,71 +412,72 @@ describe('desktop.sh: when somebody was at the desktop', { concurrency: 3 }, () 
 
   test('an input keeps its moment when the answer that tells it comes 4 seconds after xprintidle looked', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     place.desktop();
     await place.up();
-    await place.hasRun(6);
+    const moment = place.hasRun(6);
 
-    // Slow are only answers that tell the input, and every second one: three that are ended because the
-    // computer is busy would be a new start.
-    const [told, slow] = [place.mark('told'), place.mark('was slow')];
-    place.does('answer', `if [ "$last" != "$began" ]; then
-  echo told >> ${told}
-  if [ $(($(wc -l < ${told}) % 2)) = 1 ] && [ ! -e ${slow} ]; then ${place.SLEEP} 4; : > ${slow}; fi
-fi`);
-    const moment = Date.now();
+    // Slow is the first answer that tells the input.
+    const slow = place.mark('was slow');
+    place.does('answer', `if [ "$last" != "$began" ] && [ ! -e ${slow} ]; then ${place.movesClock(4000)}; : > ${slow}; fi`);
     place.inputAt(moment);
     await waitFor(() => fs.existsSync(place.at('said/was slow')), 'the slow answer');
     await place.looks(); // the time never goes back, so a wrong one would still be there
 
-    assertMoment(place, moment, 'the input');
+    assert.equal(place.seenInput(), moment, 'the input');
   });
 
   test('an input gives desktop-input its moment, which stays while nothing more comes', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     place.desktop();
     await place.up();
-    await place.hasRun(8);
+    place.hasRun(8);
     const moment = place.began() + 5000;
 
     place.inputAt(moment);
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
-    assertMoment(place, moment, 'at the first look');
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'at the first look');
 
     await place.looks(10);
-    assertMoment(place, moment, 'ten looks later');
+    assert.equal(place.seenInput(), moment, 'ten looks later');
   });
 
   test('a later input moves the time on', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     place.desktop();
     await place.up();
-    await place.hasRun(5);
-    place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() !== null, 'the file desktop-input');
-    const first = place.seenInput();
-    await waitFor(() => Date.now() > first + 6000, 'some time without an input');
+    const first = place.hasRun(5);
+    place.inputAt(first);
+    await place.looks(3);
+    assert.equal(place.seenInput(), first, 'the first input');
 
-    const moment = Date.now();
+    // Some time without an input.
+    const moment = place.clockAt(first + 6000);
     place.inputAt(moment);
 
-    await waitFor(() => place.seenInput() > first + 3000, 'the later time');
-    assertMoment(place, moment, 'the later input');
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'the later input');
   });
 
   test('a start is no input: nothing is written until somebody touches it', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     place.desktop();
     await place.up();
-    await place.hasRun(6);
+    const moment = place.hasRun(6);
     await place.looks(3);
     assert.equal(place.seenInput(), null);
 
-    place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() !== null, 'the file after an input');
+    place.inputAt(moment);
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'the file after an input');
   });
 
   test('an old file stays as it is through a start and a new start of the server, until somebody touches it', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     const old = oldInput(place);
     place.desktop();
     const before = await place.up();
@@ -485,19 +486,21 @@ fi`);
 
     await place.end(before[SERVER]);
     await place.up(Object.values(before));
-    await place.hasRun(5);
+    const moment = place.hasRun(5);
     await place.looks();
     assert.equal(place.seenInput(), old, 'after the new start of the server');
 
-    place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() > old, 'the new time');
+    place.inputAt(moment);
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'the new time');
   });
 
   test('the file never goes back in time', async (t) => {
     const place = await makeDesktopPlace(t);
+    clockSet(place);
     place.desktop();
     await place.up();
-    await place.hasRun(9);
+    place.hasRun(9);
     const later = new Date(place.began() + 9000);
     fs.writeFileSync(place.input, '');
     fs.utimesSync(place.input, later, later);
@@ -507,9 +510,11 @@ fi`);
     await place.looks(4);
     assert.equal(place.seenInput(), before);
 
-    await waitFor(() => Date.now() > before + 4000, 'some time to pass');
-    place.inputAt(Date.now());
-    await waitFor(() => place.seenInput() > before, 'an input after it to count');
+    // Some time passes.
+    const moment = place.clockAt(before + 4000);
+    place.inputAt(moment);
+    await place.looks(3);
+    assert.equal(place.seenInput(), moment, 'an input after it counts');
   });
 });
 
