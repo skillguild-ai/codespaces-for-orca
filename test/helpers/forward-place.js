@@ -2,14 +2,18 @@
 // that is a real program (ssh-forward-stand-in.js), and the desktop of each, a small web server.
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { settle } from './clock.js';
+import { noted } from './waiting.js';
 import { atEnd, elsewhere, isAlive, makeWorld, startChild, until } from './world.js';
 
 export const PAGE = 'made up: the page of the desktop';
@@ -22,6 +26,71 @@ net.Server.prototype.listen = function (...args) {
   return listen.apply(this, args);
 };
 export const test = (name, work) => it(name, (t) => listening.run(new Set(), () => work(t)));
+
+// The runs of the ssh of each place, as the core started them: so a test sees at once whether one was told to end
+// (its input is closed) or killed, and whether one was started at all.
+const runsOf = new Map();
+const { spawn } = childProcess;
+childProcess.spawn = function (file, ...rest) {
+  const child = spawn.call(this, file, ...rest);
+  runsOf.get(file)?.push(child);
+  return child;
+};
+syncBuiltinESMExports();
+export const hasEnded = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/** Today's numbers of the core: the pause between two looks for the page, and the delay until ssh is killed. */
+export const PAUSE_MS = 250;
+export const KILL_AFTER_MS = 1_000;
+
+/**
+ * The clock of the ways (`forwardClock` of createCore): it stands until the test moves it with `tick`, which runs
+ * each timer that is due, in its order. A pause between two looks for the page takes no time on it and passes by
+ * itself, after a few real milliseconds that decide nothing, so that a way opens while the time stands. So does a
+ * timer of 1 ms: a look for the page that begins when its time is up already. `pending()` are the milliseconds of
+ * the timers that wait. At the end of the test its time is over: each timer runs at once, also one that is set
+ * later, so that no way waits on after a test that failed.
+ */
+function makeForwardClock() {
+  let ms = 0;
+  let isOver = false;
+  const waiting = new Set();
+  const pauses = new Set();
+  const set = []; // the milliseconds of each timer, in the order they were set
+  const run = (timer) => {
+    if (waiting.delete(timer)) timer.work();
+  };
+  const due = (to) => [...waiting].filter(({ at }) => at <= to).sort((a, b) => a.at - b.at)[0];
+  return {
+    now: () => (isOver ? Infinity : ms),
+    setTimeout(work, wait) {
+      const timer = { work, ms: wait, at: ms + wait, unref: () => timer, ref: () => timer, hasRef: () => false };
+      waiting.add(timer);
+      set.push(wait);
+      if (isOver) setImmediate(() => run(timer));
+      else if (pauses.has(wait) || wait <= 1) setTimeout(() => run(timer), 5);
+      return timer;
+    },
+    clearTimeout: (timer) => void waiting.delete(timer),
+    tick(by) {
+      const to = ms + by;
+      for (let timer = due(to); timer; timer = due(to)) {
+        ms = Math.max(ms, timer.at);
+        run(timer);
+      }
+      ms = to;
+    },
+    pending: () => [...waiting].map((timer) => timer.ms),
+    /** A mark for `setSince`: the milliseconds of each timer that was set after it. */
+    mark: () => set.length,
+    setSince: (mark) => set.slice(mark),
+    pauseIs: (pauseMs) => pauses.add(pauseMs),
+    over() {
+      isOver = true;
+      for (let timer = due(Infinity); timer; timer = due(Infinity)) run(timer);
+    },
+  };
+}
 
 /** Turns each byte around, so that nothing that only comes back by itself is taken for an answer. */
 export const turned = (bytes) => Buffer.from(bytes.map((byte) => byte ^ 0xff));
@@ -101,16 +170,19 @@ export async function makeForwardPlace(t, count = 1) {
   fs.writeFileSync(ssh, `#!/bin/sh\nexec ${[process.execPath, standIn, github].map((word) => `'${word}'`).join(' ')} "$@"\n`, { mode: 0o755 });
 
   const cores = [];
+  const clock = makeForwardClock();
+  runsOf.set(ssh, []);
   const place = {
-    world, all, ssh,
+    world, all, ssh, clock,
     /** What ssh does for the first Codespace: { connectingMs, leavingMs, says }. `says` can be a list of pieces. */
     behave(how) {
       const each = all.map(({ host, desktop }, i) => [host, { web: desktop.port, ...(i === 0 && how) }]);
       fs.writeFileSync(path.join(github, 'forward.json'), JSON.stringify(Object.fromEntries(each)));
     },
-    /** Works in the real time: programs and connections do too. */
+    /** Works in the real time, as programs and connections do, but for the ways, which go by `place.clock`. */
     core(options) {
-      const core = world.core({ ssh, now: () => new Date(), wait: (ms) => sleep(ms), ...options });
+      clock.pauseIs(options?.forwardTimes?.pauseMs ?? PAUSE_MS);
+      const core = world.core({ ssh, now: () => new Date(), wait: (ms) => sleep(ms), forwardClock: clock, ...options });
       cores.push(core);
       return core;
     },
@@ -118,6 +190,15 @@ export async function makeForwardPlace(t, count = 1) {
     leaving: () => until(() => fs.existsSync(path.join(github, 'ssh-leaves')), 'ssh to be told to end'),
     /** The runs of ssh: { pid, argv }. */
     runs: () => world.everyCall().filter(({ event }) => event === 'look'),
+    /** The runs of ssh as processes of the core, from the moment each was started. */
+    sshes: () => [...runsOf.get(ssh)],
+    /** Waits until this run of ssh is told to end, sees that its KILL delay is on the clock, and lets that delay pass. */
+    async killDelayPasses(run) {
+      await until(() => run.stdin.writableEnded || hasEnded(run) || clock.pending().includes(KILL_AFTER_MS), 'this ssh to be told to end, or its KILL delay to be on the clock');
+      await settle();
+      assert.ok(clock.pending().includes(KILL_AFTER_MS), `the KILL delay is on the clock of the test: ${clock.pending()}`);
+      clock.tick(KILL_AFTER_MS);
+    },
     /** Another process with a core that opens the way to the first one. `said('opened')` has the answer. */
     async child() {
       const child = await startChild(t, 'openDesktop', { ...world.childOptions, ssh, name: all[0].name });
@@ -130,12 +211,29 @@ export async function makeForwardPlace(t, count = 1) {
       ...[...(listening.getStore() ?? [])].filter((server) => server.listening).map((server) => `a server on ${JSON.stringify(server.address())}`),
       ...fs.readdirSync(recordsDir).filter((file) => file.endsWith('.sock')),
     ],
-    leavesNothing: () => until(() => place.left().length === 0, 'the end of ssh, the port and the socket file').catch(() => assert.deepEqual(place.left(), [])),
+    /**
+     * After the end of the ways began by itself, as the test saw: waits for the end of each ssh, sees that no port
+     * of a way is open then, lets every core finish (closeDesktops resolves only once each way is gone), and finds
+     * nothing left.
+     */
+    async leavesNothing() {
+      const told = (run) => run.stdin.writableEnded || hasEnded(run);
+      // A way that ends by the end of its ssh closes its port only then; one that was ended has closed it already.
+      const anyPort = () => place.left().some((what) => what.startsWith('a server'));
+      await until(() => place.sshes().every(told) || !anyPort(), 'every ssh to be told to end, or every port of a way to be closed');
+      for (const run of place.sshes()) assert.ok(told(run), `ssh ${run.pid} is told to end`);
+      await until(() => place.sshes().every(hasEnded), 'the end of every ssh');
+      assert.deepEqual(place.left().filter((what) => !what.endsWith('.sock')), [], 'the port closes with ssh');
+      await noted(Promise.all(cores.map((core) => core.closeDesktops())), 'closeDesktops of every core of the test');
+      assert.deepEqual(place.left(), []);
+    },
   };
   place.behave({});
-  // What a failed test left open. Before the look of `world` whether all programs ended.
+  // What a failed test left open. Before the look of `world` whether all programs ended. The time of the ways is
+  // over, so that a KILL delay passes at once.
   atEnd(t, async () => {
-    await Promise.race([Promise.allSettled(cores.map((core) => core.closeDesktops?.())), sleep(5_000)]);
+    clock.over();
+    await noted(Promise.allSettled(cores.map((core) => core.closeDesktops?.())), 'closeDesktops of every core, at the end of the test');
     for (const { pid } of place.runs()) {
       try {
         process.kill(pid, 'SIGKILL');
@@ -149,6 +247,10 @@ export async function makeForwardPlace(t, count = 1) {
 
 /** Where the servers of this test listen, as [address, port]. */
 export const addresses = () => [...listening.getStore()].filter((server) => server.listening).map((server) => server.address()).filter((at) => typeof at === 'object').map(({ address, port }) => [address, port]);
+/** The server of this test that listens at the address. */
+export const serverOf = (address) => [...listening.getStore()].find((server) => server.listening && server.address()?.port === Number(new URL(address).port));
+/** How many connections the server has now. */
+export const connectionsOf = (server) => new Promise((resolve, reject) => server.getConnections((error, count) => (error ? reject(error) : resolve(count))));
 
 /** One request with a connection of its own, which is closed after it. Gives { status, body }. */
 export function ask(address, { path: where, method = 'GET', body } = {}) {
