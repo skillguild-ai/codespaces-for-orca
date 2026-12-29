@@ -114,9 +114,9 @@ async function leftOf(root, family = new Map(), self = null) {
   );
 }
 
-async function assertNothingLeft(root, family = new Map(), small = null, callsFrom = 0) {
+function makeGhProber(small, callsFrom = 0) {
   const probed = new Set();
-  const probeAndCheck = () => {
+  return () => {
     if (!small) return;
     const calls = small.calls().slice(callsFrom);
     for (const { pid } of calls) {
@@ -135,6 +135,10 @@ async function assertNothingLeft(root, family = new Map(), small = null, callsFr
       `gh process survived after connect.sh ended: ${survived.map(({ pid }) => pid).join(', ')}`,
     );
   };
+}
+
+async function assertNothingLeft(root, family = new Map(), small = null, callsFrom = 0) {
+  const probeAndCheck = makeGhProber(small, callsFrom);
   await until(async () => {
     probeAndCheck();
     return (await leftOf(root, family)).length === 0;
@@ -413,25 +417,7 @@ export async function makePlace(t, { odd = '' } = {}) {
       const length = () => fs.statSync(at('out')).size;
       const said = () => `it said: ${run.errors.trim() || 'nothing'}`;
       let ticksSent = 0;
-      const probed = new Set();
-      const probeAndCheckGh = () => {
-        const calls = small.calls().slice(callsFrom);
-        for (const { pid: ghPid } of calls) {
-          if (!probed.has(ghPid)) {
-            probed.add(ghPid);
-            try {
-              process.kill(ghPid, 'SIGUSR1');
-            } catch {}
-          }
-        }
-        const watchedPids = new Set(calls.map(({ pid: ghPid }) => ghPid));
-        const survived = small.survived().filter(({ pid: ghPid }) => watchedPids.has(ghPid));
-        assert.deepEqual(
-          survived.map(({ pid: ghPid }) => ghPid),
-          [],
-          `gh process survived after connect.sh ended: ${survived.map(({ pid: ghPid }) => ghPid).join(', ')}`,
-        );
-      };
+      const probeAndCheckGh = makeGhProber(small, callsFrom);
       const readTrace = () => (traceFile && fs.existsSync(traceFile) ? fs.readFileSync(traceFile, 'utf8').split('\n').filter(Boolean) : []);
       const run = {
         pid,
