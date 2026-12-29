@@ -76,7 +76,10 @@ describe('a call that takes long', { concurrency: 3 }, () => {
   });
 
   test('a start that failed when nobody listened: the next same call says so at once, and the one after it starts anew', async (t) => {
-    const place = await makeServerPlace(t, { record: { power: 'off' } });
+    // The clock of the small GitHub stands: the server's limit of 45 seconds, the 30 seconds before the same start is
+    // sent again (core/power.js) and the course at GitHub all go by the jumps of the test's clock, and the real time
+    // that each look takes adds nothing to them.
+    const place = await makeServerPlace(t, { record: { power: 'off' }, clockRuns: false });
     place.world.turnOff(place.ours.name);
     courses(place, { start: [] }); // GitHub takes the order, and nothing comes of it
     const call = ['codespace_start', { codespace: place.ours.name }];
@@ -88,7 +91,8 @@ describe('a call that takes long', { concurrency: 3 }, () => {
     assert.equal(place.orders().length, orders, 'it only told what came of the first one');
 
     courses(place, { start: [[3, 'Starting'], [9, 'Available']] });
-    tells(await place.ranger(...call), /\bon\b/i);
+    const answer = tells(await place.ranger(...call), /\bis on\b/i);
+    assert.doesNotMatch(answer, UNDER_WAY, 'the start came to its end within the limit');
     assert.equal(place.onGitHub().state, 'Available');
   });
 });

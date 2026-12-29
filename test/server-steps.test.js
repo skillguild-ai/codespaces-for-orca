@@ -3,7 +3,6 @@
 // real program bin/server.js over its standard input and output, with stand-ins for `gh`, `orca` and `ssh`.
 import { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { setTimeout as pause } from 'node:timers/promises';
 import {
   branch, codeIn, lookAnswer, makeServerPlace, PERSONS_CONFIG, planIn, refuses, REPOSITORY, tells, test, turnedAway, WORDS,
 } from './helpers/server-place.js';
@@ -117,7 +116,12 @@ describe('two steps: at the same moment, and with other facts', { concurrency: 4
       const first = yes('ranger');
       await place.world.reached(hold, first);
       const [again, other] = [yes('ranger'), yes('second')];
-      await Promise.race([Promise.all([again, other]), pause(1_500)]); // time to do harm, if they would
+      // A server takes the calls in the order of their lines, and one with the same plan joins the work of the first at
+      // once: when it answers a later call, the second yes from the same chat is at that point. The one from the other
+      // chat, in a server of its own, waits for the lock of the plan as long as the core lets it, and answers, while the
+      // first one still holds the plan.
+      turnedAway(await place.call('ranger', 'codespace_none', {}, { fly: false }));
+      await other;
       place.world.release(hold);
       const answers = await place.fly(() => Promise.all([first, again, other]));
       tells(answers[0], word);
@@ -139,7 +143,9 @@ describe('two steps: at the same moment, and with other facts', { concurrency: 4
       const first = place.call('ranger', 'codespace_yes', { plan, words: WORDS }, { fly: false });
       await place.world.reached(hold, first);
       const without = [{ plan }, { plan, words: '' }, { plan, words: ' \n ' }].map((args) => place.call('ranger', 'codespace_yes', args, { fly: false }));
-      await Promise.race([Promise.all(without), pause(1_500)]); // time to do harm, if they would
+      // The server takes the calls in the order of their lines, and each begins its work, or joins one, at once: when it
+      // answers a later call, those without words are at that point while the first one is still held.
+      turnedAway(await place.call('ranger', 'codespace_none', {}, { fly: false }));
       place.world.release(hold);
       const [answer, ...refused] = await place.fly(() => Promise.all([first, ...without]));
       tells(answer, word);

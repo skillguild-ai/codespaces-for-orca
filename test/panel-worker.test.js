@@ -7,12 +7,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import { PluginError } from '../core/errors.js';
 import { shortName } from '../core/foreign-text.js';
 import { openRecords } from '../core/records.js';
-import { realPause, stopTimers } from './helpers/clock.js';
+import { settle, stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
 import { assertNoToken, atEnd, madeUpToken, until } from './helpers/world.js';
 
 const test = it;
@@ -90,7 +89,7 @@ function begin(t, { core: made = {}, call, everyMs = 3_600_000 } = {}) {
   assert.equal(typeof end, 'function', 'startPanel gives the function that ends it');
   atEnd(t, async () => {
     await end();
-    await pause(20);
+    await settle(); // Node tells of a rejection that nobody handled once the turn is over
     process.off('unhandledRejection', onUnhandled);
     assert.deepEqual(wrong, [], 'an unhandled rejection ends the worker');
   });
@@ -218,7 +217,7 @@ describe('the requests of the panel', () => {
       assert.notEqual((await worker.request('act', input)).begun, true, inspect(input));
     }
     for (const input of [{ bot: 'bot-1', what: 'all' }, undefined]) isThreeParts((await worker.request('tools', input)).error, inspect(input));
-    await pause(20);
+    await settle(); // an act that was begun calls the core without waiting for a timer
     assert.deepEqual(worker.calls, [], 'what is not known does nothing');
   });
 });
@@ -277,15 +276,15 @@ describe('what became of the last click at each Codespace', () => {
   });
 
   test('its time is that of the end, not of the click', async (t) => {
+    const [click, end] = ['2026-12-23T12:00:00.000Z', '2026-12-23T12:03:07.000Z'];
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse(click) }); // only the test moves the clock
     const waiting = Promise.withResolvers();
     const worker = make(t, { startWithEntry: () => waiting.promise });
-    const ended = worker.clicks(ONE, 'start');
-    await pause(50);
-    const before = Date.now();
+    assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: true });
+    t.mock.timers.setTime(Date.parse(end));
     waiting.resolve({ notices: [NOTICE] });
-    await ended;
-    const at = Date.parse((await worker.look())[ONE]?.at);
-    assert.ok(at >= before && at <= Date.now(), `${at - before} ms after the end`);
+    await worker.acted();
+    assert.equal((await worker.look())[ONE]?.at, end);
   });
 
   test('nothing is kept of an act with nothing to say, nor of a password, given or refused', async (t) => {
@@ -576,12 +575,16 @@ describe('the status bar', () => {
 
   test('the end stops the looks and closes the desktops', async (t) => {
     let asked = 0;
+    const clock = stopTimers(t);
     const worker = begin(t, { everyMs: EVERY, core: { countOn: async () => (asked += 1) } });
-    await until(() => asked >= 2, 'the looks');
+    await settle();
+    clock.tick(EVERY);
+    await settle();
+    assert.equal(asked, 2, 'a look at the start, and one at the time');
     await worker.end();
-    const before = asked;
-    await pause(EVERY * 5);
-    assert.equal(asked, before);
+    clock.tick(EVERY * 5);
+    await settle();
+    assert.equal(asked, 2, 'no look after the end');
     assert.deepEqual(worker.calls, [['closeDesktops']]);
   });
 });
@@ -631,19 +634,20 @@ describe('worker.mjs', () => {
     const worker = await import('../worker.mjs');
     const seen = makeOrca();
     const clock = stopTimers(t);
-    const passes = async () => { clock.tick(60_000); await realPause(400); };
+    const shown = (count) => untilInRealTime(() => seen.bar.length >= count, `update number ${count} of the status bar`);
 
     await worker.default(seen.orca);
-    const waitFor = async (count) => { for (let i = 0; i < 200 && seen.bar.length < count; i += 1) await realPause(20); };
-    await waitFor(1);
+    await shown(1);
     assert.deepEqual([[...seen.handlers.keys()].sort(), [...seen.commands.keys()]], [REQUESTS, ['show']]);
     await note(8, 'on');
-    await passes();
-    await waitFor(2);
+    clock.tick(60_000);
+    await shown(2);
     assert.deepEqual(seen.bar.map(({ text }) => text), ['1 Codespace on', '2 Codespaces on']);
     await worker.deactivate();
     await note(9, 'on');
-    await passes();
+    clock.tick(60_000);
+    // A look that the tick began reads the records at once: once nothing is under way, it has told the status bar.
+    await untilAtRest();
     assert.equal(seen.bar.length, 2, 'no look after the end');
   });
 });

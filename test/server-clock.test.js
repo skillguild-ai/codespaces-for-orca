@@ -48,6 +48,8 @@ ${body}
     child, slow,
     says: (word) => until(() => said.includes(word), `the program says "${word}"`),
     has: (word) => said.includes(word),
+    /** What it said, word by word. */
+    said: () => said.split('\n').filter(Boolean),
     /** How far the clock went beside the time that really passed. */
     jumped: () => files.now().getTime() - from - (Date.now() - real),
   };
@@ -67,12 +69,12 @@ describe('the clock of the tool server in the tests', { concurrency: 2 }, () => 
     test(`one ${what} that takes long: no jump before its end, and one after it`, async (t) => {
       const one = await run(t, `limit(); const work = ${read}; say('begun'); await work; say('read');`);
       await one.says('begun');
-      await pause(1_000); // the time in which it must not jump
-      assert.deepEqual([one.has('read'), one.has('rang')], [false, false]);
-      assert.ok(one.jumped() < 1_000, `it jumped ${one.jumped()} ms while a file was read`);
+      // At least a second of real time, in which the clock looks again and again. A jump would go to the timer, so it rings.
+      await pause(1_000);
+      assert.deepEqual([one.has('read'), one.has('rang')], [false, false], 'no jump while a file was read');
       fs.writeFileSync(one.slow, 'now\n');
       await one.says('rang');
-      assert.ok(one.has('read'));
+      assert.deepEqual(one.said(), ['begun', 'read', 'rang'], 'it rang after the end of the read');
     });
   }
 
@@ -87,13 +89,10 @@ process.stdin.once('data', async () => {
 });
 say('idle');`);
     await one.says('idle');
-    await pause(500); // so long that its last looks found nothing to do
+    await pause(500); // at least so long that its last looks found nothing to do
     one.child.stdin.write('go\n');
-    await one.says('begun');
-    await until(() => {
-      const isOver = one.has('read');
-      assert.ok(!isOver && !one.has('rang') ? one.jumped() < 1_000 : isOver, `it jumped ${one.jumped()} ms while files were read`);
-      return isOver;
-    }, 'the end of the reading');
+    await one.says('rang');
+    // A jump while it read would go to the timer, so it would ring before the reading is over.
+    assert.deepEqual(one.said(), ['idle', 'begun', 'read', 'rang'], 'no jump while files were read');
   });
 });

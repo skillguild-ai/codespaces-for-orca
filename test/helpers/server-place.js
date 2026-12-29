@@ -238,7 +238,7 @@ function startServer(t, place, session) {
  * made on GitHub. `record` changes the record of ours, and `ours` what GitHub says of it. `config` is the
  * person's SSH configuration (null: none, and no folder for it). `copy`: the branches that have the template's copy.
  */
-export async function makeServerPlace(t, { record = {}, ours: more = {}, config = PERSONS_CONFIG, connected = true, copy = [], repository = {}, ...options } = {}) {
+export async function makeServerPlace(t, { record = {}, ours: more = {}, config = PERSONS_CONFIG, connected = true, copy = [], repository = {}, clockRuns = true, ...options } = {}) {
   const ours = elsewhere(7, { name: 'hello-x5v7wq9r', displayName: 'hello one', ...more });
   const other = elsewhere(8, { repository: 'octo-person/other', name: 'old-thing-9z' });
   const world = await makeWorld(t, {
@@ -356,6 +356,7 @@ export async function makeServerPlace(t, { record = {}, ours: more = {}, config 
     world.orcaHas(HOST, []);
     world.lookSays(lookAnswer());
   }
-  world.letClockRun();
+  // With `clockRuns: false` the clock of the small GitHub stands: only the test moves it, and the server while time flies.
+  if (clockRuns) world.letClockRun();
   return place;
 }
