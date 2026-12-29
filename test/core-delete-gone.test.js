@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertPlan, test, YES } from './helpers/change-place.js';
-import { elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './helpers/world.js';
+import { acts, elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './helpers/world.js';
 
 const HOST = 'cs-one';
 const PERSONS = 'Host work\n  User me\n\n# the end, without a line break';
@@ -198,7 +198,7 @@ describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
 
     const { id } = await own.plan();
     own.world.pass(24 * HOUR - SECOND);
-    assert.deepEqual(await own.delete(id), DELETED(own));
+    assert.deepEqual(await acts(own.delete(id), 'a yes a second before the 24 hours end'), DELETED(own));
     await own.cleared();
   });
 

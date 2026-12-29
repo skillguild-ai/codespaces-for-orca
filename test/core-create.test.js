@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  allBytesIn, assertNothingOf, assertNoToken, elsewhere, everythingIn, failsWith, FOUR_CORES, HOUR, machine,
+  acts, allBytesIn, assertNothingOf, assertNoToken, elsewhere, everythingIn, failsWith, FOUR_CORES, HOUR, machine,
   madeUpToken, makeWorld, MINUTE, mixed, ORGANIZATION, SECOND, startChild, textWithTokens, TOKEN_KINDS, until, WISH,
 } from './helpers/world.js';
 
@@ -305,7 +305,7 @@ describe('create', { concurrency: 6 }, () => {
 
     const inTime = await world.plan();
     world.pass(24 * HOUR - SECOND);
-    assertOneMade(world, (await world.made(inTime)).codespace);
+    assertOneMade(world, (await acts(world.made(inTime), 'a yes a second before the 24 hours end')).codespace);
   });
 
   test('yes: a second yes to a plan that was made gives the same Codespace, also much later', async (t) => {
@@ -770,7 +770,7 @@ describe('create', { concurrency: 6 }, () => {
     world.pass(23 * HOUR);
 
     for (let i = 0; i < 2; i += 1) { // the second time, too, the person has not approved yet
-      const answer = await world.create(plan);
+      const answer = await acts(world.create(plan), 'a yes 23 hours after the showing');
       assert.equal(answer?.status, 'approval-needed');
       assert.equal(answer.url, APPROVAL_URL);
       assert.ok(answer.text.includes(APPROVAL_URL), 'the text has the link');
@@ -781,7 +781,7 @@ describe('create', { concurrency: 6 }, () => {
 
     world.changeRepository({ approvalUrl: null }); // the person approves on GitHub's page
     world.pass(24 * HOUR - SECOND); // the plan holds for 24 hours from the last answer, past the 24 hours from its showing
-    const { codespace } = await world.made(plan);
+    const { codespace } = await acts(world.made(plan), 'a yes a second before the 24 hours after the approval end');
 
     assert.equal(world.onGitHub().length, 1);
     assert.equal(codespace.displayName, plan.displayName);

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { it } from 'node:test';
 import { inspect } from 'node:util';
-import { elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './world.js';
+import { acts, elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './world.js';
 import { assertTimes } from './texts.js';
 
 export const test = it;
@@ -76,7 +76,7 @@ export function testGate({ make, plan, act, method, args, order, change, done })
 
     own.world.pass(24 * HOUR - SECOND);
     const at = new Date(own.world.now()).toISOString();
-    await act(own, { planId: one.id, yes: YES });
+    await acts(act(own, { planId: one.id, yes: YES }), 'a yes a second before the 24 hours end');
     await done(own);
     const { yes } = JSON.parse(fs.readFileSync(own.planFile(one.id), 'utf8'));
     assert.equal(yes?.words, YES);

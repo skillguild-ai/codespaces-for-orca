@@ -14,7 +14,7 @@ import { chosenOptions, readMark } from '../core/template.js';
 import { blobId, executable, link, openGit, submodule } from './helpers/git-objects.js';
 import { answerFor } from './helpers/long-text.js';
 import {
-  allBytesIn, assertNothingOf, assertNoToken, everythingIn, failsWith, HOUR, madeUpToken, makeWorld, MINUTE, SECOND, startChild, TOKEN_KINDS,
+  acts, allBytesIn, assertNothingOf, assertNoToken, everythingIn, failsWith, HOUR, madeUpToken, makeWorld, MINUTE, SECOND, startChild, TOKEN_KINDS,
 } from './helpers/world.js';
 
 const test = it;
@@ -1310,7 +1310,7 @@ describe('copy', { concurrency: 6 }, () => {
       await failsWith(write(world, plan.id), code);
       world.trouble();
       world.pass(24 * HOUR - SECOND);
-      assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
+      assertWritten(git, 'topic/one', before, plan, await acts(write(world, plan.id), 'a second call a second before the 24 hours end'));
     });
   }
 
@@ -1321,7 +1321,7 @@ describe('copy', { concurrency: 6 }, () => {
       const plan = await shown(world);
       world.pass(late);
       if (isWritten) {
-        assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
+        assertWritten(git, 'topic/one', before, plan, await acts(write(world, plan.id), 'a yes a second before the 24 hours end'));
         continue;
       }
       const heads = git.heads();
