@@ -17,7 +17,7 @@ The plugin SHALL delete a Codespace only after a yes that names it. After the de
 #### Scenario: A deletion that was begun is tried again
 
 - **WHEN** a deletion was begun and not confirmed, its plan still holds, GitHub still has the Codespace, and the call is made again with the same yes
-- **THEN** the plugin SHALL look at the Codespace again before any new order, and when what would be lost differs from the plan, or cannot be known now, also when the plan could not tell it either, it SHALL send no order and SHALL answer with a new plan that needs a new yes
+- **THEN** the plugin SHALL look at the Codespace again before any new order, and when what would be lost differs from the plan, or the new look is not complete (it is not current, or not everything could be looked at), also when the plan's look was not complete either, it SHALL send no order and SHALL answer with a new plan that needs a new yes
 
 #### Scenario: A deletion that was begun is asked for again
 
