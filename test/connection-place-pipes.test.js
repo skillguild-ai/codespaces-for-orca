@@ -1,8 +1,9 @@
 // Issue 35: the place of the connection tests starts a script "as ssh starts it". ssh gives the
-// script anonymous pipes. A named pipe (a FIFO that is a file) is no such pipe: on macOS its reader
-// can, rarely, miss the end of the stream after the last writer closed it, and the test then waits
-// for ever. Such a race cannot be forced, so this looks at what the script really gets: none of its
-// standard input, output and error may be a pipe that is a file in the filesystem.
+// script pipes without a name as its standard input and output; the helper gives a third pipe
+// without a name for standard error, as its way to capture it. None of the three may be a named pipe
+// (a FIFO that is a file): on macOS the reader of a named pipe can, rarely, miss the end of the
+// stream after the last writer closed it, and the test then waits for ever. Such a race cannot be
+// forced, so this looks at what the script really gets.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -85,7 +86,7 @@ test('the script gets anonymous pipes as its standard streams, none of them a na
   for (const { fd, dev, ino, isFIFO } of fds) {
     assert.ok(isFIFO, `fd ${fd} of the script is a pipe`);
     const file = named.find((pipe) => pipe.dev === dev && pipe.ino === ino);
-    assert.equal(file, undefined, `fd ${fd} of the script is the named pipe ${file?.path}, not an anonymous pipe as ssh gives`);
+    assert.equal(file, undefined, `fd ${fd} of the script is the named pipe ${file?.path}, not a pipe without a name`);
   }
 
   assert.equal(end.code, 0, 'the exit code of the stand-in');

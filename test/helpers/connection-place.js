@@ -164,12 +164,14 @@ async function watchFamilies() {
 }
 
 // Node gives a child sockets, and a named pipe of macOS does not always tell Node its end. ssh
-// gives real pipes: so does this, with a `cat` on each side that stands for ssh. All three streams
-// are pipes without a name: on macOS a `cat` that reads a named pipe can, rarely, wait for ever
-// after its last writer closed it (issue 35). What the script says goes to the files `out` and
-// `errors`; `out.end` and `errors.end` are there when nobody holds that stream any more and all of
-// it is in the file. Inside, fd 4 is the way to `out`, while the script's standard error goes to
-// the `cat` of `errors`. The words come from a file, so that no process but the script has the
+// gives the script real pipes as its input and output: so does this, with a `cat` on each side
+// that stands for ssh. Its standard error ssh may pass on from its own; here it is a third pipe,
+// so that the test can read it. None of the three has a name: on macOS a `cat` that reads a named
+// pipe can, rarely, wait for ever after its last writer closed it (issue 35). What the script says
+// goes to the files `out` and `errors`; `out.end` and `errors.end` are there when nobody holds that
+// stream any more and all of it is in the file. Inside, fd 4 is the way to `out`, while the
+// script's standard error goes to the `cat` of `errors`; the shell in between keeps `out` open
+// until `errors` has ended. The words come from a file, so that no process but the script has the
 // temporary folder in its command.
 const launcher = (at, words, leave) => `exec 2>/dev/null
 as() { exec /bin/sh -c 'echo $$ > "$0.new"; mv "$0.new" "$0"; cd /; exec "$@"' "$@"; }
@@ -416,10 +418,11 @@ export async function makePlace(t, { odd = '' } = {}) {
       };
 
       const isReadToTheEnd = () => ['out.end', 'errors.end'].every((name) => fs.existsSync(at(name)));
-      // For the note of a wait that does not end: which stream, and what of the script may hold it.
-      const stillOpen = () => ['out', 'errors'].filter((name) => !fs.existsSync(at(`${name}.end`))).join(' and ');
-      const stillThere = () =>
-        [...run.family].filter(([each]) => isAlive(each)).map(([each, command]) => `${each} ${command}`).join(' | ') || 'no process that was seen';
+      // For the note of a wait that does not end. Neither says who holds which stream: an end marker can wait for
+      // the other stream (see the launcher), and the processes are only those that a look at them saw. Only pids,
+      // so that no path or argument of a command goes into a log.
+      const markersPending = () => ['out.end', 'errors.end'].filter((name) => !fs.existsSync(at(name))).join(' and ');
+      const observedLive = () => [...run.family.keys()].filter(isAlive).join(', ') || 'none';
       const isSilent = () => Boolean(isOver()) && isReadToTheEnd();
       const length = () => fs.statSync(at('out')).size;
       const said = () => `it said: ${run.errors.trim() || 'nothing'}`;
@@ -544,7 +547,7 @@ export async function makePlace(t, { odd = '' } = {}) {
           await until(() => {
             probeAndCheckGh();
             return isReadToTheEnd();
-          }, () => `all that the script said; still open: ${stillOpen()}; of the script still there: ${stillThere()}`);
+          }, () => `all that the script said; end markers pending: ${markersPending()}; observed live PIDs of the script: ${observedLive()}`);
           probeAndCheckGh();
           return exited;
         },
