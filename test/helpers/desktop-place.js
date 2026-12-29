@@ -3,11 +3,13 @@
 // into `said/starts`, and `does(<name>, <sh>)` makes it do something else first.
 //   Xtigervnc       makes the socket that it is told to make and stays. As the real one, it does not
 //                   start beside another one for the same display. SLOW in its environment: it begins
-//                   to count the idle time and to answer only when the test says so (`serverAnswers`).
+//                   to count the idle time and to answer only once the test has said so (`serverAnswers`),
+//                   from then on at once.
 //   xprintidle      milliseconds since the last input that the test made with `inputAt`, or since the
-//                   server started. Both go by the clock of the test once it is set (`clockAt`). As jwm, it needs a running server, its display and its -auth file,
-//                   and waits while that one does not answer yet. `does('answer', <sh>)` runs when it
-//                   knows its answer and has not told it.
+//                   server started. Both go by the clock of the test once it is set (`clockAt`). As jwm,
+//                   it needs a running server, its display and its -auth file, and waits while that one
+//                   does not answer yet. `does('answer', <sh>)` runs when it knows its answer and has
+//                   not told it.
 //   websockify, jwm   stay
 //   tigervncpasswd  -f: changes the first 8 bytes of its input so that they can be changed back
 //   xauth           keeps what it is told in its file
