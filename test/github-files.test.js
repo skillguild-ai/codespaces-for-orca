@@ -3,6 +3,7 @@
 // that holds it, so it has no deadline: an exclusive SQLite transaction on `lock.db` in its folder.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { filesIn } from './helpers/github-files.js';
@@ -29,6 +30,66 @@ function isFree(file) {
   } finally {
     lock.close();
   }
+}
+
+// The ways in which a process can touch a file of the small GitHub without the lock.
+const TOUCHES = ['readFileSync', 'existsSync', 'statSync', 'lstatSync', 'accessSync', 'openSync'];
+
+/**
+ * Runs `work` so that the clock is stopped once in its middle: right after `work` first touches the file `name`
+ * of the small GitHub, by whichever of TOUCHES, as another process could do at that moment. Gives how often
+ * the stop came.
+ */
+function stopRightAfterTouch(t, { folder, files }, name, work) {
+  const target = path.join(folder, name);
+  const real = Object.fromEntries(TOUCHES.map((touch) => [touch, fs[touch]]));
+  const restore = () => Object.assign(fs, real);
+  t.after(restore);
+  let stops = 0;
+  for (const touch of TOUCHES) {
+    fs[touch] = function (file, ...rest) {
+      const result = real[touch].call(this, file, ...rest);
+      if (stops === 0 && String(file) === target) {
+        stops += 1; // first, as the stop touches the same files
+        files.stopClock();
+      }
+      return result;
+    };
+  }
+  try {
+    work();
+  } finally {
+    restore();
+  }
+  return stops;
+}
+
+for (const name of ['clock runs since', 'clock']) {
+  test(`stopped by another process right after the time is read from "${name}": the time read is one the clock had`, async (t) => {
+    const small = await smallGitHub(t);
+    const { folder, files } = small;
+    // The clock has run for an hour: written as the shared layout of the folder says, with no wait.
+    const since = path.join(folder, 'clock runs since');
+    fs.writeFileSync(since, String(Date.now() - 3_600_000));
+    const before = files.now().getTime();
+
+    let during;
+    let error;
+    const stops = stopRightAfterTouch(t, small, name, () => {
+      try {
+        during = files.now().getTime();
+      } catch (thrown) {
+        error = thrown;
+      }
+    });
+    const after = files.now().getTime();
+
+    assert.equal(stops, 1, `the stop came once, inside the reading of the time, right after it touched "${name}"`);
+    assert.equal(fs.existsSync(since), false, 'the clock stands');
+    if (error) assert.fail(`reading the time while the clock stopped threw: ${error.message}`);
+    assert.ok(during >= before, `the time read (${during}) is no earlier than the time before the stop (${before})`);
+    assert.ok(during <= after, `the time read (${during}) is no later than where the clock stands (${after})`);
+  });
 }
 
 test('at the same time: changes from three processes and from this one are all kept', async (t) => {
