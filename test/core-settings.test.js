@@ -800,8 +800,7 @@ describe('settings', { concurrency: 6 }, () => {
       const changes = (setting) => Array.from({ length: rounds }, (_, i) => ({ [setting]: 100 + i }));
       const children = await Promise.all(['stopAfterMinutes', 'tellBeforeEndMinutes'].map((setting) =>
         startChild(t, 'changeSettings', { ...world.childOptions, name, changes: changes(setting) })));
-      const moment = Date.now() + 50;
-      for (const child of children) child.go(moment);
+      for (const child of children) child.go();
       assert.deepEqual(await Promise.all(children.map((child) => child.done())), [[], []], 'no change was lost');
 
       const settings = name ? (await world.core().settings.of(name)).settings : await defaults(world);

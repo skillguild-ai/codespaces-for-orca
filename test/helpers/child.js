@@ -2,6 +2,7 @@
 // node child.js <job> <options as JSON>. It says "ready", waits for a line, then works.
 import { once } from 'node:events';
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
@@ -91,10 +92,9 @@ async function tryToCreate(core, planId, yes) {
   }
 }
 
-/** Waits for the word of the test, then for the moment it names: so several start as one. */
+/** Waits for the word of the test. */
 async function word() {
-  const [line] = await once(process.stdin, 'data');
-  while (Date.now() < Number(line));
+  await once(process.stdin, 'data');
 }
 
 const jobs = {
@@ -227,21 +227,24 @@ const jobs = {
     return { letGo: true };
   },
 
-  // Writes one launcher after the other, each at its moment, so that several processes write it at once.
-  // Tells for each what the call gave, and what stood in the file right after it.
-  async writeLaunchers({ calls, pauseMs }) {
+  // Writes one launcher after the other, together with the other writers: in each round it waits until all of them
+  // came to it, in the folder `meeting`, so that they write at once. Tells for each what the call gave, what stood
+  // in the file right after it, and how many writers had ended that round already when this one came to it.
+  async writeLaunchers({ calls, meeting, writers, writer }) {
     const answers = [];
-    const began = Date.now();
+    const count = (what, i) => fs.readdirSync(meeting).filter((name) => name.startsWith(`${i} ${what} `)).length;
     for (const [i, call] of calls.entries()) {
-      const moment = began + i * pauseMs;
-      await new Promise((resolve) => setTimeout(resolve, moment - Date.now() - 5));
-      while (Date.now() < moment);
+      const endedBefore = count('ended', i);
+      fs.writeFileSync(path.join(meeting, `${i} came ${writer}`), '');
+      // With no deadline: a writer that ended early fails the test, which ends this process; so does a test that is gone.
+      while (count('came', i) < writers) if (process.ppid !== startedBy) process.exit(0);
       try {
         const file = await writeLauncher(call);
-        answers.push({ file, text: fs.readFileSync(file, 'utf8') });
+        answers.push({ endedBefore, file, text: fs.readFileSync(file, 'utf8') });
       } catch (error) {
-        answers.push({ error: error.message });
+        answers.push({ endedBefore, error: error.message });
       }
+      fs.writeFileSync(path.join(meeting, `${i} ended ${writer}`), '');
     }
     return answers;
   },

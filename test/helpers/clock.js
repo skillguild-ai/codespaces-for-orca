@@ -21,8 +21,11 @@ export async function untilInRealTime(condition, what) {
   }
 }
 
-/** What this process has under way that ends by itself: programs, files, and timers that are not `unref`. */
-const underWay = () => process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise', 'Timeout'].includes(what));
+/**
+ * What this process has under way that ends by itself: programs, files, and timers that are not `unref`. The close
+ * of a FileHandle, as at the end of `fs.promises.readFile`, is a CloseReq of its own.
+ */
+const underWay = () => process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise', 'CloseReq', 'Timeout'].includes(what));
 export const programRuns = () => underWay().includes('ProcessWrap');
 
 /**

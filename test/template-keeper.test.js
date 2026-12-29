@@ -218,26 +218,27 @@ describe('keeper.sh: when it calls', { concurrency: 5 }, () => {
 
   test('a time counts up to 12 hours after now and after the file was written', async (t) => {
     const place = await makeTemplatePlace(t);
+    const now = place.clockAt(Date.UTC(2031, 0, 15, 9, 30)) / 1000;
     place.minuteIs(0.1);
     place.orca(agents([]));
     place.keeper();
     await waitFor(() => place.log().length > 1, 'the keeper to run');
     // [what, the time that is set, when the file was written, what the log says], in seconds from
-    // now. Two minutes of room, for a slow computer.
+    // now, which stands still. On the edges: 12 hours still count, one second more does not.
     const [counts, tooLate, past] = ['counts', '; settings damaged', ''];
-    const [hour, room] = [3600, 120];
+    const hour = 3600;
     for (const [what, until, writtenAt, said] of [
-      ['just inside 12 hours', 12 * hour - room, 0, counts],
-      ['just outside 12 hours', 12 * hour + room, 0, tooLate],
-      ['written long ago, inside 12 hours after that', hour, -11 * hour + room, counts],
-      ['written long ago, outside 12 hours after that', hour, -11 * hour - room, tooLate],
-      ['inside 12 hours after a file from the future, but not after now', 13 * hour, 5 * hour, tooLate],
-      ['a little left', room, 0, counts],
-      ['a little ago', -room, 0, past],
+      ['just inside 12 hours', 12 * hour, 0, counts],
+      ['just outside 12 hours', 12 * hour + 1, 0, tooLate],
+      ['written long ago, inside 12 hours after that', hour, -11 * hour, counts],
+      ['written long ago, outside 12 hours after that', hour, -11 * hour - 1, tooLate],
+      ['inside 12 hours after a file from the future, but not after now', 12 * hour + 1, 5 * hour, tooLate],
+      ['a little left', 1, 0, counts],
+      ['a little ago', -1, 0, past],
       ['days ago', -100 * hour, 0, past],
     ]) {
-      const time = inSeconds(0, until);
-      place.stayOn(time, { writtenAt: inSeconds(0, writtenAt) });
+      const time = now + until;
+      place.stayOn(time, { writtenAt: now + writtenAt });
       if (said === counts) await says(place, `call ok; agents: none; stay on until ${utc(time)}`, what);
       else await saysWithoutCall(place, `nobody at work; agents: none${said}`, what);
     }
