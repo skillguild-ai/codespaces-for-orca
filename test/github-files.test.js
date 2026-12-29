@@ -92,6 +92,100 @@ for (const name of ['clock runs since', 'clock']) {
   });
 }
 
+const FIVE_HOURS = 5 * 3_600_000;
+
+/**
+ * Runs `work` so that another process reads the time in the middle of each write to a file of the small GitHub:
+ * when a write begins, the file is first left as the operating system leaves it at that moment, there and empty,
+ * and the time is read; when a file is renamed into the folder, the time is read just before and just after.
+ * Gives every time read, with where it was read.
+ */
+function readInEachWrite(t, { folder, files }, work) {
+  const real = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  const restore = () => Object.assign(fs, real);
+  t.after(restore);
+  const inFolder = (file) => typeof file !== 'object' && String(file).startsWith(`${folder}${path.sep}`);
+  const reads = [];
+  let reading = false; // the reads touch the same files: they are not read in again
+  const read = (where, file) => {
+    if (reading) return;
+    reading = true;
+    try {
+      reads.push({ where, file: path.basename(String(file)), ms: files.now().getTime() });
+    } catch (error) {
+      reads.push({ where, file: path.basename(String(file)), error: error.message });
+    } finally {
+      reading = false;
+    }
+  };
+  fs.writeFileSync = function (file, ...rest) {
+    if (!reading && inFolder(file)) {
+      real.writeFileSync.call(this, file, '');
+      read('in a write', file);
+    }
+    return real.writeFileSync.call(this, file, ...rest);
+  };
+  fs.renameSync = function (from, to, ...rest) {
+    const watched = !reading && inFolder(to);
+    if (watched) read('before a rename', to);
+    const result = real.renameSync.call(this, from, to, ...rest);
+    if (watched) read('after a rename', to);
+    return result;
+  };
+  try {
+    work();
+  } finally {
+    restore();
+  }
+  return reads;
+}
+
+async function standingAt(t, ms) {
+  const folder = path.join(await temporaryFolder(t), 'small github');
+  const files = filesIn(folder);
+  files.create({ count: 0 }, ms);
+  return { folder, files };
+}
+
+const shown = (reads) => JSON.stringify(reads);
+
+test('read by another process while the clock is let run: each time read is one the clock had', async (t) => {
+  const small = await standingAt(t, FIVE_HOURS);
+  const { folder, files } = small;
+  assert.equal(files.now().getTime(), FIVE_HOURS, 'the clock stands at five hours');
+
+  const reads = readInEachWrite(t, small, () => files.letClockRun());
+  const after = files.now().getTime();
+
+  assert.ok(reads.some((read) => read.where === 'in a write'), `the time was read in the middle of a write: ${shown(reads)}`);
+  for (const read of reads) {
+    if (read.error) assert.fail(`reading the time ${read.where} of "${read.file}" threw: ${read.error}`);
+    assert.ok(read.ms >= FIVE_HOURS, `the time read ${read.where} of "${read.file}" (${read.ms}) is no earlier than where the clock stood (${FIVE_HOURS})`);
+    // The clock ran for a few ms at most: a minute above leaves room for any machine, and a time far from it is wrong.
+    assert.ok(read.ms <= FIVE_HOURS + 60_000, `the time read ${read.where} of "${read.file}" (${read.ms}) is within a minute of where the clock stood (${FIVE_HOURS})`);
+    assert.ok(read.ms <= after, `the time read ${read.where} of "${read.file}" (${read.ms}) is no later than the time right after (${after})`);
+  }
+  const since = path.join(folder, 'clock runs since');
+  assert.ok(fs.existsSync(since), 'the clock runs: "clock runs since" is there');
+  const text = fs.readFileSync(since, 'utf8');
+  assert.ok(text.trim() !== '' && Number.isFinite(Number(text)) && Number(text) > 0, `"clock runs since" holds a time (${JSON.stringify(text)})`);
+});
+
+test('read by another process while the clock is moved forward: each time read is the old one or the new one', async (t) => {
+  const small = await standingAt(t, FIVE_HOURS);
+  const { files } = small;
+  const moved = FIVE_HOURS + 60_000;
+
+  const reads = readInEachWrite(t, small, () => files.advance(60_000));
+
+  assert.ok(reads.some((read) => read.where === 'in a write'), `the time was read in the middle of a write: ${shown(reads)}`);
+  for (const read of reads) {
+    if (read.error) assert.fail(`reading the time ${read.where} of "${read.file}" threw: ${read.error}`);
+    assert.ok(read.ms === FIVE_HOURS || read.ms === moved, `the time read ${read.where} of "${read.file}" (${read.ms}) is the old one (${FIVE_HOURS}) or the new one (${moved})`);
+  }
+  assert.equal(files.now().getTime(), moved, 'the clock stands a minute later');
+});
+
 test('at the same time: changes from three processes and from this one are all kept', async (t) => {
   const { folder, files } = await smallGitHub(t);
   const children = await Promise.all([1, 2, 3].map(() => startChild(t, 'countOnGitHub', { github: folder, times: 50 })));
