@@ -9,7 +9,6 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as pause } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { everyFile } from './helpers/check-place.js';
 import { makeDesktopPlace } from './helpers/desktop-place.js';
@@ -2387,8 +2386,10 @@ exec ${onSystem(name)} "$@"`);
   test('two starts at the same time: the settings are as after one', async (t) => {
     await atEachStep(t, null, async (place, n, ended) => {
       const second = place.launch('bash', [place.script('start.sh')]);
-      // It comes to its end while the first one stands, or waits for it. Nobody can see which, so it gets a moment.
-      await Promise.race([second.ended, pause(1500, null, { ref: false })]);
+      // It comes to its end while the first one stands, or it waits for a lock itself.
+      let over = false;
+      second.ended.then(() => (over = true));
+      await waitFor(() => over || place.lockWaits().some(({ group }) => group === second.pid), 'the second start to end or to wait for a lock');
       place.letGo('go-on');
       for (const each of [ended, second.ended]) assert.equal((await each).code, 0);
       await place.settled();

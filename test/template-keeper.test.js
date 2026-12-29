@@ -182,15 +182,16 @@ describe('keeper.sh: when it calls', { concurrency: 5 }, () => {
 
   test('a set time runs out by itself', async (t) => {
     const place = await makeTemplatePlace(t);
+    const now = place.clockAt(Date.UTC(2031, 0, 15, 9, 30)) / 1000;
     place.orca(agents([]));
     place.keeper();
     await waitFor(() => place.log().length > 1, 'the keeper to run');
-    const until = inSeconds(0, 10);
-    place.stayOn(until);
+    const until = now + 60;
+    place.stayOn(until, { writtenAt: now });
+    await says(place, `call ok; agents: none; stay on until ${utc(until)}`, 'the time counts');
 
-    await waitFor(() => place.log().at(-1).endsWith(` call ok; agents: none; stay on until ${utc(until)}`), 'the time to count');
-    await waitFor(() => Date.now() > (until + 1) * 1000, 'the time to be over');
-
+    // It counts only while it is later than now.
+    place.clockAt(until * 1000);
     await saysWithoutCall(place, 'nobody at work; agents: none', 'the time is over');
   });
 
