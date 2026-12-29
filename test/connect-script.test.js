@@ -15,7 +15,7 @@ const it = nodeIt;
 
 /** Exit code 1, a sentence on standard error, nothing on standard output, nothing left. */
 async function refuses(run, { what = 'its start', flushTicks = false, forbidPause = false } = {}) {
-  const end = await run.ends(what, { flushTicks, forbidPause });
+  const end = await run.ends(what, { flushTicks, forbidPause, forbidConnect: true });
   assert.equal(end.code, 1, 'the exit code');
   assert.match(run.errors, /\w+ \w+ \w+/, 'it says why on standard error');
   assert.equal(run.out().toString('latin1'), '', 'nothing on standard output');
