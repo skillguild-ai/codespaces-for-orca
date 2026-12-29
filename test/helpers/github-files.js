@@ -61,8 +61,24 @@ export function filesIn(folder) {
       fs.writeFileSync(callsFile, '');
       writeClock(ms);
     },
-    /** The clock stands, and only the test moves it. After `letClockRun` it also goes on by itself. */
-    now: () => new Date(readClock() + (fs.existsSync(at('clock runs since')) ? realNow() - Number(fs.readFileSync(at('clock runs since'), 'utf8')) : 0)),
+    /**
+     * The clock stands, and only the test moves it. After `letClockRun` it also goes on by itself.
+     * Read without the lock, so another process may stop the clock in the middle: `stopClock` writes the clock and
+     * then removes "clock runs since". When the clock changed meanwhile, the two reads do not belong together: read again.
+     */
+    now() {
+      for (;;) {
+        const ms = readClock();
+        let since = null;
+        try {
+          since = Number(fs.readFileSync(at('clock runs since'), 'utf8'));
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        const real = realNow();
+        if (readClock() === ms) return new Date(ms + (since === null ? 0 : real - since));
+      }
+    },
     letClockRun: () => fs.writeFileSync(at('clock runs since'), String(realNow())),
     /** The clock stands again where it is, and only the test (or a jump of the server's clock) moves it. */
     stopClock: () =>
