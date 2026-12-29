@@ -11,7 +11,7 @@ import { checkCodespace } from './check.js';
 import { WAY_ERRORS } from './connection.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
-import { losses, lossText, nameOf } from './losses.js';
+import { losses, lossText, nameOf, onlyThere } from './losses.js';
 import { clock } from './on-time.js';
 import { holdsUntil } from './plan.js';
 import { codespaceOf, DELETED, holds, mustHold, PLAN_WAIT_MS, replace, sameAccount, withPlan } from './two-steps.js';
@@ -162,6 +162,8 @@ export async function isBeingDeleted(core, id) {
 }
 
 const isKnown = ({ looked, lost }) => ['now', 'before'].includes(looked) && Boolean(lost);
+// Current, and everything there looked at: what the plan's warning that not everything could be looked at goes by.
+const isComplete = (plan) => isKnown(plan) && Boolean(plan.look) && onlyThere(plan.look.answer, plan.lost).isWhole;
 
 // What the person said yes to. That it is the same Codespace of the same account is clear before. An agent
 // at work now that was not in the plan counts too; one that stopped does not. Agents are told apart by their
@@ -215,8 +217,8 @@ async function goOn(core, file, plan, order) {
   if (!holds(core, plan)) {
     return replace(core, file, plan, fresh, 'The deletion plan is older than 24 hours. GitHub still has the Codespace, and it may have been used since.');
   }
-  // The yes was to what the plan said. A look that cannot tell what is there now is never enough for it.
-  if (!isKnown(fresh) || !samePromise(plan, fresh)) return replace(core, file, plan, fresh, CHANGED);
+  // The yes was to what the plan said. A look that is not complete is never enough for it.
+  if (!isComplete(fresh) || !samePromise(plan, fresh)) return replace(core, file, plan, fresh, CHANGED);
   return remove(core, file, plan, order, { isFirst: false });
 }
 
