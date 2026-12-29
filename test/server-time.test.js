@@ -62,7 +62,9 @@ describe('a call that takes long', { concurrency: 3 }, () => {
   });
 
   test('a stop: under way after 45 seconds, and the same call again gives its end; one order goes out', async (t) => {
-    const place = await makeServerPlace(t);
+    // The clock of the small GitHub stands: the server's limit of 45 seconds and the course at GitHub go by the jumps
+    // of the test's clock, and the real time that the start of the server and each look take adds nothing to them.
+    const place = await makeServerPlace(t, { clockRuns: false });
     courses(place, { stop: [[3, 'ShuttingDown'], [70, 'Shutdown']] });
     const call = ['codespace_stop', { codespace: place.ours.name }];
     const from = place.world.now();
