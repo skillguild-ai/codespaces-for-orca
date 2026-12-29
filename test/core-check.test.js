@@ -113,7 +113,8 @@ describe('check: a Codespace that is on', { concurrency: 6 }, () => {
     const began = world.now();
     // An hour passes while the script runs.
     const clock = path.join(world.childOptions.github, 'clock');
-    const to = connection(goodAnswer(), { sh: `printf ${began + HOUR} > ${quoted(clock)}` });
+    // Written beside and renamed, so that a reader at that moment never sees half a number.
+    const to = connection(goodAnswer(), { sh: `printf ${began + HOUR} > ${quoted(`${clock}.new`)} && mv ${quoted(`${clock}.new`)} ${quoted(clock)}` });
 
     const answer = await check(to);
 
