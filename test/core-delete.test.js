@@ -10,10 +10,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPlan, makeOwn, test, testGate, YES } from './helpers/change-place.js';
-import { elsewhere, failsWith, HOUR, MINUTE, SECOND } from './helpers/world.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
+import { elsewhere, failsWith, HOUR, MINUTE, SECOND, settledOf } from './helpers/world.js';
 import { assertInWords, reasonsOfTheLook } from './helpers/texts.js';
 
 const HOST = 'cs-one';
+// The longest time that setTimeout keeps, about 24 days: a limit for a test that is not about the limit.
+const NO_LIMIT = 2 ** 31 - 1;
 const names = (count) => Array.from({ length: count }, (_, i) => `file-${String(i + 1).padStart(2, '0')}.txt`);
 const nothingIn = (where) => ({
   path: where, known: true, remotes: [{ name: 'origin', address: 'github.com/octo-person/hello.git', answered: true }],
@@ -394,17 +397,16 @@ describe('the question before a deletion', { concurrency: 8 }, () => {
   for (const [name, how] of [
     ['the connection breaks', (own) => own.says(fullAnswer(), 'exit 255')],
     ['the answer makes no sense', (own) => own.says({ check: 2 })],
-    ['it takes too long', (own) => own.says(fullAnswer(), 'exec sleep 600')],
     ['the record is damaged', (own) => fs.writeFileSync(path.join(own.world.recordsDir, `${own.id}.json`), '{"id":')],
   ]) {
     test(`the look fails, ${name}: said, what is there is not known, and the person can still delete it`, async (t) => {
       const own = await make(t);
       how(own);
-      const plan = await own.plan({ timeoutMs: 1500 });
+      const plan = await own.plan({ timeoutMs: NO_LIMIT });
       assert.deepEqual([plan.looked, plan.look, plan.lost], ['failed', null, null]);
       assert.match(plan.text, /not know/i);
       assert.equal(own.orders(), 0);
-      assert.equal((await own.delete(plan.id, { timeoutMs: 1500 })).status, 'deleted');
+      assert.equal((await own.delete(plan.id, { timeoutMs: NO_LIMIT })).status, 'deleted');
       assert.equal(own.onGitHub(), null);
     });
   }
@@ -432,6 +434,32 @@ describe('the question before a deletion', { concurrency: 8 }, () => {
     assert.equal(fs.readFileSync(own.world.sshConfig, 'utf8'), ssh);
     assert.deepEqual(await own.world.records.read(own.stranger.id), { status: 'missing' });
     assert.ok(own.onGitHub());
+  });
+});
+
+// Alone: while it runs, the timers stand still for every test of this process.
+describe('the question before a deletion, at the time limit', () => {
+  test('the look fails, it takes too long: said, what is there is not known, and the person can still delete it', async (t) => {
+    const own = await make(t);
+    // It answers well after 50 seconds, unless something ends it.
+    own.says(fullAnswer(), 'sleep 50');
+    const clock = stopTimers(t);
+    /** Starts the call, and moves the time on once its look runs. */
+    const atTheLimit = async (call) => {
+      const runs = own.runs();
+      const running = call();
+      const ended = settledOf(running);
+      await untilInRealTime(() => own.runs() > runs || ended(), 'the look to run');
+      clock.tick(1500);
+      return running;
+    };
+
+    const plan = await atTheLimit(() => own.plan({ timeoutMs: 1500 }));
+    assert.deepEqual([plan.looked, plan.look, plan.lost], ['failed', null, null]);
+    assert.match(plan.text, /not know/i);
+    assert.equal(own.orders(), 0);
+    assert.equal((await atTheLimit(() => own.delete(plan.id, { timeoutMs: 1500 }))).status, 'deleted');
+    assert.equal(own.onGitHub(), null);
   });
 });
 

@@ -8,6 +8,19 @@ const realTimeout = setTimeout;
 /** Real time, also while the timers stand still. */
 export const realPause = (ms) => new Promise((resolve) => realTimeout(resolve, ms));
 
+/**
+ * Waits for a condition, also while the timers stand still: real time goes by between two looks, and the time of
+ * the test stays where it is. With no deadline: see waiting.js.
+ */
+export async function untilInRealTime(condition, what) {
+  const done = note(what);
+  try {
+    while (!(await condition())) await realPause(5);
+  } finally {
+    done();
+  }
+}
+
 /** What this process has under way that ends by itself: programs, files, and timers that are not `unref`. */
 const underWay = () => process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise', 'Timeout'].includes(what));
 export const programRuns = () => underWay().includes('ProcessWrap');

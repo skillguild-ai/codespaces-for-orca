@@ -12,6 +12,7 @@ import { inspect } from 'node:util';
 import {
   answerWith, assertNothingPrivate, fakeToken, idOf, LABELS, makeScriptPlace, makeSignInsWorld, PRIVATE, programOf, SCRIPT, TOOLS,
 } from './helpers/sign-ins-place.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { server, sshHost } from './helpers/notice-place.js';
 import { allBytesIn, assertNothingOf, elsewhere, everythingIn, failsWith, HOUR, isAlive, lockRefused, MINUTE, settledOf, until } from './helpers/world.js';
 import { assertTimes } from './helpers/texts.js';
@@ -186,19 +187,6 @@ describe('the sign-ins: the script gives no answer', { concurrency: 6 }, () => {
     assertNothingDone(place);
   });
 
-  test('the time limit ends the connection and what it started', async (t) => {
-    const place = await makeSignInsWorld(t);
-    for (const [method, call] of Object.entries(CALLS)) {
-      const pids = path.join(place.world.root, `pids of ${method}`);
-      const connection = place.connection(answerWith(), { sh: `trap '' TERM HUP; sleep 600 & echo "$$ $!" > '${pids}.new'; mv '${pids}.new' '${pids}'; wait` });
-      await failsWith(call(place, { connection, timeoutMs: 3000 }), 'sign-ins-timed-out');
-      // On a busy computer the limit can come before the first line of the program.
-      const started = fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number) : [];
-      for (const pid of started) await until(() => !isAlive(pid), 'the connection and its child to be ended');
-    }
-    assertNothingDone(place);
-  });
-
   test('an answer of another form is refused', async (t) => {
     const place = await makeSignInsWorld(t);
     const good = JSON.stringify(answerWith());
@@ -228,6 +216,29 @@ describe('the sign-ins: the script gives no answer', { concurrency: 6 }, () => {
           throw error;
         });
       }
+    }
+    assertNothingDone(place);
+  });
+});
+
+// Alone: while it runs, the timers stand still for every test of this process.
+describe('the sign-ins: the script gives no answer, at the time limit', () => {
+  test('the time limit ends the connection and what it started', async (t) => {
+    const place = await makeSignInsWorld(t);
+    const clock = stopTimers(t);
+    for (const [method, call] of Object.entries(CALLS)) {
+      const [pids, alone] = [path.join(place.world.root, `pids of ${method}`), path.join(place.world.root, `${method} ended by itself`)];
+      // Its child ends by itself after 50 seconds, and says so.
+      const connection = place.connection(answerWith(), { sh: `trap '' TERM HUP; { sleep 50; : > '${alone}'; } & echo "$$ $!" > '${pids}.new'; mv '${pids}.new' '${pids}'; wait` });
+      const asking = call(place, { connection, timeoutMs: 3000 });
+      const ended = settledOf(asking);
+      await untilInRealTime(() => fs.existsSync(pids) || ended(), `${method}: the connection to start its child`);
+      clock.tick(3000);
+      await failsWith(asking, 'sign-ins-timed-out');
+      for (const pid of fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number)) {
+        await untilInRealTime(() => !isAlive(pid), `${method}: the connection and its child to be ended`);
+      }
+      assert.equal(fs.existsSync(alone), false, `${method}: the limit ended the child, it did not end by itself`);
     }
     assertNothingDone(place);
   });

@@ -9,8 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { writeLauncher } from '../core/tool-launcher.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { assertAnswers, lockFolder, namedIn, NO_RIGHTS, onlyThere, pretendBun, SERVER, writeHanging, writeProgram, writeSlow } from './helpers/tool-programs.js';
-import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, until } from './helpers/world.js';
+import { atEnd, botOf, everythingIn, failsWith, makeWorld, RANGER, settledOf, until } from './helpers/world.js';
 
 const test = (name, work, options) => it(name, options, work);
 const SCOUT = botOf('0a000000-0000-4000-8000-0000000000b2', 'Scout');
@@ -266,10 +267,24 @@ describe('the tools of a bot, when the script that starts them is missing', () =
     const hanging = writeHanging(t, path.join(first, 'node'));
     onlyThere(t, { PATH: [first, path.dirname(node)] });
     fs.rmSync(launcher);
+    const clock = stopTimers(t);
 
-    let timer;
-    const tooLate = new Promise((resolve) => { timer = setTimeout(resolve, 20_000, 'no answer within 20 seconds'); });
-    const answer = await Promise.race([core.botTools(RANGER.id), tooLate]).finally(() => clearTimeout(timer));
+    let answer;
+    // Also when an assertion fails here: the end of the test waits on timers that must go again.
+    try {
+      const looking = core.botTools(RANGER.id);
+      const ended = settledOf(looking);
+      await untilInRealTime(() => hanging.started().length > 0 || ended(), 'the program that hangs to be tried');
+      assert.equal(ended(), false, 'no answer while it hangs');
+      // The one tick fires a shorter limit too, and the next program runs on a clock that stands: so the limits set are counted.
+      assert.equal(clock.timesSet(5_000), 1, 'the program that hangs has five seconds to answer');
+      // The seconds that the name of the test allows: 5, the time that a program has to answer.
+      clock.tick(5_000);
+      answer = await looking;
+      assert.equal(clock.timesSet(5_000), 2, 'the next program has its own five seconds too');
+    } finally {
+      clock.letGo();
+    }
     assert.deepEqual(answer, { hasTools: false, isOwn: false });
     assert.ok(hanging.started().length > 0, 'it was tried');
     assert.equal(namedIn(launcher)?.program, node);
