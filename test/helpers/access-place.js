@@ -20,7 +20,7 @@ import { atEnd, isAlive, temporaryFolder, until } from './world.js';
 export const SCRIPT = fileURLToPath(new URL('../../core/access.sh', import.meta.url));
 export const REPOSITORY = 'octo-person/other';
 /** Longer than any run needs that does not hang. */
-const LONG = 100;
+const LONG = 3600;
 
 const quoted = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 const linesOf = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
@@ -80,11 +80,19 @@ exec ${quoted(real)} "$@"
 
   Object.assign(place, {
     /** For a connection of the core: the same computer. */
-    env: { PATH: `${tools}:/usr/bin:/bin`, HOME: home, TMPDIR: tmp, GIT_CONFIG_SYSTEM: system },
+    env: {
+      PATH: `${tools}:${place.timeout.dir}:/usr/bin:/bin`,
+      HOME: home,
+      TMPDIR: tmp,
+      GIT_CONFIG_SYSTEM: system,
+      CODESPACES_FOR_ORCA_CLOCK: place.timeout.clock,
+    },
 
     /** Where github.com is from now on: for all, or with a second address for reading alone. */
     gitHubIs(pushing, reading = pushing) {
-      [forReading, forPushing] = [reading, pushing === reading ? null : pushing];
+      const p = String(pushing);
+      const r = String(reading);
+      [forReading, forPushing] = [r, p === r ? null : p];
       writeSystem();
     },
     folder: `${place.github}/`,
@@ -131,6 +139,7 @@ exec ${quoted(real)} "$@"
      */
     async raw({ seconds = LONG, env = {} } = {}) {
       assert.ok(fs.existsSync(SCRIPT), 'the script core/access.sh is missing');
+      place.timeout.reset();
       for (const file of [commands, repos, pushed]) fs.rmSync(file, { force: true });
       const [homeBefore, thereBefore] = [everyFile(home), contentOf(place.github)];
       const { child, ended } = ownSleep.run(() => spawn('/bin/bash', ['-s'], { env: { ...place.env, ...env }, cwd: at(), detached: true }));
@@ -183,7 +192,9 @@ exec ${quoted(real)} "$@"
  * { status, body, hangs }. What it says as plain text, git shows in lines with "remote: ". Gives its address.
  */
 export async function serverThat(t, { status = 200, body = '', headers = {}, hangs = false }) {
+  const seen = [];
   const server = http.createServer((request, response) => {
+    seen.push({ method: request.method, url: request.url });
     if (hangs) return;
     response.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers });
     response.end(body);
@@ -194,7 +205,23 @@ export async function serverThat(t, { status = 200, body = '', headers = {}, han
     server.closeAllConnections();
     server.close();
   });
-  return `http://127.0.0.1:${server.address().port}/`;
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  return Object.assign(new String(url), {
+    url,
+    requests: () => [...seen],
+    async waitForRequest(count = 1, { while: caller } = {}) {
+      let settled = false;
+      if (caller) {
+        Promise.resolve(caller).then(() => { settled = true; }, () => { settled = true; });
+      }
+      await until(() => {
+        if (seen.length >= count) return true;
+        assert.ok(!settled, `the script ended before the server received ${count} request(s) (got ${seen.length})`);
+        return false;
+      }, `the server at ${url} to receive ${count} request(s)`);
+      return [...seen];
+    },
+  });
 }
 /** Nothing listens here. */
 export const NOBODY = 'http://127.0.0.1:1/';

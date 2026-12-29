@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { makeAccessPlace, NOBODY, serverThat } from './helpers/access-place.js';
-import { isAlive } from './helpers/world.js';
+import { isAlive, until } from './helpers/world.js';
 
 const test = it;
 const NOT_FOUND = { status: 404, body: 'Repository not found.\n' };
@@ -316,46 +316,249 @@ exit 128`;
   test('what hangs is ended, also when it does not want to, and the answer still comes', async (t) => {
     const place = await makeAccessPlace(t);
     await place.repository();
-    // It writes both process ids down, so that the check for programs left running sees them.
-    const pids = place.at('pids');
-    const stubborn = `trap '' TERM HUP INT; sleep 600 & echo "$$" >> '${pids}'; echo "$!" >> '${pids}'; while :; do sleep 1; done`;
     const silent = await serverThat(t, { hangs: true });
     const refuses = await serverThat(t, NOT_FOUND);
-    for (const [name, { reading = place.folder, pushing = reading, git = [], helper = says('valid') }, read] of [
-      ['GitHub never answers', { reading: silent }, false],
-      ['git, for both', { git: ['ls-remote', 'push'] }, false],
-      ['git, when it pushes', { git: ['push'] }, true],
-      ['the helper', { reading: refuses, helper: place.HANG }, false],
-      ['the helper, which does not want to end', { reading: refuses, helper: stubborn }, false],
-    ]) {
-      place.gitHubIs(pushing, reading);
-      for (const command of ['ls-remote', 'push']) place.doesInstead(command, git.includes(command) ? stubborn : null);
-      place.settings({ helpers: [place.helper(helper)] });
-      assertTold(await place.run({ seconds: 20 }), { read, push: false, reason: 'not-reached' }, name);
+
+    // 1. GitHub never answers: ls-remote hits the 20s script budget, leaving no time for push.
+    {
+      place.gitHubIs(silent);
+      place.doesInstead('ls-remote', null);
+      place.doesInstead('push', null);
+      place.settings({ helpers: [place.helper(says('valid'))] });
+      const running = place.run({ seconds: 20 });
+      let settled = false;
+      running.then(() => { settled = true; }, () => { settled = true; });
+      const lsCall = await place.timeout.waitForCall((c) => c.argv.includes('ls-remote'), 'git ls-remote', { while: running });
+      assert.equal(lsCall.duration, 20, 'GitHub never answers: ls-remote is clamped to 20s');
+      assert.equal(lsCall.grace, 2, 'GitHub never answers: timeout uses -k 2');
+      await silent.waitForRequest(1, { while: running });
+      await place.timeout.expire(lsCall);
+      // If the script fails to cut off push when left < 1, expire any spurious push call so the test fails by assertion, not hang.
+      const expiredPush = new Set();
+      while (!settled) {
+        const next = await until(() => {
+          const call = place.timeout.calls().find((c) => c.argv.includes('push') && !expiredPush.has(c.id));
+          if (call) return call;
+          return settled ? 'done' : null;
+        }, 'end of access.sh or spurious push call');
+        if (next === 'done') break;
+        expiredPush.add(next.id);
+        await place.timeout.expire(next);
+      }
+      assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'GitHub never answers');
+      assert.equal(expiredPush.size, 0, 'GitHub never answers: whole budget exhausted, push must not start under timeout');
     }
-    assert.ok(place.hanging().length > 0, 'something hung');
+
+    // 2. git, for both: both ls-remote and push ignore TERM and spawn grandchildren.
+    {
+      const stubbornRead = place.stubborn();
+      const stubbornPush = place.stubborn();
+      place.gitHubIs(place.folder);
+      place.doesInstead('ls-remote', stubbornRead.sh);
+      place.doesInstead('push', stubbornPush.sh);
+      place.settings({ helpers: [place.helper(says('valid'))] });
+      const running = place.run({ seconds: 60 });
+
+      const lsCall = await place.timeout.waitForCall((c) => c.argv.includes('ls-remote'), 'stubborn ls-remote', { while: running });
+      assert.equal(lsCall.duration, 25, 'git, for both: ls-remote gets 25s');
+      assert.equal(lsCall.grace, 2, 'git, for both: timeout uses -k 2');
+      const readProc = await stubbornRead.waitReady(1, { while: running });
+      await place.timeout.expire(lsCall);
+      await readProc.waitForTerm({ while: running });
+      assert.ok(isAlive(readProc.pid) && isAlive(readProc.grandchildPid), 'git, for both: ls-remote ignored TERM');
+      await place.timeout.killAfterGrace(lsCall);
+
+      const pushCall = await place.timeout.waitForCall((c) => c.argv.includes('push'), 'stubborn push', { while: running });
+      assert.equal(pushCall.duration, 25, 'git, for both: push gets 25s (33s left)');
+      assert.equal(pushCall.grace, 2, 'git, for both: timeout uses -k 2');
+      const pushProc = await stubbornPush.waitReady(1, { while: running });
+      await place.timeout.expire(pushCall);
+      await pushProc.waitForTerm({ while: running });
+      assert.ok(isAlive(pushProc.pid) && isAlive(pushProc.grandchildPid), 'git, for both: push ignored TERM');
+      await place.timeout.killAfterGrace(pushCall);
+
+      assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'git, for both');
+      await stubbornRead.assertEnded('stubborn ls-remote');
+      await stubbornPush.assertEnded('stubborn push');
+    }
+
+    // 3. git, when it pushes: ls-remote succeeds, stubborn push is ended after grace.
+    {
+      const stubbornPush = place.stubborn();
+      place.gitHubIs(place.folder);
+      place.doesInstead('ls-remote', null);
+      place.doesInstead('push', stubbornPush.sh);
+      place.settings({ helpers: [place.helper(says('valid'))] });
+      const running = place.run({ seconds: 20 });
+
+      const pushCall = await place.timeout.waitForCall((c) => c.argv.includes('push'), 'stubborn push', { while: running });
+      assert.equal(pushCall.duration, 20, 'git, when it pushes: push is clamped to 20s');
+      assert.equal(pushCall.grace, 2, 'git, when it pushes: timeout uses -k 2');
+      const pushProc = await stubbornPush.waitReady(1, { while: running });
+      await place.timeout.expire(pushCall);
+      await pushProc.waitForTerm({ while: running });
+      assert.ok(isAlive(pushProc.pid) && isAlive(pushProc.grandchildPid), 'git, when it pushes: push ignored TERM');
+      await place.timeout.killAfterGrace(pushCall);
+
+      assertTold(await running, { read: true, push: false, reason: 'not-reached' }, 'git, when it pushes');
+      await stubbornPush.assertEnded('stubborn push');
+    }
+
+    // 4. the helper: hangs and dies on TERM.
+    {
+      const h = place.hang();
+      const helperPath = place.helper(h.sh);
+      place.gitHubIs(refuses);
+      place.doesInstead('ls-remote', null);
+      place.doesInstead('push', null);
+      place.settings({ helpers: [helperPath] });
+      const running = place.run({ seconds: 20 });
+
+      const helperCall = await place.timeout.waitForCall((c) => c.argv[0] === helperPath && c.argv[1] === 'state', 'hanging helper', { while: running });
+      assert.equal(helperCall.duration, 20, 'the helper: helper is clamped to 20s');
+      assert.equal(helperCall.grace, 2, 'the helper: timeout uses -k 2');
+      await h.waitReady(1, { while: running });
+      await place.timeout.expire(helperCall);
+
+      assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'the helper');
+      await h.assertEnded('hanging helper');
+    }
+
+    // 5. the helper, which does not want to end: ignores TERM, ended with its grandchild after grace.
+    {
+      const stubbornHelper = place.stubborn();
+      const helperPath = place.helper(stubbornHelper.sh);
+      place.gitHubIs(refuses);
+      place.doesInstead('ls-remote', null);
+      place.doesInstead('push', null);
+      place.settings({ helpers: [helperPath] });
+      const running = place.run({ seconds: 20 });
+
+      const helperCall = await place.timeout.waitForCall((c) => c.argv[0] === helperPath && c.argv[1] === 'state', 'stubborn helper', { while: running });
+      assert.equal(helperCall.duration, 20, 'the helper, stubborn: helper is clamped to 20s');
+      assert.equal(helperCall.grace, 2, 'the helper, stubborn: timeout uses -k 2');
+      const proc = await stubbornHelper.waitReady(1, { while: running });
+      await place.timeout.expire(helperCall);
+      await proc.waitForTerm({ while: running });
+      assert.ok(isAlive(proc.pid) && isAlive(proc.grandchildPid), 'the helper, stubborn: ignored TERM');
+      await place.timeout.killAfterGrace(helperCall);
+
+      assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'the helper, which does not want to end');
+      await stubbornHelper.assertEnded('stubborn helper');
+    }
   });
 
   test('a git that returns 124 or 137 by itself is no timeout: what it started on purpose is left running', async (t) => {
     const place = await makeAccessPlace(t);
     await place.repository();
     place.settings();
-    const kept = (code) => place.at(`kept by ${code}`);
-    const keptPids = (code) => (fs.existsSync(kept(code)) ? fs.readFileSync(kept(code), 'utf8').split('\n').filter(Boolean).map(Number) : []);
-    // Ended here at the end of the test, whatever happened.
-    t.after(() => [124, 137].flatMap(keptPids).filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
     for (const code of [124, 137]) {
       // Both leave a helper behind, with none of its streams, and end at once with that code.
-      for (const command of ['ls-remote', 'push']) {
-        place.doesInstead(command, `sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" >> '${kept(code)}'\nexit ${code}`);
-      }
+      const kept = place.kept(code);
+      for (const command of ['ls-remote', 'push']) place.doesInstead(command, kept.sh);
 
-      assertTold(await place.run(), { read: false, push: false, reason: 'not-reached' }, `exit code ${code}`);
-      const pids = keptPids(code);
-      assert.equal(pids.length, 2, `exit code ${code}: both were tried`);
-      assert.deepEqual(pids.filter((pid) => !isAlive(pid)), [], `exit code ${code}: what they started still runs`);
-      pids.forEach((pid) => process.kill(pid, 'SIGKILL'));
+      // Real-clock path (same as a Codespace when CODESPACES_FOR_ORCA_CLOCK is empty) with the default budget.
+      assertTold(await place.run({ env: { CODESPACES_FOR_ORCA_CLOCK: '' } }), { read: false, push: false, reason: 'not-reached' }, `exit code ${code}`);
+      const calls = place.timeout.calls();
+      assert.ok(calls.length > 0 && calls.every((c) => !c.termed && !c.killed), `exit code ${code}: timeout did not fire`);
+      assert.equal(place.timeout.readClock(), 0, `exit code ${code}: timeout did not advance clock`);
+      kept.assertAlive(2, `exit code ${code}: both were tried`);
+      kept.kill();
     }
+  });
+
+  // Real-clock wait (lower bound only, zero upper bound): exercises core/access.sh's
+  // real-clock whole-script deadline under a 1s limit; a slow start before ls-remote
+  // still passes because the script cuts off ls-remote and push alike.
+  test('real clock: push stops once the 1s whole-access limit passes', async (t) => {
+    const place = await makeAccessPlace(t);
+    await place.repository();
+    const firstHang = place.hang();
+    const secondHang = place.hang();
+    place.gitHubIs(place.folder);
+    place.doesInstead('ls-remote', firstHang.sh);
+    place.doesInstead('push', secondHang.sh);
+    place.settings({ helpers: [place.helper(says('valid'))] });
+
+    const launchedAt = Date.now();
+    const running = place.run({ seconds: 1, env: { CODESPACES_FOR_ORCA_CLOCK: '' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const handled = new Set();
+    const spuriousSecond = new Set();
+    while (!settled) {
+      const next = await until(() => {
+        const call = place.timeout.calls().find(
+          (c) => !handled.has(c.id) && (c.argv.includes('ls-remote') || c.argv.includes('push')),
+        );
+        if (call) return call;
+        return settled ? 'done' : null;
+      }, 'ls-remote, spurious push, or end of core/access.sh');
+      if (next === 'done') break;
+      handled.add(next.id);
+      if (next.argv.includes('ls-remote')) {
+        assert.equal(next.duration, 1, 'ls-remote is clamped to 1s under ACCESS_SECONDS=1');
+        assert.equal(next.grace, 2, 'timeout uses -k 2');
+        await firstHang.waitReady(1, { while: running });
+        const callStartedAt = Date.now();
+        await until(() => {
+          assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
+          const now = Date.now();
+          return now - callStartedAt >= 1500 && now - launchedAt >= 1500;
+        }, 'real clock to pass the 1s whole-access limit');
+        await place.timeout.expire(next);
+      } else {
+        spuriousSecond.add(next.id);
+        await place.timeout.expire(next);
+      }
+    }
+
+    assertTold(await running, { read: false, push: false, reason: 'not-reached' }, 'real clock deadline');
+    assert.equal(spuriousSecond.size, 0, 'whole access budget exhausted: push must not start under timeout');
+    assert.equal(secondHang.count(), 0, 'push was cut off by real-clock deadline');
+    if (firstHang.count() > 0) await firstHang.assertEnded('hanging ls-remote');
+  });
+
+  // Real-clock wait (lower bound only, no short whole-budget upper bound): exercises
+  // core/access.sh's SECONDS/EPOCHREALTIME ran_out check and process-group kill using
+  // the 1s per-call step seam with the default 3600s whole-access budget.
+  test('real clock: a stubborn ls-remote is ended with its grandchild after a 1s step timeout', async (t) => {
+    const place = await makeAccessPlace(t);
+    await place.repository();
+    const stubbornRead = place.stubborn();
+    place.gitHubIs(place.folder);
+    place.doesInstead('ls-remote', stubbornRead.sh);
+    place.doesInstead('push', null);
+    place.settings({ helpers: [place.helper(says('valid'))] });
+
+    const running = place.run({ env: { CODESPACES_FOR_ORCA_CLOCK: '', CODESPACES_FOR_ORCA_STEP_SECONDS: '1' } });
+    let settled = false;
+    running.then(() => { settled = true; }, () => { settled = true; });
+
+    const call = await place.timeout.waitForCall(
+      (c) => c.argv.includes('ls-remote'),
+      'stubborn ls-remote',
+      { while: running },
+    );
+    assert.equal(call.duration, 1, 'ls-remote gets 1s from CODESPACES_FOR_ORCA_STEP_SECONDS=1');
+    assert.equal(call.grace, 2, 'timeout uses -k 2');
+    const proc = await stubbornRead.waitReady(1, { while: running });
+    const callStartedAt = Date.now();
+
+    await until(() => {
+      assert.ok(!settled, 'core/access.sh ended before ls-remote was expired');
+      return Date.now() - callStartedAt >= 1500;
+    }, 'real clock to pass the 1s step limit');
+
+    await place.timeout.expire(call);
+    await proc.waitForTerm({ while: running });
+    assert.ok(isAlive(proc.pid), 'stubborn ls-remote ignored TERM');
+    assert.ok(isAlive(proc.grandchildPid), 'stubborn ls-remote grandchild still runs after TERM');
+    await place.timeout.killAfterGrace(call);
+
+    assertTold(await running, { read: false, push: true, reason: 'not-reached' }, 'real clock group kill');
+    await stubbornRead.assertEnded('stubborn ls-remote');
   });
 
   test('without git, jq or timeout there is no answer but an error that names what is missing', async (t) => {

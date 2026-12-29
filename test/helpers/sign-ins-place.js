@@ -55,7 +55,7 @@ export async function makeScriptPlace(t) {
 
   const names = [...Object.values(PROGRAMS), 'orca'];
   const isHere = names.some((name) => ['/usr/bin', '/bin'].some((folder) => fs.existsSync(path.join(folder, name))));
-  const PATH = `${bin}:${isHere ? base.pathWithout(...names) : '/usr/bin:/bin'}`;
+  const PATH = `${bin}:${base.timeout.dir}:${isHere ? base.pathWithout(...names) : '/usr/bin:/bin'}`;
 
   const refuse = (name) => `echo "${name} $*" >> ${quoted(refused)}; exit 64`;
   /** Reads its input to the end: a script that comes on standard input and does not close it is then cut off. */
@@ -96,18 +96,20 @@ ${body}`);
     standIn(path.join(home, '.orca/cli/bin/orca'), 'orca', `case "$*" in\n${Object.values(orcaCases).join('\n')}\n*) ${refuse('orca')} ;;\nesac`);
   }
 
+  const bodyOf = (table, value) => (value && typeof value === 'object' && 'sh' in value ? value.sh : table[value]);
+
   /**
-   * Claude Code or Codex. `system` and `is` of each account are words of SAYS; an account that `needs`
+   * Claude Code or Codex. `system` and `is` of each account are words of SAYS (or `{ sh }`); an account that `needs`
    * a sign-in must not be asked. `list` and `select` are for an Orca that does not do what it should.
    */
   function withAccounts(tool, { where = 'path', active = null, system = 'out', accounts = [], list, select } = {}) {
     const [question, variable] = QUESTION[tool];
     const folderOf = ({ id, home: own }) => own ?? ownFolder[tool](id);
     for (const account of accounts) fs.mkdirSync(folderOf(account), { recursive: true });
-    const answers = accounts.map((account) => `${quoted(folderOf(account))}) ${account.needs ? refuse(`${tool} for ${account.id}, which needs a sign-in,`) : SAYS[tool][account.is]} ;;`);
+    const answers = accounts.map((account) => `${quoted(folderOf(account))}) ${account.needs ? refuse(`${tool} for ${account.id}, which needs a sign-in,`) : bodyOf(SAYS[tool], account.is)} ;;`);
     install(tool, where, `[ "$*" = ${quoted(question)} ] || { ${refuse(tool)}; }
 case "\${${variable}-unset}" in
-unset) ${SAYS[tool][system]} ;;
+unset) ${bodyOf(SAYS[tool], system)} ;;
 ${answers.join('\n')}
 *) ${refuse(`${tool} in a folder that is none, "$${variable}":`)} ;;
 esac`);
@@ -129,10 +131,10 @@ esac`);
       hang: HANG, fail: `${print(JSON.stringify({ ok: false, error: { message: CHATTER } }))}; exit 1`, 'no JSON': print(CHATTER),
       'no list': print(JSON.stringify({ ok: true, result: {} })), 'nothing changes': `cat ${quoted(now)}`,
     };
-    orcaCases[tool] = [`"account list --agent ${tool} --json") ${list ? odd[list] : `cat ${quoted(now)}`} ;;`, ...[null, ...accounts.map(({ id }) => id)].map((id) => {
+    orcaCases[tool] = [`"account list --agent ${tool} --json") ${list ? bodyOf(odd, list) : `cat ${quoted(now)}`} ;;`, ...[null, ...accounts.map(({ id }) => id)].map((id) => {
       const name = id ?? 'system';
       fs.writeFileSync(file(`with-${name}`), JSON.stringify(told(id), null, 2));
-      return `"account select --agent ${tool} --account ${name} --json") ${select ? odd[select] : `cp ${quoted(file(`with-${name}`))} ${quoted(now)}; cat ${quoted(now)}`} ;;`;
+      return `"account select --agent ${tool} --account ${name} --json") ${select ? bodyOf(odd, select) : `cp ${quoted(file(`with-${name}`))} ${quoted(now)}; cat ${quoted(now)}`} ;;`;
     })].join('\n');
     writeOrca();
   }
@@ -140,7 +142,7 @@ esac`);
   const place = {
     ...base, state, PATH,
     /** For a connection of the core: the same computer, without `run`. */
-    env: { PATH, HOME: home, TMPDIR: tmp },
+    env: { PATH, HOME: home, TMPDIR: tmp, CODESPACES_FOR_ORCA_CLOCK: base.timeout.clock },
     claude: (more) => withAccounts('claude', more),
     codex: (more) => withAccounts('codex', more),
     ownFolder,
@@ -153,9 +155,15 @@ esac`);
      */
     antigravity({ where = 'path', status = null, help, helpOn = 2, helpEnds = 0, files = {} } = {}) {
       const usage = `Usage: agy login [flags]\n  --help    Show this help${status === null ? '' : '\n  --status  Say whether you are signed in, and end'}`;
+      const helpBody = help && typeof help === 'object' && 'sh' in help
+        ? help.sh
+        : help === 'hang' ? HANG : help === 'half' ? `${print(usage.split('\n')[0])} >&${helpOn}; ${HANG}` : `${print(usage)} >&${helpOn}; exit ${helpEnds}`;
+      const statusBody = status && typeof status === 'object' && 'sh' in status
+        ? status.sh
+        : status === null ? refuse('agy') : status === 'hang' ? HANG : `${print(CHATTER)}; exit ${status}`;
       install('antigravity', where, `case "$*" in
-"login --help") ${help === 'hang' ? HANG : help === 'half' ? `${print(usage.split('\n')[0])} >&${helpOn}; ${HANG}` : `${print(usage)} >&${helpOn}; exit ${helpEnds}`} ;;
-"login --status") ${status === null ? refuse('agy') : status === 'hang' ? HANG : `${print(CHATTER)}; exit ${status}`} ;;
+"login --help") ${helpBody} ;;
+"login --status") ${statusBody} ;;
 *) ${refuse('agy')} ;;
 esac`);
       const folder = path.join(home, '.gemini/antigravity-cli');
@@ -180,8 +188,9 @@ esac`);
 
     /** Runs the script as the plugin does, on the standard input of bash, and gives how it ended. */
     async raw({ env = {}, path: PATHS = PATH } = {}) {
+      base.timeout.reset();
       fs.writeFileSync(log, '');
-      const { child, ended } = ownSleep.run(() => spawn('/bin/bash', ['-s'], { env: { ...place.env, PATH: PATHS, ...env }, cwd: at(), detached: true }));
+      const { child, ended } = ownSleep.run(() => spawn('/bin/bash', ['-s'], { env: { SIGN_INS_SECONDS: '3600', ...place.env, PATH: PATHS, ...env }, cwd: at(), detached: true }));
       const end = endsWithTheRun(t, child.pid, atEnd); // also when the close never comes
       let [stdout, stderr] = ['', ''];
       child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));

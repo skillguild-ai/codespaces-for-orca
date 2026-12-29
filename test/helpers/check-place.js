@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
 import { watchOwnSleep } from './own-sleep.js';
+import { createScriptTimeout } from './script-timeout.js';
 import { endsWithTheRun, noted } from './waiting.js';
 import { atEnd, isAlive, temporaryFolder } from './world.js';
 
@@ -35,12 +36,15 @@ export async function makePlace(t) {
     '',
   ].join('\n'));
 
+  const timeout = await createScriptTimeout(t);
+
   const env = {
-    PATH: `${bin}:${process.env.PATH}`,
+    PATH: `${bin}:${timeout.dir}:${process.env.PATH}`,
     HOME: home,
     TMPDIR: tmp,
     GIT_CONFIG_GLOBAL: settings,
     GIT_CONFIG_NOSYSTEM: '1',
+    CODESPACES_FOR_ORCA_CLOCK: timeout.clock,
     // Whatever would still go out ends here.
     http_proxy: 'http://127.0.0.1:1',
     https_proxy: 'http://127.0.0.1:1',
@@ -67,9 +71,12 @@ export async function makePlace(t) {
   t.after(() => hung.filter(isAlive).forEach((pid) => process.kill(pid, 'SIGKILL')));
 
   const place = {
-    root, at, home, work, tmp, github, settings, env, git, program,
+    root, at, home, work, tmp, github, settings, env, git, program, timeout,
+    hang: timeout.hang,
+    stubborn: timeout.stubborn,
+    kept: timeout.kept,
     /** For a stand-in that never answers, and the processes that ran it. */
-    HANG: `echo $$ >> ${quoted(pids)}; exec sleep 600`,
+    HANG: `echo $$ >> ${quoted(pids)}; [ -n "\${CODESPACES_FOR_ORCA_TIMEOUT_PID-}" ] && kill -ALRM "$CODESPACES_FOR_ORCA_TIMEOUT_PID" 2>/dev/null; exec sleep 600`,
     hanging,
     ssh: (body) => program(path.join(bin, 'ssh'), body),
 
@@ -193,7 +200,8 @@ esac`);
     },
 
     /** Runs core/check.sh as the plugin does: on the standard input of bash. */
-    async look({ folders = [work], seconds = 40, env: more = {} } = {}) {
+    async look({ folders = [work], seconds = 3600, env: more = {} } = {}) {
+      timeout.reset();
       const startedAt = Date.now();
       // A session of its own: no terminal to ask in, and the group can be ended as a whole.
       const { child, ended } = ownSleep.run(() => spawn('bash', ['-s', ...(folders.length > 0 ? ['--', ...folders] : [])], {
