@@ -161,14 +161,21 @@ export async function isBeingDeleted(core, id) {
   return false;
 }
 
+const isKnown = ({ looked, lost }) => ['now', 'before'].includes(looked) && Boolean(lost);
+
 // What the person said yes to. That it is the same Codespace of the same account is clear before. An agent
-// at work now that was not in the plan counts too; one that stopped does not.
+// at work now that was not in the plan counts too; one that stopped does not. Agents are told apart by their
+// address where they have one, else by their name, and each of the plan stands for one at most.
 function samePromise(plan, fresh) {
-  const known = (looked) => (['now', 'before'].includes(looked) ? 'known' : looked);
-  const promise = ({ looked, lost }) => JSON.stringify([known(looked), lost]);
-  const atWork = ({ look }) => (look?.answer?.agents ?? []).filter(({ state }) => state === 'working').map(nameOf);
+  const promise = (one) => JSON.stringify([isKnown(one) ? 'known' : one.looked, one.lost]);
+  const atWork = ({ look }) => (look?.answer?.agents ?? []).filter(({ state }) => state === 'working').map((agent) => agent.address ?? nameOf(agent));
   const before = atWork(plan);
-  return promise(plan) === promise(fresh) && atWork(fresh).every((name) => before.includes(name));
+  const isOld = (agent) => {
+    const at = before.indexOf(agent);
+    if (at >= 0) before.splice(at, 1);
+    return at >= 0;
+  };
+  return promise(plan) === promise(fresh) && atWork(fresh).every(isOld);
 }
 
 const CHANGED = 'What is on the Codespace, the agents at work there, or whether that is known, is no longer what the plan said.';
@@ -208,7 +215,8 @@ async function goOn(core, file, plan, order) {
   if (!holds(core, plan)) {
     return replace(core, file, plan, fresh, 'The deletion plan is older than 24 hours. GitHub still has the Codespace, and it may have been used since.');
   }
-  if (!samePromise(plan, fresh)) return replace(core, file, plan, fresh, CHANGED);
+  // The yes was to what the plan said. A look that cannot tell what is there now is never enough for it.
+  if (!isKnown(fresh) || !samePromise(plan, fresh)) return replace(core, file, plan, fresh, CHANGED);
   return remove(core, file, plan, order, { isFirst: false });
 }
 
