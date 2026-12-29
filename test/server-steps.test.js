@@ -106,7 +106,9 @@ describe('two steps: at the same moment, and with other facts', { concurrency: 4
   for (const [name, hold, word] of [['a creation', 'create', /made-70000001/], ['a deletion', 'DELETE', /hello-x5v7wq9r/]]) {
     test(`${name}: the same yes from two chats, and twice from one, acts once`, async (t) => {
       const { prepare = () => {}, ask, order, done } = KINDS[name];
-      const place = await makeServerPlace(t);
+      // The clock of the small GitHub stands: while a call is held at GitHub, no real time spends the limits of the
+      // servers. Only the server that waits for the lock is idle, so only its wait is skipped.
+      const place = await makeServerPlace(t, { clockRuns: false });
       prepare(place);
       const plan = planIn(tells(await place.ranger(...ask(place))));
       if (hold === 'create') place.world.nextCreation({ hold: 'request' });
@@ -121,7 +123,7 @@ describe('two steps: at the same moment, and with other facts', { concurrency: 4
       // chat, in a server of its own, waits for the lock of the plan as long as the core lets it, and answers, while the
       // first one still holds the plan.
       turnedAway(await place.call('ranger', 'codespace_none', {}, { fly: false }));
-      await other;
+      await place.fly(() => other);
       place.world.release(hold);
       const answers = await place.fly(() => Promise.all([first, again, other]));
       tells(answers[0], word);
@@ -134,7 +136,8 @@ describe('two steps: at the same moment, and with other facts', { concurrency: 4
 
     test(`${name}: a second yes at the same moment without words, or with blank ones, is refused as any call without words, and does not get the answer of the first`, async (t) => {
       const { prepare = () => {}, ask, order, done } = KINDS[name];
-      const place = await makeServerPlace(t);
+      // The clock of the small GitHub stands: while a call is held at GitHub, no real time spends the limits of the server.
+      const place = await makeServerPlace(t, { clockRuns: false });
       prepare(place);
       const plan = planIn(tells(await place.ranger(...ask(place))));
       if (hold === 'create') place.world.nextCreation({ hold: 'request' });

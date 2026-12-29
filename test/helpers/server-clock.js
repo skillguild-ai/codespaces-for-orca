@@ -102,6 +102,16 @@ const looking = realInterval(() => {
   idle = 0;
   files.advance(Math.max(0, Math.min(...waits)));
 }, LOOK_MS);
+// While the test lets the time fly only up to an answer (the file "time flies until an answer"), the next thing that the
+// server writes ends the flight before it is written: the clock then stands where it was when that answer went out.
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (...given) => {
+  if (files.marked('time flies until an answer')) {
+    files.unmark('time flies until an answer');
+    files.unmark('time flies');
+  }
+  return write(...given);
+};
 function keepAlive() {
   if ([...pending].some((timer) => timer.isRef)) looking.ref();
   else looking.unref();

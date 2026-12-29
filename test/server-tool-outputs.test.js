@@ -10,7 +10,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startPanel } from '../core/panel.js';
 import { MARK, markFor, templateFiles } from '../core/template.js';
-import { runningFrom } from './helpers/children.js';
 import { makeNoticePlace } from './helpers/notice-place.js';
 import {
   HOST, lineWith, lookAnswer, makeServerPlace, PERSONS_CONFIG, planIn, refuses, REPOSITORY,
@@ -74,6 +73,12 @@ async function startRawServer(t) {
       const answer = answers()[before];
       assert.equal(answer.id, id, `the answer to ${method} has the id of its request`);
       return answer;
+    },
+    /** Ends its input and gives how the program ended. */
+    async ends() {
+      child.stdin.end();
+      await until(() => end, 'the end of the server after the end of its input');
+      return end;
     },
   };
 }
@@ -718,8 +723,8 @@ describe('a GitHub token in a malformed or wrong call', { concurrency: 2 }, () =
     assert.equal(plainBad.error?.code, -32602);
     assert.deepEqual(linksIn(plainBad.error.message), [], 'no revocation advice when no token was sent: no link at all');
 
-    // Each answer comes after the work of its call. A stand-in that was started and has not written itself down yet still runs.
-    assert.deepEqual(await runningFrom(path.join(server.home, '..', 'bin')), [], 'no stand-in of gh or orca runs');
+    // The server ends only once all that it began has ended: a program that it started has written itself down by then.
+    assert.deepEqual(await server.ends(), { code: 0, signal: null });
     assert.deepEqual(server.called(), [], 'neither gh nor orca ran');
   });
 });

@@ -290,6 +290,26 @@ async function untilStill(clock, condition, what, held = () => 0) {
 }
 
 /**
+ * Waits until nothing is under way for QUIET_TURNS turns in a row: no program, no request on a file (helpers/quiet.js
+ * counts those that process.getActiveResourcesInfo() leaves out) and no real timer. Meanwhile the time goes on only
+ * when no program runs: no program's time limit is spent while it runs. With no deadline: see helpers/waiting.js.
+ */
+async function untilDone(clock) {
+  const done = note('nothing to be under way any more, with the time going on while no program runs');
+  try {
+    for (let quiet = 0; quiet < QUIET_TURNS; ) {
+      await nextTurn();
+      quiet = isQuiet() && !process.getActiveResourcesInfo().includes('Timeout') ? quiet + 1 : 0;
+      if (quiet > 0) continue;
+      await realPause(10); // the end of what is under way; it decides nothing
+      if (!programRuns()) clock.tick(5);
+    }
+  } finally {
+    done();
+  }
+}
+
+/**
  * Moves the time on by `ms`, to the next pass of the two loops that look each 15 seconds (the watch and the
  * news), and waits until both have ended it. No program of theirs runs then, so the time can go on.
  * With `isHeld` one of them may stay in its pass.
@@ -351,29 +371,41 @@ test('watch: it goes on while Orca has not answered about the notice on the syst
   const place = await makeHome(t);
   const [one] = place.all;
   const answer = Promise.withResolvers();
+  const asked = Promise.withResolvers();
   const clock = stopTimers(t);
   await start({
     platform: 'linux',
-    answers: { 'storage.get': () => answer.promise },
+    answers: {
+      'storage.get': () => {
+        asked.resolve();
+        return answer.promise;
+      },
+    },
     async before() {
-      await realPause(100); // now `activate` waits for that answer
+      await asked.promise; // now `activate` waits for that answer
       worker.deactivate();
       answer.resolve({ value: true });
     },
     async meanwhile(shown) {
       clock.tick(60_000);
-      await realPause(500);
+      await untilQuiet('the end of what the tick began');
       assert.deepEqual([place.asked(), shown], [[], []], 'no look after it');
     },
   });
 
   const later = Promise.withResolvers();
+  const askedLater = Promise.withResolvers();
   await start({
     platform: 'linux',
-    answers: { 'storage.get': () => later.promise },
+    answers: {
+      'storage.get': () => {
+        askedLater.resolve();
+        return later.promise;
+      },
+    },
     async before() {
       try {
-        await realPause(100);
+        await askedLater.promise;
         await nextPass(clock, 15_000);
         assert.ok((await place.record(one)).connected, 'while that answer is still missing');
       } finally {
@@ -394,7 +426,7 @@ test('news: activate starts it, a Codespace without a bot is told after 15 secon
   const clock = stopTimers(t);
   const quiet = async (shown, ms, what) => {
     clock.tick(ms);
-    await realPause(500);
+    await untilQuiet('the end of what the tick began');
     assert.deepEqual(shown, [], what);
   };
   await start({
@@ -571,7 +603,7 @@ test('round: deactivate ends it, twice and also in the middle of one, and activa
       await untilStill(clock, () => existsSync(join(world.childOptions.github, 'reached-call')), 'the round after the second start');
       worker.deactivate();
       world.release('call');
-      await untilAtRest(() => clock.tick(5)); // while it is at work on this Codespace, a new round would leave it out
+      await untilDone(clock); // while it is at work on this Codespace, a new round would leave it out
       await noMore(1);
     },
   });
@@ -660,7 +692,7 @@ async function keepGoing(clock, writing) {
 async function untilOurs(clock, what) {
   await untilStill(clock, isOurs, what);
   await keepGoing(clock, writeLauncher({ dir: RECORDS, ...namedIn(LAUNCHER) }));
-  await untilAtRest(() => clock.tick(5));
+  await untilDone(clock);
 }
 
 for (const [layout, platform] of [['mac', 'darwin'], ['linux', 'linux']]) {
@@ -709,7 +741,7 @@ test('launcher: in Bun with no program that can run the server, activate goes th
       await untilStill(clock, () => lines().length > 0, 'a line in the log');
       for (let round = 0; round < 3; round += 1) {
         clock.tick(60_000);
-        await untilAtRest(() => clock.tick(5));
+        await untilDone(clock);
       }
       assert.equal(lines().length, 1, `one line: ${JSON.stringify(logged)}`);
       assert.equal(scriptText(), null);
@@ -731,9 +763,9 @@ test('launcher: in Bun with no program that can run the server, a script that wo
   const clock = stopTimers(t);
   const { rejectedWith, unhandled } = await startStill(clock, {
     async meanwhile() {
-      await untilAtRest(() => clock.tick(5));
+      await untilDone(clock);
       clock.tick(60_000);
-      await untilAtRest(() => clock.tick(5));
+      await untilDone(clock);
     },
   });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
@@ -750,11 +782,11 @@ test('launcher: in Bun, with the script of another copy that works and no progra
   const clock = stopTimers(t);
   const round = async () => {
     clock.tick(60_000);
-    await untilAtRest(() => clock.tick(5));
+    await untilDone(clock);
   };
   const { unhandled } = await startStill(clock, {
     async meanwhile() {
-      await untilAtRest(() => clock.tick(5));
+      await untilDone(clock);
       await round();
       assert.equal(scriptText(), before, 'no program yet');
 
@@ -816,7 +848,7 @@ test('launcher: when its folder cannot be written, the log says it once however 
       await untilStill(clock, () => lines().length > 0, 'a line in the log');
       for (let round = 0; round < 3; round += 1) {
         clock.tick(60_000);
-        await untilAtRest(() => clock.tick(5));
+        await untilDone(clock);
       }
       assert.equal(logged.length, 1, `one line: ${JSON.stringify(logged)}`);
     },
@@ -886,7 +918,7 @@ for (const engine of ['Node', 'Bun']) {
       const before = scriptText();
       for (let round = 0; round < 2; round += 1) {
         clock.tick(60_000);
-        await untilAtRest(() => clock.tick(5));
+        await untilDone(clock);
       }
       assert.equal(scriptText(), before);
 
@@ -928,6 +960,19 @@ async function whileStill(condition, what) {
 /** No program can be found, so nothing that the worker does at its start reaches a real gh, ssh or orca. */
 const noPrograms = async (t) => onlyThere(t, { PATH: [await temporaryFolder(t)] });
 
+/**
+ * After the start, moves the stopped timers on through the first half second, 10 ms at a time, each step followed by
+ * the end of the work on files that it began: so a write that the start puts on a timer, also one set only after a
+ * read, has come by then. The watch and the news look first after 15 seconds.
+ */
+async function firstHalfSecond(clock) {
+  await untilQuiet('the end of the start');
+  for (let ms = 10; ms <= 500; ms += 10) {
+    clock.tick(10);
+    await untilQuiet(`the end of what came ${ms} ms after the start`);
+  }
+}
+
 // A few seconds after `activate` resolves count as the start: the renewal may go on beside it, as the launcher's search does.
 test('connection script: with no Codespace at all, a start renews a copy from an older version, a few seconds at the most after activate', async (t) => {
   await noPrograms(t);
@@ -955,7 +1000,8 @@ test('connection script: with no Codespace at all, a start renews a copy from an
 
 test('connection script: when there is no copy, a start makes none', async (t) => {
   await noPrograms(t);
-  const { rejectedWith, unhandled } = await start({ platform: 'darwin', meanwhile: () => realPause(500) });
+  const clock = stopTimers(t); // so that no watch and no news can come
+  const { rejectedWith, unhandled } = await start({ platform: 'darwin', meanwhile: () => firstHalfSecond(clock) });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
   assert.equal(existsSync(COPY), false);
 });
@@ -965,7 +1011,8 @@ test('connection script: a copy that is already the same as bin/connect.sh is no
   writeCopy(SCRIPT);
   const before = statSync(COPY);
   await realPause(20); // a write now would give another time of change
-  const { rejectedWith, unhandled } = await start({ platform: 'darwin', meanwhile: () => realPause(500) });
+  const clock = stopTimers(t); // so that no watch and no news can come
+  const { rejectedWith, unhandled } = await start({ platform: 'darwin', meanwhile: () => firstHalfSecond(clock) });
   assert.deepEqual([rejectedWith, unhandled], [null, []]);
   const now = statSync(COPY);
   assert.deepEqual([now.ino, now.mtimeMs], [before.ino, before.mtimeMs], 'the same file, not changed');

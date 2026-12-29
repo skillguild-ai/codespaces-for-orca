@@ -19,9 +19,12 @@ export const QUIET_TURNS = 20;
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
-/** No request on a file is open, and at most `held` programs run, which the test holds on purpose. */
+/**
+ * No request on a file is open, and at most `held` programs run, which the test holds on purpose. The close of a
+ * FileHandle, as at the end of `fs.promises.readFile`, is a CloseReq of its own, as in untilAtRest (helpers/clock.js).
+ */
 export function isQuiet(held = 0) {
-  const busy = process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise'].includes(what));
+  const busy = process.getActiveResourcesInfo().filter((what) => ['ProcessWrap', 'FSReqCallback', 'FSReqPromise', 'CloseReq'].includes(what));
   return onFiles.size === 0 && busy.every((what) => what === 'ProcessWrap') && busy.length <= held;
 }
 
