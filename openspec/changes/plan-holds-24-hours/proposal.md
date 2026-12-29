@@ -5,7 +5,8 @@ A plan of `codespace_new`, `codespace_delete`, `codespace_template` or a new siz
 ## What changes
 
 - A plan holds for 24 hours instead of 15 minutes (decided by the maintainer, 2026-12-28). After GitHub asks for an approval before a creation, it holds for 24 more hours from then.
-- A deletion that was begun goes on by itself within the plan's 24 hours; after them, only when GitHub says that the Codespace is gone.
+- A deletion that was begun goes on by itself when GitHub says that the Codespace is gone. While GitHub still has it, a later call looks again first, and on a difference, or when the look cannot tell, it asks with a new plan. Asking for the plan again gives a new plan.
+- An agent that began to work after a deletion plan was shown is a difference too.
 - The rest stays: a plan is used once; the yes comes from the person after they saw that plan; at the yes the plugin compares the plan with what is there now, and on a difference it does not act and shows the difference first. Each kind of plan (a new Codespace, a deletion, the template's copy, a new size) already did this check; none needed it added.
 - The tool texts and the README say 24 hours.
 
@@ -14,7 +15,8 @@ A plan of `codespace_new`, `codespace_delete`, `codespace_template` or a new siz
 ### Modified Capabilities
 
 - `agent-tools`: how long a plan holds.
-- `codespaces`: how long a deletion that was begun goes on without a new yes.
+- `agent-tools`, also: an agent at work is a fact of a deletion plan.
+- `codespaces`: a deletion that was begun looks again before it is tried once more.
 
 ## Impact
 

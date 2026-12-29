@@ -14,6 +14,16 @@ The plugin SHALL delete a Codespace only after a yes that names it. After the de
 - **WHEN** a deletion was begun, its plan is older than 24 hours, and GitHub still has the Codespace
 - **THEN** the plugin SHALL delete nothing without a new look and a new yes
 
+#### Scenario: A deletion that was begun is tried again
+
+- **WHEN** a deletion was begun and not confirmed, its plan still holds, GitHub still has the Codespace, and the call is made again with the same yes
+- **THEN** the plugin SHALL look at the Codespace again before any new order, and when what would be lost differs from the plan, or cannot be known, it SHALL send no order and SHALL answer with a new plan that needs a new yes
+
+#### Scenario: A deletion that was begun is asked for again
+
+- **WHEN** the person asks again for the deletion of a Codespace whose deletion was begun, and GitHub still has the Codespace
+- **THEN** the plugin SHALL answer with a new plan from a new look, and the old yes SHALL no longer count
+
 #### Scenario: Another Codespace with the same name
 
 - **WHEN** the Codespace of the plan is gone and another one has its name
