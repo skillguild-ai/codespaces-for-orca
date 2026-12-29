@@ -149,26 +149,132 @@ async function standingAt(t, ms) {
 
 const shown = (reads) => JSON.stringify(reads);
 
-test('read by another process while the clock is let run: each time read is one the clock had', async (t) => {
-  const small = await standingAt(t, FIVE_HOURS);
-  const { folder, files } = small;
+// The real time of the computer at the start of a test on a controlled time source: far from 0, so that a missing
+// or empty number shows.
+const REAL_START = 1_800_000_000_000;
+
+/**
+ * A small GitHub whose clock takes its real time from `time.ms`, which only the test moves. The helper takes the
+ * real time from Date.now once, when it loads: so a fresh instance of it is loaded while Date.now gives `time.ms`.
+ */
+async function onControlledTime(t, instance, standing) {
+  const time = { ms: REAL_START };
+  const realDateNow = Date.now;
+  let helper;
+  Date.now = () => time.ms;
+  try {
+    helper = await import(`./helpers/github-files.js?controlled-time-${instance}`);
+  } finally {
+    Date.now = realDateNow;
+  }
+  const folder = path.join(await temporaryFolder(t), 'small github');
+  const files = helper.filesIn(folder);
+  files.create({ count: 0 }, standing);
+  return { folder, files, time };
+}
+
+// The steps by which the small GitHub changes its files.
+const STEPS = ['writeFileSync', 'renameSync', 'rmSync', 'unlinkSync'];
+
+/**
+ * Runs `work` so that another process reads the time at each step it takes on a file of the small GitHub: in the
+ * middle of a write, with the file left there and empty as the operating system leaves it at that moment, and right
+ * after every step. Gives every time read, with the step it came in or after.
+ */
+function readAtEachStep(t, { folder, files }, work) {
+  const real = Object.fromEntries(STEPS.map((step) => [step, fs[step]]));
+  const restore = () => Object.assign(fs, real);
+  t.after(restore);
+  const inFolder = (file) => typeof file !== 'object' && String(file).startsWith(`${folder}${path.sep}`);
+  const reads = [];
+  let reading = false; // the reads touch the same files: they are not read in again
+  const read = (where, step) => {
+    if (reading) return;
+    reading = true;
+    try {
+      reads.push({ where, ...step, ms: files.now().getTime() });
+    } catch (error) {
+      reads.push({ where, ...step, error: error.message });
+    } finally {
+      reading = false;
+    }
+  };
+  for (const name of STEPS) {
+    fs[name] = function (file, ...rest) {
+      const watched = !reading && (inFolder(file) || (name === 'renameSync' && inFolder(rest[0])));
+      const step = {
+        step: name === 'renameSync'
+          ? `${name} of "${path.basename(String(file))}" to "${path.basename(String(rest[0]))}"`
+          : `${name} of "${path.basename(String(file))}"`,
+        // A file is taken away by its removal, or when the run marker is renamed away.
+        removal: name === 'rmSync' || name === 'unlinkSync' || (name === 'renameSync' && path.basename(String(file)) === 'clock runs since'),
+      };
+      if (watched && name === 'writeFileSync') {
+        real.writeFileSync.call(fs, file, '');
+        read('in', step);
+      }
+      const result = real[name].call(this, file, ...rest);
+      if (watched) read('after', step);
+      return result;
+    };
+  }
+  try {
+    work();
+  } finally {
+    restore();
+  }
+  return reads;
+}
+
+test('stopped while another process reads: each time read is where the clock stops, never the run counted twice', async (t) => {
+  const small = await onControlledTime(t, 'stop', FIVE_HOURS);
+  const { folder, files, time } = small;
+  const stopped = FIVE_HOURS + 5_000;
+  files.letClockRun();
+  time.ms += 5_000;
+  assert.equal(files.now().getTime(), stopped, 'the clock has run for five seconds');
+
+  // The time source stands still during the whole stop: the running clock and the stopped one show the same time.
+  const reads = readAtEachStep(t, small, () => files.stopClock());
+
+  for (const read of reads) {
+    if (read.error) assert.fail(`reading the time ${read.where} ${read.step} threw: ${read.error}`);
+  }
+  assert.ok(
+    reads.some((read) => read.where === 'after' && !read.removal && /^(writeFileSync|renameSync)/.test(read.step)),
+    `the time was read inside the stop, after a write or a rename: ${shown(reads)}`,
+  );
+  assert.ok(reads.some((read) => read.where === 'after' && read.removal), `the time was read inside the stop, after a file was taken away: ${shown(reads)}`);
+  for (const read of reads) {
+    assert.equal(read.ms, stopped, `the time read ${read.where} ${read.step} is where the clock stops (${stopped}): ${shown(reads)}`);
+  }
+
+  time.ms += 10_000;
+  assert.equal(files.now().getTime(), stopped, 'the clock stands where it stopped, while the real time goes on');
+  assert.equal(fs.existsSync(path.join(folder, 'clock runs since')), false, 'the clock stands: "clock runs since" is gone');
+  assert.equal(Number(fs.readFileSync(path.join(folder, 'clock'), 'utf8')), stopped, `"clock" holds where the clock stands (${stopped})`);
+});
+
+test('read by another process while the clock is let run: each time read is where the clock stood, and it runs on from there', async (t) => {
+  const small = await onControlledTime(t, 'let-run', FIVE_HOURS);
+  const { folder, files, time } = small;
   assert.equal(files.now().getTime(), FIVE_HOURS, 'the clock stands at five hours');
 
-  const reads = readInEachWrite(t, small, () => files.letClockRun());
-  const after = files.now().getTime();
+  // The time source stands still while the clock is let run: it has not run yet.
+  const reads = readAtEachStep(t, small, () => files.letClockRun());
 
-  assert.ok(reads.some((read) => read.where === 'in a write'), `the time was read in the middle of a write: ${shown(reads)}`);
+  assert.ok(reads.some((read) => read.where === 'in'), `the time was read in the middle of a write: ${shown(reads)}`);
   for (const read of reads) {
-    if (read.error) assert.fail(`reading the time ${read.where} of "${read.file}" threw: ${read.error}`);
-    assert.ok(read.ms >= FIVE_HOURS, `the time read ${read.where} of "${read.file}" (${read.ms}) is no earlier than where the clock stood (${FIVE_HOURS})`);
-    // The clock ran for a few ms at most: a minute above leaves room for any machine, and a time far from it is wrong.
-    assert.ok(read.ms <= FIVE_HOURS + 60_000, `the time read ${read.where} of "${read.file}" (${read.ms}) is within a minute of where the clock stood (${FIVE_HOURS})`);
-    assert.ok(read.ms <= after, `the time read ${read.where} of "${read.file}" (${read.ms}) is no later than the time right after (${after})`);
+    if (read.error) assert.fail(`reading the time ${read.where} ${read.step} threw: ${read.error}`);
+    assert.equal(read.ms, FIVE_HOURS, `the time read ${read.where} ${read.step} is where the clock stood (${FIVE_HOURS}): ${shown(reads)}`);
   }
+
+  time.ms += 60_001;
+  assert.equal(files.now().getTime(), FIVE_HOURS + 60_001, 'the clock runs on with the real time');
   const since = path.join(folder, 'clock runs since');
   assert.ok(fs.existsSync(since), 'the clock runs: "clock runs since" is there');
   const text = fs.readFileSync(since, 'utf8');
-  assert.ok(text.trim() !== '' && Number.isFinite(Number(text)) && Number(text) > 0, `"clock runs since" holds a time (${JSON.stringify(text)})`);
+  assert.ok(text.trim() !== '', `"clock runs since" is not empty (${JSON.stringify(text)})`);
 });
 
 test('read by another process while the clock is moved forward: each time read is the old one or the new one', async (t) => {
