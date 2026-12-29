@@ -25,10 +25,11 @@ const portOf = (address) => Number(new URL(address).port);
 /** Whether the way of this test still listens there. Another test may take the port as soon as it is free, so that somebody answers says nothing. */
 const listens = (address) => addresses().some(([, port]) => port === portOf(address));
 const desktopOf = async (core, { name }) => (await core.overview()).codespaces.find((one) => one.name === name).desktop;
-/** closeDesktops, which tells each ssh of the place to end at once, or finds it ended, before it is waited for. */
+/** closeDesktops, which tells each ssh of the place to end at once, or finds it ended, and lets go of every connection, before it is waited for. */
 async function closeAll(place, core) {
   const closing = core.closeDesktops();
   for (const run of place.sshes()) assert.ok(run.stdin.writableEnded || hasEnded(run), `ssh ${run.pid} is told to end at once`);
+  await place.letsGoOfAll();
   await closing;
 }
 /** Waits until the server of the way has so many connections, and its end of each closed one is heard. */

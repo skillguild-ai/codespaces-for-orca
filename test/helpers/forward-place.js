@@ -211,6 +211,12 @@ export async function makeForwardPlace(t, count = 1) {
       ...[...(listening.getStore() ?? [])].filter((server) => server.listening).map((server) => `a server on ${JSON.stringify(server.address())}`),
       ...fs.readdirSync(recordsDir).filter((file) => file.endsWith('.sock')),
     ],
+    /** After the end of the ways began: no server of a way still holds a connection, once the close of each is heard. */
+    async letsGoOfAll() {
+      await settle();
+      const held = await Promise.all([...listening.getStore()].map(connectionsOf));
+      assert.deepEqual(held.filter((count) => count > 0), [], 'no connection to a way is left open');
+    },
     /**
      * After the end of the ways began by itself, as the test saw: waits for the end of each ssh, sees that no port
      * of a way is open then, lets every core finish (closeDesktops resolves only once each way is gone), and finds
@@ -224,6 +230,7 @@ export async function makeForwardPlace(t, count = 1) {
       for (const run of place.sshes()) assert.ok(told(run), `ssh ${run.pid} is told to end`);
       await until(() => place.sshes().every(hasEnded), 'the end of every ssh');
       assert.deepEqual(place.left().filter((what) => !what.endsWith('.sock')), [], 'the port closes with ssh');
+      await place.letsGoOfAll();
       await noted(Promise.all(cores.map((core) => core.closeDesktops())), 'closeDesktops of every core of the test');
       assert.deepEqual(place.left(), []);
     },
