@@ -3,8 +3,8 @@
 ## Unreleased
 
 - A plan of a new Codespace, a deletion, the template's copy or a new size holds for 24 hours, not 15 minutes. It is still used once, and at the yes the plugin still looks again and does nothing when something changed.
-- A deletion that was begun but not confirmed looks at the Codespace again before it is tried once more. When what would be lost changed, or cannot be known, it asks again with a new plan.
-- An agent that began to work on a Codespace after its deletion plan was shown stops the deletion, and the new plan names it.
+- A deletion that was begun but not confirmed looks at the Codespace again before it is tried once more. When what would be lost changed, or cannot be known, also when it could not be known before, it asks again with a new plan.
+- An agent that began to work on a Codespace after its deletion plan was shown stops the deletion, and the new plan names it, also when another agent of the same name was at work before.
 
 ## 0.1.1 (2026-12-26)
 
