@@ -46,8 +46,11 @@ test('the group of startOwned ends at a stop of the run', async (t) => {
 });
 
 test('the group of startOwned ends once the test process that started it is gone, killed alone with no stop work', async (t) => {
-  const { run, pid, group } = await owned(t, 'killed');
+  const { run, pid, group, guards } = await owned(t, 'killed');
   await killAlone(pid, 'the test process of owned-group.js');
+  // Here only the guards end the group, once they see their pipe end, and each exits only after its kill: so the
+  // group is asked only once they are all gone, however late they come.
+  await until(() => !guards.some(isThere), `the guards ${guards} of the group ${group} to end, after their kill of it`);
   assert.ok(!(await memberLives(run, group)), `the group ${group} lives on, though the test process ${pid} that started it is gone`);
   await run.end({ blocked: true });
 });
