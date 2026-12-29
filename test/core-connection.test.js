@@ -108,6 +108,18 @@ test('end to end: the command that ssh takes from the file connects, also with o
   assertGoodKey(place.key);
 });
 
+test('end to end: when the record says "off", the command from the file refuses without calling gh', async (t) => {
+  const place = await makePlace(t);
+  await place.connection().add(place.codespace());
+  await place.setPower('off');
+
+  await assert.rejects(
+    place.throughProxyCommand(HOST, Buffer.from('hello')),
+    /0 of 5 bytes, and said:.*\w+ \w+ \w+/,
+  );
+  assert.deepEqual(place.small.started(), [], 'no call of gh');
+});
+
 test('gh by its name: found on the PATH now, and run by its full path later', async (t) => {
   const place = await makePlace(t);
   const child = await place.child(
