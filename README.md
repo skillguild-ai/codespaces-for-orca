@@ -178,15 +178,14 @@ Whatever you set, GitHub stops a Codespace after 12 hours.
 
 These are built, but nobody has tried them yet the way this page says it:
 
-- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made a Codespace with 2 cores after a yes to each, said it was ready after one click on **Connect**, and showed the plan of the deletion and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try. In another try, Orca connected again by itself within about 30 seconds after the plugin started a stopped Codespace, without a click
+- the whole way in one go with steps 6 and 7. On 2026-12-26 a bot in a chat went from the plans of step 4 to the deletion: it wrote the template and made a Codespace with 2 cores after a yes to each, said it was ready after one click on **Connect**, and showed the plan of the deletion and deleted it after a yes. Nothing was left on GitHub, in `~/.ssh/config` or in Orca's list of hosts but the template's folder. The sign-in and a worker were not part of that try. On 2026-12-28 a new Codespace went in one go from the plan to a worker that reported back, with OpenCode and its free online model and no sign-in; its deletion is still to come. In another try, Orca connected again by itself within about 30 seconds after the plugin started a stopped Codespace, without a click
 - step 1 in **Settings**, updating the plugin there, and removing it. It was put in with `orca plugin install`, the way for the terminal
 - closing a chat and opening it again after an update
 - the buttons **Give the tools** and **Take them back** in the panel. The tools were given with a command
 - the sign-in the way step 6 says it, where a terminal opens with a link. On the second test Codespace (2026-12-22), all four tools stayed signed in after two restarts. On a Codespace made from the template, Claude Code, Codex and Antigravity were signed in another way and the bot says "stored there" for each, while Copilot's sign-in has not been seen to stay yet
 - a worker of GitHub Copilot. Workers of Claude Code and Antigravity started on a Codespace that was signed in already, and reported back. A worker of Codex was tried there too and stopped, because Codex was no longer signed in there
 - a bot that lives there
-- a run of the full 12 hours
-- an agent at work while the Mac sleeps
+- an agent at work while the Mac sleeps. On 2026-12-28 the Mac's link to the Codespace was cut for an hour instead, while an OpenCode worker worked there: the Codespace stayed on, the report arrived, and Orca connected again by itself afterwards. That Codex, Claude Code, GitHub Copilot or Antigravity keeps it on in the same way was not shown
 - another repository with a real token. A made-up one was tried
 - the buttons for the desktop inside the real Orca, and the desktop in Safari or Firefox. The way to it was tried with Chrome, up to the page that asks for the password
 - an agent that uses Chrome there. Chrome was started by hand
@@ -200,7 +199,7 @@ In this order, because without the plugin only GitHub's own limits stop a Codesp
 3. **The plugin.** In **Settings → Plugins → Installed**, open **⋯** at the plugin, then **Remove…**.
 4. **Its notes.** In the Finder, choose **Go → Home**. Press ⌘⇧. (Command, Shift and the full stop) to show hidden folders, and drag the folder `.codespaces-for-orca` to the Bin. The same keys hide them again.
 5. **In your repositories.** Delete the folder `.devcontainer/orca`, if you do not want it any more.
-6. **On GitHub**, if you made a token: delete the secret `OTHER_REPOS_TOKEN` in [your settings for Codespaces](https://github.com/settings/codespaces), and the token itself. It is in the list of [fine-grained tokens](https://github.com/settings/personal-access-tokens) or of [classic tokens](https://github.com/settings/tokens).
+6. **On GitHub**, if you made a token: delete the secret `OTHER_REPOS_TOKEN` in [your settings for Codespaces](https://github.com/settings/codespaces), and the token itself. A Codespace that is on keeps the deleted secret until its next start. It is in the list of [fine-grained tokens](https://github.com/settings/personal-access-tokens) or of [classic tokens](https://github.com/settings/tokens).
 
 **To see that nothing is left:** [github.com/codespaces](https://github.com/codespaces) shows no Codespace that you do not want, and Orca's **Settings → Remote hosts** has no name that starts with `codespace-`.
 
