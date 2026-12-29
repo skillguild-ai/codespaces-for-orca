@@ -469,7 +469,10 @@ export async function makePlace(t, { odd = '' } = {}) {
           assert.ok(apiPipeFd !== null, 'stepApi requires start({ clock })');
           const before = run.apiRounds();
           fs.writeSync(apiPipeFd, '\n');
-          await until(() => run.apiRounds() > before || isOver(), `api round past ${before}`);
+          await until(
+            () => run.apiRounds() > before || isOver() || small.started().slice(startedFrom).includes('codespace ssh'),
+            `api round past ${before}`,
+          );
         },
         async waitForPause(n) {
           await until(() => {
