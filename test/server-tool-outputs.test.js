@@ -622,6 +622,16 @@ describe('creation questions and tool order', { concurrency: 2 }, () => {
     }
   });
 
+  test('initialize instructions say that a plan holds for 24 hours and once', async (t) => {
+    const server = await startRawServer(t);
+    const { result } = await server.ask('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'a test', version: '1' },
+    });
+    assert.ok(result.instructions.includes('A plan holds for 24 hours and once.'), result.instructions);
+  });
+
   test('initialize instructions list codespace_yes after codespace_template in the creation order', async (t) => {
     const server = await startRawServer(t);
     const { result } = await server.ask('initialize', {

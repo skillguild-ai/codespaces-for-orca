@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertPlan, test, YES } from './helpers/change-place.js';
-import { elsewhere, failsWith, HOUR, makeWorld, MINUTE, SECOND, startChild } from './helpers/world.js';
+import { elsewhere, failsWith, HOUR, makeWorld, SECOND, startChild } from './helpers/world.js';
 
 const HOST = 'cs-one';
 const PERSONS = 'Host work\n  User me\n\n# the end, without a line break';
@@ -100,7 +100,7 @@ describe('gone at GitHub: the plan', { concurrency: 6 }, () => {
     const { displayName } = own.before.record;
     assert.deepEqual(plan.codespace, { id: own.id, name: own.name, displayName, repository: 'octo-person/hello', branch: 'main', state: null });
     assert.deepEqual([plan.account, plan.looked, plan.look, plan.lost], ['octo-person', 'gone', null, null]);
-    assert.equal(plan.expiresAt, new Date(own.world.now() + 15 * MINUTE).toISOString());
+    assert.equal(plan.expiresAt, new Date(own.world.now() + 24 * HOUR).toISOString());
     assert.ok(!plan.begun);
     assert.deepEqual(await own.all(), own.before);
     assert.equal(asked(), before, 'Orca was not asked');
@@ -187,16 +187,17 @@ describe('gone, or only not to be seen', { concurrency: 6 }, () => {
 });
 
 describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
-  test('without a yes, or 15 minutes later, nothing happens; a new plan holds, up to its last second', async (t) => {
+  test('without a yes, or 24 hours later, nothing happens; a new plan holds, up to its last second', async (t) => {
     const own = await make(t);
     const old = await own.plan();
     for (const yes of [undefined, null, '', ' \n ', true]) await failsWith(own.delete(old.id, { yes }), 'yes-missing');
-    own.world.pass(15 * MINUTE + SECOND);
-    await failsWith(own.delete(old.id), 'plan-expired');
+    own.world.pass(24 * HOUR + SECOND);
+    const expired = await failsWith(own.delete(old.id), 'plan-expired');
+    assert.match(expired.message, /\bolder than 24 hours\b/);
     assert.deepEqual(await own.all(), own.before);
 
     const { id } = await own.plan();
-    own.world.pass(15 * MINUTE - SECOND);
+    own.world.pass(24 * HOUR - SECOND);
     assert.deepEqual(await own.delete(id), DELETED(own));
     await own.cleared();
   });
@@ -209,8 +210,8 @@ describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
     await own.cleared();
     assert.deepEqual(own.kept(id).yes, { words: YES, at });
 
-    own.world.pass(HOUR);
-    assert.deepEqual(await own.delete(id), DELETED(own), 'the same yes once more does nothing');
+    own.world.pass(25 * HOUR);
+    assert.deepEqual(await own.delete(id), DELETED(own), 'the same yes once more does nothing, also after the 24 hours');
     await own.cleared();
     await failsWith(own.ask(), 'not-found');
   });
@@ -224,7 +225,7 @@ describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
       fs.writeFileSync(sshConfig, own.whole.replace(`# <<< codespaces-for-orca ${own.id}\n`, ''));
     }, (own) => fs.writeFileSync(own.world.sshConfig, own.whole), 'ssh-not-cleaned'],
   ]) {
-    test(`${name}: a notice says what is left, the plan is given again, and the same yes goes on an hour later`, async (t) => {
+    test(`${name}: a notice says what is left, the plan is given again, and the same yes goes on after the 24 hours`, async (t) => {
       const own = await make(t);
       const { id } = await own.plan();
       breaks(own);
@@ -233,7 +234,7 @@ describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
       assert.match(answer.notices[0].text, /\w+ \w+/);
       assert.ok(await own.record(), 'the record goes last');
 
-      own.world.pass(HOUR);
+      own.world.pass(25 * HOUR);
       const again = await own.plan();
       assert.deepEqual([again.id, again.begun], [id, true]);
       mends(own);
@@ -268,7 +269,7 @@ describe('gone at GitHub: the yes', { concurrency: 6 }, () => {
     await child.kill();
     assert.ok(await own.record());
     own.world.change((state) => { state.holdAt = null; });
-    own.world.pass(HOUR);
+    own.world.pass(25 * HOUR);
     assert.deepEqual(await own.delete(id), DELETED(own));
     await own.cleared();
   });
@@ -296,6 +297,21 @@ describe('gone when the plan was made, and at the yes it is another way', { conc
     assert.deepEqual(await own.delete(newPlan.id, own.look), DELETED(own));
     assert.equal(own.world.orders().length, 1, 'now it is deleted at GitHub');
     assert.equal(await own.record(), null);
+  });
+
+  test('GitHub has it after all, 23 hours after the plan: nothing goes, and there is a new plan, which needs its own yes', async (t) => {
+    const own = await make(t, { allows: ['DELETE'] });
+    const { id } = await own.plan();
+    own.world.pass(23 * HOUR);
+    own.isBack();
+    const { newPlan } = await failsWith(own.delete(id, own.look), 'plan-changed');
+    assert.notEqual(assertPlan(newPlan).id, id);
+    assert.deepEqual([newPlan.looked, newPlan.codespace.id], ['now', own.id]);
+    assert.ok(Date.parse(newPlan.expiresAt) > own.world.now(), 'the new plan holds from now on');
+    assert.equal(own.world.orders().length, 0, 'nothing was deleted');
+    assert.ok(await own.record(), 'its record stays');
+    await failsWith(own.delete(id, own.look), 'plan-used');
+    assert.equal(own.world.orders().length, 0);
   });
 
   test('another one has the name: that one stays, and ours is cleared up', async (t) => {

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HOST, makeServerPlace, PERSONS_CONFIG, planIn, refuses, tells, test, THE_BOT_ITSELF, turnedAway, WORDS } from './helpers/server-place.js';
-import { MINUTE, SECOND } from './helpers/world.js';
+import { HOUR, SECOND } from './helpers/world.js';
 
 const NO_BOT = [['never had a bot', { bot: undefined }], ['has a bot that is gone', { noBot: { at: '2026-12-22T16:00:00.000Z' } }]];
 const OF_ITS_CREATION = 1; // so many plans are there before a test asks for one
@@ -59,11 +59,11 @@ describe('gone at GitHub: its bot clears it up', { concurrency: 3 }, () => {
     await place.cleared();
   });
 
-  test('after 15 minutes the plan holds no more, and a new one does', async (t) => {
+  test('after 24 hours the plan holds no more, and a new one does', async (t) => {
     const place = await makeGone(t);
     const old = planIn(tells(await place.ranger(...place.ask)));
-    place.world.pass(15 * MINUTE + SECOND);
-    refuses(await place.ranger(...place.yes(old)));
+    place.world.pass(24 * HOUR + SECOND);
+    refuses(await place.ranger(...place.yes(old)), /\bolder than 24 hours\b/);
     await place.stays(1);
     tells(await place.ranger(...place.yes(planIn(tells(await place.ranger(...place.ask))))));
     await place.cleared();
@@ -78,7 +78,7 @@ describe('gone at GitHub: its bot clears it up', { concurrency: 3 }, () => {
     for (const fact of [HOST, 'codespace_yes']) assert.ok(text?.includes(fact), `${fact} in:\n${text}`);
     assert.ok(await place.record(), 'the record goes last');
     place.orca({ fails: null });
-    place.world.pass(20 * MINUTE);
+    place.world.pass(25 * HOUR); // after the 24 hours of the plan
     tells(await place.ranger(...place.yes(plan)));
     await place.cleared();
   });

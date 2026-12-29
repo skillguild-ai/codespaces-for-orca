@@ -1085,6 +1085,23 @@ describe('copy', { concurrency: 6 }, () => {
   });
 
   for (const [name, files, code] of [
+    ['another commit on the branch', { 'topic.txt': 'more\n' }, 'branch-moved'],
+    ['the folder on the branch', copyOf(), 'folder-there'],
+  ]) {
+    test(`moved, late: 23 hours after the showing ${name}, so nothing is written`, async (t) => {
+      const { world, git } = await copyWorld(t);
+      const { id } = await shown(world);
+      world.pass(23 * HOUR);
+      git.push('topic/one', files);
+      const heads = git.heads();
+      const count = world.calls().length;
+      await failsWith(write(world, id), code);
+      assert.deepEqual(git.heads(), heads);
+      assert.deepEqual(world.calls().slice(count).filter((call) => !(call.kind === 'api' && call.method === 'GET')), [], 'nothing was sent to GitHub');
+    });
+  }
+
+  for (const [name, files, code] of [
     ['with another file', { 'topic.txt': 'more\n' }, 'branch-moved'],
     ['with the folder', copyOf(), 'folder-there'],
   ]) {
@@ -1251,7 +1268,7 @@ describe('copy', { concurrency: 6 }, () => {
     assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
   });
 
-  // --- The 15 minutes ---
+  // --- The 24 hours ---
 
   /** What a first call can come to, so that nothing of it stands on the branch: [name, its code, what happens]. */
   const NOT_WRITTEN = [
@@ -1262,19 +1279,20 @@ describe('copy', { concurrency: 6 }, () => {
   const changes = (world) => world.calls().filter(({ method }) => method !== 'GET');
 
   for (const [name, code, event] of NOT_WRITTEN) {
-    test(`15 minutes: after a call ${name} the plan ends as each other does, counted from its showing, and nothing more is written`, async (t) => {
+    test(`24 hours: after a call ${name} the plan ends as each other does, counted from its showing, and nothing more is written`, async (t) => {
       const { world, git } = await copyWorld(t);
       const { id } = await shown(world);
-      for (const minutes of [10, 4]) {
-        world.pass(minutes * MINUTE); // a second try gives it no more time
+      for (const hours of [16, 7]) {
+        world.pass(hours * HOUR); // a second try gives it no more time
         git.nextMove(event);
         await failsWith(write(world, id), code);
         world.trouble();
       }
       const [heads, sent] = [git.heads(), changes(world).length];
 
-      world.pass(MINUTE + SECOND);
-      const { state, next } = await failsWith(write(world, id), 'plan-expired');
+      world.pass(HOUR + SECOND);
+      const { what, state, next } = await failsWith(write(world, id), 'plan-expired');
+      assert.match(what, /\bolder than 24 hours\b/);
       assert.match(state, /\bnothing\b/i);
       assert.match(next, /\bshow\b/i);
       world.pass(HOUR);
@@ -1284,19 +1302,37 @@ describe('copy', { concurrency: 6 }, () => {
       await shown(world); // a new one can be made
     });
 
-    test(`15 minutes: after a call ${name} a second one still finishes it within the time`, async (t) => {
+    test(`24 hours: after a call ${name} a second one still finishes it within the time`, async (t) => {
       const { world, git } = await copyWorld(t);
       const before = git.branch('topic/one');
       const plan = await shown(world);
       git.nextMove(event);
       await failsWith(write(world, plan.id), code);
       world.trouble();
-      world.pass(14 * MINUTE);
+      world.pass(24 * HOUR - SECOND);
       assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
     });
   }
 
-  test('15 minutes: what stands on the branch is written, however late, also when the first call could not see it', async (t) => {
+  test('24 hours: a yes a second before their end writes the copy, and one a second after it writes nothing', async (t) => {
+    for (const [late, isWritten] of [[24 * HOUR - SECOND, true], [24 * HOUR + SECOND, false]]) {
+      const { world, git } = await copyWorld(t);
+      const before = git.branch('topic/one');
+      const plan = await shown(world);
+      world.pass(late);
+      if (isWritten) {
+        assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
+        continue;
+      }
+      const heads = git.heads();
+      const { what } = await failsWith(write(world, plan.id), 'plan-expired');
+      assert.match(what, /\bolder than 24 hours\b/);
+      assert.deepEqual(git.heads(), heads);
+      assert.equal(changes(world).length, 0, 'nothing was sent to GitHub');
+    }
+  });
+
+  test('24 hours: what stands on the branch is written, however late, also when the first call could not see it', async (t) => {
     for (const isSeen of [true, false]) {
       const { world, git } = await copyWorld(t);
       const before = git.branch('topic/one');
@@ -1305,7 +1341,7 @@ describe('copy', { concurrency: 6 }, () => {
       if (isSeen) await write(world, plan.id);
       else await failsWith(write(world, plan.id), 'copy-unknown');
       world.trouble();
-      for (const late of [16 * MINUTE, 48 * HOUR]) {
+      for (const late of [25 * HOUR, 48 * HOUR]) {
         world.pass(late);
         assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
       }
@@ -1333,31 +1369,33 @@ describe('copy', { concurrency: 6 }, () => {
     onlyLookedSince(world, count);
   });
 
-  test('used: the branch went back to the commit before the copy within the 15 minutes, so the same plan with a new yes writes nothing', async (t) => {
-    const { world, git } = await copyWorld(t);
-    git.fork('before-yes', 'topic/one');
-    const before = git.branch('topic/one');
-    const plan = await shown(world);
-    assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
-    world.pass(5 * MINUTE);
-    git.fork('topic/one', 'before-yes');
-    const heads = git.heads();
-    const count = world.calls().length;
+  for (const [when, later] of [['5 minutes', 5 * MINUTE], ['23 hours', 23 * HOUR]]) {
+    test(`used: the branch went back to the commit before the copy ${when} later, within the 24 hours, so the same plan with a new yes writes nothing`, async (t) => {
+      const { world, git } = await copyWorld(t);
+      git.fork('before-yes', 'topic/one');
+      const before = git.branch('topic/one');
+      const plan = await shown(world);
+      assertWritten(git, 'topic/one', before, plan, await write(world, plan.id));
+      world.pass(later);
+      git.fork('topic/one', 'before-yes');
+      const heads = git.heads();
+      const count = world.calls().length;
 
-    await failsWith(write(world, plan.id, 'yes, once more'), 'plan-used');
+      await failsWith(write(world, plan.id, 'yes, once more'), 'plan-used');
 
-    assert.deepEqual(git.heads(), heads);
-    assert.equal(git.branch('topic/one').head, before.head, 'the branch stays where the person put it');
-    onlyLookedSince(world, count);
-  });
+      assert.deepEqual(git.heads(), heads);
+      assert.equal(git.branch('topic/one').head, before.head, 'the branch stays where the person put it');
+      onlyLookedSince(world, count);
+    });
+  }
 
-  test('15 minutes: the person took the written copy away again, so the old plan does not count any more', async (t) => {
+  test('24 hours: the person took the written copy away again, so the old plan does not count any more', async (t) => {
     const { world, git } = await copyWorld(t);
     const { id, files } = await shown(world);
     await write(world, id);
     git.push('topic/one', Object.fromEntries(files.map((file) => [file.path, null])));
     const heads = git.heads();
-    world.pass(16 * MINUTE);
+    world.pass(24 * HOUR + SECOND);
     await failsWith(write(world, id), 'plan-expired');
     assert.deepEqual(git.heads(), heads);
   });

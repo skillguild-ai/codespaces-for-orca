@@ -57,7 +57,7 @@ describe('create', { concurrency: 6 }, () => {
       retentionDays: 30,
       settings: { stopAfterMinutes: 30, programsCount: false, tellBeforeEndMinutes: 30 },
     });
-    assert.equal(new Date(expiresAt).toISOString(), '2026-12-22T17:15:00.000Z');
+    assert.equal(new Date(expiresAt).toISOString(), '2026-12-23T17:00:00.000Z'); // 24 hours after the showing
     assert.equal(price.currency, 'USD');
     assert.equal(price.perHour, 0.18);
     assert.equal(price.storagePerGbMonth, 0.07);
@@ -295,15 +295,16 @@ describe('create', { concurrency: 6 }, () => {
     assertNothingMade(world);
   });
 
-  test('yes: a plan holds for 15 minutes', async (t) => {
+  test('yes: a plan holds for 24 hours', async (t) => {
     const world = await makeWorld(t);
     const late = await world.plan();
-    world.pass(15 * MINUTE + SECOND);
-    await failsWith(world.create(late), 'plan-expired');
+    world.pass(24 * HOUR + SECOND);
+    const refused = await failsWith(world.create(late), 'plan-expired');
+    assert.match(refused.message, /\bolder than 24 hours\b/);
     assertNothingMade(world);
 
     const inTime = await world.plan();
-    world.pass(15 * MINUTE - SECOND);
+    world.pass(24 * HOUR - SECOND);
     assertOneMade(world, (await world.made(inTime)).codespace);
   });
 
@@ -312,7 +313,7 @@ describe('create', { concurrency: 6 }, () => {
     const plan = await world.plan();
     const first = await world.made(plan);
     const second = await world.made(plan, 'yes, again');
-    world.pass(HOUR);
+    world.pass(25 * HOUR); // after the 24 hours of the plan
     const third = await world.made(plan);
 
     assert.equal(second.codespace.id, first.codespace.id);
@@ -404,6 +405,22 @@ describe('create', { concurrency: 6 }, () => {
       assertOneMade(world, (await world.made(newPlan)).codespace);
     });
   }
+
+  test('plan changed, late: 23 hours after the showing another account pays, so nothing is made and there is a new plan for a new yes', async (t) => {
+    const world = await makeWorld(t);
+    const plan = await world.plan();
+    world.pass(23 * HOUR);
+    world.change((state) => { state.repositories['octo-person/hello'].payer = ORGANIZATION; });
+
+    const { newPlan } = await failsWith(world.create(plan), 'plan-changed');
+
+    assertNothingMade(world);
+    assert.ok(newPlan?.id && newPlan.id !== plan.id, 'a new plan');
+    assert.equal(newPlan.payer.login, 'octo-org');
+    assert.ok(Date.parse(newPlan.expiresAt) > world.now(), 'the new plan holds from now on');
+    await failsWith(world.create(plan), 'plan-used');
+    assertNothingMade(world);
+  });
 
   // --- One yes makes one Codespace ---
 
@@ -507,7 +524,7 @@ describe('create', { concurrency: 6 }, () => {
 
     await failsWith(world.create(plan), 'creation-unknown');
     await failsWith(world.create(plan), 'creation-unknown');
-    world.pass(HOUR); // the 15 minutes are for the yes, and the yes was given
+    world.pass(25 * HOUR); // the 24 hours are for the yes, and the yes was given
     await failsWith(world.create(plan), 'creation-unknown');
     assert.equal(world.creations().length, 1, 'it only looked');
 
@@ -750,7 +767,7 @@ describe('create', { concurrency: 6 }, () => {
   test('approval: gives the link, says that nothing is made, and goes on with the same plan after it', async (t) => {
     const world = await makeWorld(t, { repository: { approvalUrl: APPROVAL_URL } });
     const plan = await world.plan();
-    world.pass(14 * MINUTE);
+    world.pass(23 * HOUR);
 
     for (let i = 0; i < 2; i += 1) { // the second time, too, the person has not approved yet
       const answer = await world.create(plan);
@@ -758,11 +775,12 @@ describe('create', { concurrency: 6 }, () => {
       assert.equal(answer.url, APPROVAL_URL);
       assert.ok(answer.text.includes(APPROVAL_URL), 'the text has the link');
       assert.match(answer.text, /\b(nothing|no codespace|not)\b/i, 'and says that nothing is made');
+      assert.ok(answer.text.includes('The plan holds for 24 more hours.'), answer.text);
       assert.equal(world.onGitHub().length, 0);
     }
 
     world.changeRepository({ approvalUrl: null }); // the person approves on GitHub's page
-    world.pass(15 * MINUTE - SECOND); // the plan holds for 15 minutes from the last answer
+    world.pass(24 * HOUR - SECOND); // the plan holds for 24 hours from the last answer, past the 24 hours from its showing
     const { codespace } = await world.made(plan);
 
     assert.equal(world.onGitHub().length, 1);
@@ -774,10 +792,12 @@ describe('create', { concurrency: 6 }, () => {
   test('approval: too long after it the plan holds no more', async (t) => {
     const world = await makeWorld(t, { repository: { approvalUrl: APPROVAL_URL } });
     const plan = await world.plan();
-    assert.equal((await world.create(plan))?.status, 'approval-needed');
+    const answer = await world.create(plan);
+    assert.equal(answer?.status, 'approval-needed');
+    assert.ok(answer.text.includes('The plan holds for 24 more hours.'), answer.text);
 
     world.changeRepository({ approvalUrl: null });
-    world.pass(15 * MINUTE + SECOND);
+    world.pass(24 * HOUR + SECOND);
     await failsWith(world.create(plan), 'plan-expired');
     assert.equal(world.onGitHub().length, 0);
     assert.equal(world.creations().length, 1);

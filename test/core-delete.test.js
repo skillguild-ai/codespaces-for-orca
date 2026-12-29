@@ -96,7 +96,7 @@ async function make(t, { allows = ['DELETE'], also = [], ...options } = {}) {
     hasBlock: () => fs.readFileSync(world.sshConfig, 'utf8').includes(`codespaces-for-orca ${id} `),
     inOrca: () => world.change(({ orca: { hosts, environments } }) => ({ hosts, environments })),
     status: (planId) => JSON.parse(fs.readFileSync(own.planFile(planId), 'utf8')).status,
-    /** The plan's 15 minutes are over in this many milliseconds. */
+    /** The plan's 24 hours are over in this many milliseconds. */
     leaves: ({ expiresAt }, left) => world.pass(Date.parse(expiresAt) - world.now() - left),
     /** From now on GitHub has it no longer. */
     isGone: () => world.change((state) => { state.codespaces.find((one) => one.id === id)._looksLeft = 0; }),
@@ -587,7 +587,7 @@ describe('the deletion', { concurrency: 8 }, () => {
     assert.deepEqual(pauses, Array(11).fill(5_000));
     await never.waits();
 
-    // Another call within the 15 minutes goes on: no new facts, the order again as it is still there.
+    // Another call within the 24 hours goes on: no new facts, the order again as it is still there.
     never.leaves(never.shown, SECOND);
     const runs = never.runs();
     never.says(cleanAnswer(), 'exit 255');
@@ -671,9 +671,9 @@ describe('the deletion', { concurrency: 8 }, () => {
     assert.deepEqual(await own.delete(id), DELETED(own));
   });
 
-  // While GitHub still has it, only within the 15 minutes; once it is gone, at any time.
+  // While GitHub still has it, only within the 24 hours; once it is gone, at any time.
   for (const [point, orders, later] of [
-    ['DELETE', 2, 10 * MINUTE], ['DELETE done', 1, HOUR], ['orca environment forget', 1, HOUR], ['orca host rm', 1, HOUR],
+    ['DELETE', 2, 23 * HOUR], ['DELETE done', 1, 25 * HOUR], ['orca environment forget', 1, 25 * HOUR], ['orca host rm', 1, 25 * HOUR],
   ]) {
     test(`killed at "${point}": the same plan is given again, and goes on from there`, async (t) => {
       const own = await make(t);
@@ -822,7 +822,7 @@ describe('the plan is for one Codespace, not for its name', { concurrency: 8 }, 
     await own.cleared({ orders: 0 });
   });
 
-  for (const [when, later] of [['within the 15 minutes', MINUTE], ['after them', HOUR]]) {
+  for (const [when, later] of [['within the 24 hours', 23 * HOUR], ['after them', 25 * HOUR]]) {
     test(`sent, and another one has the name ${when}: no order for that one, and ours is finished`, async (t) => {
       const own = await make(t);
       const { id } = await begun(own);
@@ -989,7 +989,7 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
   // "off": as the plugin left it, and the real connection lets nothing through. "on": the person started it meanwhile.
   for (const [word, looked] of [['off', 'failed'], ['on', 'now']]) {
     for (const road of ['delete', 'planDelete']) {
-      test(`after the 15 minutes it is still there, the word is "${word}", through ${road}: a new question, and the old yes is used up`, async (t) => {
+      test(`after the 24 hours it is still there, the word is "${word}", through ${road}: a new question, and the old yes is used up`, async (t) => {
         const own = await make(t);
         const old = await begun(own);
         await own.world.records.change(own.id, (record) => ({ ...record, power: word }));
@@ -998,9 +998,12 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
         own.says(answer, looked === 'failed' ? 'exit 255' : '');
         own.leaves(old, -SECOND);
 
-        const plan = road === 'delete'
-          ? assertPlan((await failsWith(own.delete(old.id), 'plan-changed')).newPlan)
-          : await own.plan();
+        let plan;
+        if (road === 'delete') {
+          const refused = await failsWith(own.delete(old.id), 'plan-changed');
+          assert.match(refused.message, /\bolder than 24 hours\b/);
+          plan = assertPlan(refused.newPlan);
+        } else plan = await own.plan();
         assert.notEqual(plan.id, old.id);
         assert.ok(!plan.begun);
         assert.equal(plan.looked, looked);
@@ -1020,13 +1023,13 @@ describe('a yes does not live for ever', { concurrency: 8 }, () => {
     }
   }
 
-  test('after the 15 minutes it is gone: it needs no new yes', async (t) => {
+  test('after the 24 hours it is gone: it needs no new yes', async (t) => {
     for (const goneAs of [null, 'Deleted']) {
       const own = await make(t);
       const { id } = await begun(own);
       own.set({ goneAs });
       own.isGone();
-      own.world.pass(HOUR);
+      own.world.pass(25 * HOUR);
       const again = await own.plan();
       assert.deepEqual([again.id, again.begun], [id, true]);
       assert.deepEqual(await own.delete(id), DELETED(own));

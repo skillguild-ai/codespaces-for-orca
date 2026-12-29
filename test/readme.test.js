@@ -101,7 +101,7 @@ for (const [what, pattern, value] of [
   ["GitHub's limit, in the table", /before the (\d+) hours end/g, LIMIT_HOURS],
   ['deleted when off', /has been off for (\d+) days/g, DEFAULTS.retentionDays],
   ['the days anew', /starts the (\d+) days anew/g, DEFAULTS.retentionDays],
-  ['a plan holds', /plan holds for (\d+) minutes/g, PLAN_HOLDS_MS / 60_000],
+  ['a plan holds', /plan holds for (\d+) hours/g, PLAN_HOLDS_MS / 3_600_000],
 ]) {
   test(`numbers in the text: ${what}`, () => assert.deepEqual(said(pattern), [String(value)]));
 }
