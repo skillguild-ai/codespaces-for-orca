@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
 import { isStopped, sizesOf } from './on-time.js';
-import { holdsUntil } from './plan.js';
+import { holdsUntil, planHost } from './plan.js';
 import { dollars, LIST_PRICES, priceOf } from './prices.js';
 import { stopWouldDelete } from './read-back.js';
 import { codespaceOf, mustHold, replace, sameAccount, withPlan } from './two-steps.js';
@@ -53,6 +53,7 @@ export async function draftSize(core, name, wish) {
     kind: 'size',
     id: randomBytes(8).toString('hex'),
     status: 'shown',
+    githubHost: core.githubHost,
     expiresAt: holdsUntil(core.now()),
     account,
     codespace: { id: codespace.id, name },
@@ -88,7 +89,7 @@ function planText({ codespace, payer, running, from, to, price }) {
 const samePromise = (plan, fresh) => {
   const promise = ({ account, codespace, payer, running, from, to, price }) =>
     JSON.stringify([account, codespace.id, payer, running, from, to, price.perHour, price.storagePerGbMonth]);
-  return promise(plan) === promise(fresh);
+  return planHost(plan) === planHost(fresh) && promise(plan) === promise(fresh);
 };
 
 export const changeSize = (core, order = {}) =>

@@ -83,7 +83,7 @@ async function checkFacts(core, file, plan) {
     ...plan.given,
   };
   const fresh = await core.draft(wish);
-  if (samePromise(plan, fresh)) return { ...plan, bot: fresh.bot };
+  if (samePromise(plan, fresh)) return { ...plan, githubHost: fresh.githubHost, bot: fresh.bot };
   await replace(core, file, plan, fresh, 'The account, the payer, the size, the price or a setting is no longer what the plan said.');
 }
 

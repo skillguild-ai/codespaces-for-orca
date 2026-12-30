@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { botLines, chosenBot } from './bots.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
+import { DEFAULT_HOST } from './host.js';
 import { dollars, LIST_PRICES, priceOf } from './prices.js';
 import { holdsToken } from './secrets.js';
 import { ownSettings } from './settings.js';
@@ -12,7 +13,7 @@ const DISPLAY_NAME_LIMIT = 48;
 const NOTHING_MADE = 'Nothing was made.';
 
 // `settings` are all settings for this plan; `given` are those of them that the person gave for it.
-export async function draftPlan({ gh, orca }, wish, { settings, given }, now) {
+export async function draftPlan({ gh, orca, githubHost }, wish, { settings, given }, now) {
   const { repository, machine: machineName } = checkedWish(wish);
   const { kind, bot, isPaused } = await chosenBot({ orca }, wish, NOTHING_MADE);
   const account = await gh.account();
@@ -47,6 +48,7 @@ export async function draftPlan({ gh, orca }, wish, { settings, given }, now) {
   const plan = {
     id: randomBytes(8).toString('hex'),
     status: 'shown',
+    githubHost,
     expiresAt: holdsUntil(now),
     account,
     payer: defaults.payer,
@@ -73,6 +75,9 @@ export const isRepositoryName = (text) => typeof text === 'string' && /^[A-Za-z0
 
 export const holdsUntil = (now) => new Date(now.getTime() + PLAN_HOLDS_MS).toISOString();
 
+// Older plans were all made on GitHub.com.
+export const planHost = (plan) => plan.githubHost ?? DEFAULT_HOST;
+
 // What the person said yes to. The rest of a plan cannot change under it.
 export function samePromise(plan, fresh) {
   const promise = ({ bot, account, payer, machine, diskGb, price, idleMinutes, retentionDays, settings }) =>
@@ -90,7 +95,7 @@ export function samePromise(plan, fresh) {
       retentionDays,
       settings,
     ]);
-  return promise(plan) === promise(fresh);
+  return planHost(plan) === planHost(fresh) && promise(plan) === promise(fresh);
 }
 
 function planText({ codespaceKind, bot, account, payer, repository, branch, machine, diskGb, price, idleMinutes, retentionDays, settings }, isPaused) {

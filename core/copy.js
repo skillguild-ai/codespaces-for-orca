@@ -7,8 +7,9 @@ import { dirname, join } from 'node:path';
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
+import { DEFAULT_HOST } from './host.js';
 import { firstOf } from './losses.js';
-import { holdsUntil, isRepositoryName } from './plan.js';
+import { holdsUntil, isRepositoryName, planHost } from './plan.js';
 import { holdsToken, redactAll } from './secrets.js';
 import { openStore } from './store.js';
 import {
@@ -24,6 +25,7 @@ import {
   SETTINGS,
   templateFiles,
 } from './template.js';
+import { mustUsePlanHost } from './two-steps.js';
 
 const FOLDER = '.devcontainer/orca';
 const MESSAGE = 'Add the devcontainer of Codespaces for Orca';
@@ -40,7 +42,11 @@ const ABOUT = {
     "Chrome is chosen, for agents and in the desktop. The creation takes about half a minute longer and fetches 170 MB. It needs 570 MB on the disk, and about 500 MB of memory with one large page open. For it, Docker's filter for calls to the system (seccomp) is switched off on this Codespace: without that Chrome could run only without its own sandbox, which keeps web pages away from your files and sign-ins. It loosens the wall between the container and its virtual machine, which only this Codespace uses.",
 };
 
-const copyId = (shown) => createHash('sha256').update(JSON.stringify(shown ?? null)).digest('hex').slice(0, 16);
+function copyId(shown, githubHost) {
+  // Keep the IDs already given on github.com, where the host was implicit.
+  const content = githubHost === DEFAULT_HOST ? (shown ?? null) : [githubHost, shown];
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex').slice(0, 16);
+}
 // The rights that a file of ours is written with.
 const isProgram = (path) => path.endsWith('.sh');
 const modeOf = (path) => (isProgram(path) ? '100755' : '100644');
@@ -49,13 +55,13 @@ const isReadable = (entry) => isPlain(entry) && entry.size <= SHOWN_BYTES;
 
 // What was shown, each under an id that names exactly this content.
 export const openCopies = (recordsDir) =>
-  openStore(join(recordsDir, 'copies'), (copy, id) => copy?.id === id && copyId(copy.shown) === id);
+  openStore(join(recordsDir, 'copies'), (copy, id) => copy?.id === id && copyId(copy.shown, planHost(copy)) === id);
 
 export async function lookAtCopy(gh, wish) {
   return redactAll((await look(gh, wish)).answer);
 }
 
-export async function showCopy({ gh, copies, now }, wish) {
+export async function showCopy({ gh, copies, now, githubHost }, wish) {
   const options = checkedOptions(wish?.options);
   const { answer, mark, tree } = await look(gh, wish);
   if (answer.copy !== 'missing') {
@@ -74,14 +80,14 @@ export async function showCopy({ gh, copies, now }, wish) {
     message: MESSAGE,
     files: Object.entries(files).map(([path, text]) => ({ path: `${FOLDER}/${path}`, text, executable: isProgram(path) })),
   };
-  const id = copyId(shown);
+  const id = copyId(shown, githubHost);
   // The commit goes out under the account that is signed in: it must be this one at the yes.
   const account = await gh.account();
-  await copies.hold(id, 1_000, (file) => file.write({ id, shown, account, expiresAt: holdsUntil(now()) }));
+  await copies.hold(id, 1_000, (file) => file.write({ id, shown, account, githubHost, expiresAt: holdsUntil(now()) }));
   return { status: 'to-write', id, ...shown, text: showText(shown, tools, options, answer.protected) };
 }
 
-export async function writeCopy({ gh, copies, now }, { id, yes } = {}) {
+export async function writeCopy({ gh, copies, now, githubHost }, { id, yes } = {}) {
   if (typeof yes !== 'string' || yes.trim() === '') {
     throw new PluginError('yes-missing', {
       what: "The person's yes is missing.",
@@ -93,6 +99,7 @@ export async function writeCopy({ gh, copies, now }, { id, yes } = {}) {
   return copies.hold(id, 1_000, async (file) => {
     const { status, value, reason } = await file.read();
     if (status !== 'ok') throw notFound(reason ? `What was shown is damaged: ${reason}` : 'There is no such copy to write.');
+    mustUsePlanHost(githubHost, value);
     const { shown, account } = value;
     await sameAccount(gh, account);
     // Once it is written, nothing more is written for this plan. The note of it is not needed for the answer.
@@ -112,7 +119,10 @@ export async function writeCopy({ gh, copies, now }, { id, yes } = {}) {
     }
     const commit = value.commit ?? (await makeCommit(gh, shown, base));
     // Kept before the branch moves, for a later call.
-    const kept = await file.write({ id, shown, account, expiresAt: value.expiresAt, yes: { words: yes, at: now().toISOString() }, commit });
+    const kept = await file.write({
+      id, shown, account, githubHost: value.githubHost, expiresAt: value.expiresAt,
+      yes: { words: yes, at: now().toISOString() }, commit,
+    });
     try {
       await gh.moveBranch(shown.repository, shown.branch, commit);
     } catch (error) {

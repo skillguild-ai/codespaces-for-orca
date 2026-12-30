@@ -13,7 +13,7 @@ import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
 import { losses, lossText, nameOf, onlyThere } from './losses.js';
 import { clock } from './on-time.js';
-import { holdsUntil } from './plan.js';
+import { holdsUntil, planHost } from './plan.js';
 import { codespaceOf, DELETED, holds, mustHold, PLAN_WAIT_MS, replace, sameAccount, withPlan } from './two-steps.js';
 
 const LOOKS = 12;
@@ -73,10 +73,10 @@ export async function planDelete(core, name, options) {
   return plan;
 }
 
-async function begunPlan({ plans }, name, account, codespace) {
+async function begunPlan({ plans, githubHost }, name, account, codespace) {
   for (const id of await plans.keys()) {
     const { value } = await plans.read(id);
-    if (value?.kind !== 'delete' || !['sent', 'gone'].includes(value.status)) continue;
+    if (value?.kind !== 'delete' || planHost(value) !== githubHost || !['sent', 'gone'].includes(value.status)) continue;
     if (value.account === account && value.codespace.name === name && (!codespace || codespace.id === value.codespace.id)) return value;
   }
   return null;
@@ -89,6 +89,7 @@ async function draftDeletion(core, account, codespace, options) {
     kind: 'delete',
     id: randomBytes(8).toString('hex'),
     status: 'shown',
+    githubHost: core.githubHost,
     expiresAt: holdsUntil(core.now()),
     account,
     codespace: {
@@ -124,6 +125,7 @@ async function draftClearing(core, account, record, { confirmedOnAccount = false
     kind: 'delete',
     id: randomBytes(8).toString('hex'),
     status: 'shown',
+    githubHost: core.githubHost,
     expiresAt: holdsUntil(core.now()),
     account,
     codespace: { id, name, displayName, repository, branch, state: null },
@@ -156,7 +158,8 @@ async function lookAt(core, { id, name }, options) {
 export async function isBeingDeleted(core, id) {
   for (const key of await core.plans.keys()) {
     const { value } = await core.plans.read(key);
-    if (value?.kind === 'delete' && value.status === 'sent' && String(value.codespace.id) === String(id) && holds(core, value)) return true;
+    if (value?.kind === 'delete' && planHost(value) === core.githubHost && value.status === 'sent' &&
+        String(value.codespace.id) === String(id) && holds(core, value)) return true;
   }
   return false;
 }
@@ -169,6 +172,7 @@ const isComplete = (plan) => isKnown(plan) && Boolean(plan.look) && onlyThere(pl
 // at work now that was not in the plan counts too; one that stopped does not. Agents are told apart by their
 // address where they have one, else by their name, and each of the plan stands for one at most.
 function samePromise(plan, fresh) {
+  if (planHost(plan) !== planHost(fresh)) return false;
   const promise = (one) => JSON.stringify([isKnown(one) ? 'known' : one.looked, one.lost]);
   const atWork = ({ look }) => (look?.answer?.agents ?? []).filter(({ state }) => state === 'working').map((agent) => agent.address ?? nameOf(agent));
   const before = atWork(plan);

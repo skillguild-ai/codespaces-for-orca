@@ -24,7 +24,7 @@ import { isStopped, noteState, onTime, sizesOf } from './on-time.js';
 import { openProject } from './open-project.js';
 import { openOrca } from './orca.js';
 import { countOn, overview, yeses } from './overview.js';
-import { draftPlan } from './plan.js';
+import { draftPlan, planHost } from './plan.js';
 import { checkPorts, closePorts } from './ports.js';
 import { goOn, keepUp, startCodespace, stopCodespace } from './power.js';
 import { priceOf } from './prices.js';
@@ -35,6 +35,7 @@ import { openSignIn, signIns, tryAgent } from './sign-ins.js';
 import { changeSize, draftSize } from './size.js';
 import { openStore } from './store.js';
 import { keepLauncher } from './tool-launcher.js';
+import { mustUsePlanHost } from './two-steps.js';
 
 export function createCore({
   recordsDir = join(homedir(), '.codespaces-for-orca'),
@@ -107,7 +108,7 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
   const gh = openGh(command, githubHost);
   const records = openRecords(recordsDir, now, lockClock, githubHost);
   const { forPlan, ...settings } = openSettings({ recordsDir, gh, records, now });
-  const draft = async (wish) => draftPlan({ gh, orca }, wish, await forPlan(wish?.settings), now());
+  const draft = async (wish) => draftPlan({ gh, orca, githubHost }, wish, await forPlan(wish?.settings), now());
   const connection = openConnection({ dir: recordsDir, gh: command, sshConfig, githubHost });
   // Only for its locks: see core/power.js.
   const orders = openStore(join(dir, 'orders'), () => false);
@@ -119,7 +120,7 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
 
   // Keeps a draft, so that a yes can name it, and gives it without the plugin's own notes on it.
   async function show(plan) {
-    const { status, given, kind, ...rest } = await plans.hold(plan.id, 1_000, (file) => file.write(plan));
+    const { status, given, kind, githubHost, ...rest } = await plans.hold(plan.id, 1_000, (file) => file.write(plan));
     return rest;
   }
 
@@ -172,7 +173,9 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
 
   async function plansWithCreation() {
     const read = await Promise.all((await plans.keys()).map((id) => plans.read(id)));
-    return read.filter(({ value }) => (value?.kind ?? 'create') === 'create' && ['sent', 'made'].includes(value?.status)).map(({ value }) => value);
+    return read
+      .filter(({ value: plan }) => plan && planHost(plan) === githubHost && (plan.kind ?? 'create') === 'create' && ['sent', 'made'].includes(plan.status))
+      .map(({ value }) => value);
   }
 
   async function list() {
@@ -249,8 +252,13 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
     async planKind(id) {
       if (!/^[0-9a-f]{16}$/.test(id)) return { kind: 'create' };
       const { value: plan } = await plans.read(id);
-      if (plan) return { kind: plan.kind ?? 'create', codespace: plan.codespace, isGone: plan.status === 'gone' || plan.looked === 'gone' };
-      return { kind: (await copies.read(id)).status === 'missing' ? 'create' : 'template' };
+      if (plan) {
+        mustUsePlanHost(githubHost, plan);
+        return { kind: plan.kind ?? 'create', codespace: plan.codespace, isGone: plan.status === 'gone' || plan.looked === 'gone' };
+      }
+      const { status, value: copy } = await copies.read(id);
+      if (copy) mustUsePlanHost(githubHost, copy);
+      return { kind: status === 'missing' ? 'create' : 'template' };
     },
 
     connect,
