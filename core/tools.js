@@ -162,9 +162,40 @@ const PLAN_DOES = { create: 'the creation', size: 'the change of the size', dele
 // ---- The tools
 
 export function openTools(core, { answerMs, unheardMs } = {}) {
-  const { caller } = core;
   const run = openJobs({ answerMs, unheardMs, isKept: (key) => key.startsWith('codespace_yes ') });
 
+  async function call(tool, given) {
+    if (holdsTokenInside(given)) return { text: say.TOKEN_GIVEN_TEXT, isError: true };
+    // Two calls with one plan and the person's words are the same work on that host.
+    const isYes = tool === 'codespace_yes' && typeof given.words === 'string' && given.words.trim() !== '';
+    const about = isYes ? given.plan : JSON.stringify(Object.entries(given).sort());
+    async function onHost(scope) {
+      const outcome = async () => {
+        try {
+          const answer = await workFor(scope)[tool](given);
+          return typeof answer === 'string' ? { text: answer } : answer;
+        } catch (error) {
+          return { text: say.errorText(error), isError: true };
+        }
+      };
+      const { outcome: answer, seconds } = await run(`${tool} ${scope.githubHost ?? ''} ${about}`, outcome);
+      if (answer) return answer;
+      const { doing, again = 'the same arguments' } = DEFINITIONS[tool];
+      const what = doing ?? PLAN_DOES[(await scope.planKind(given.plan)).kind] ?? 'the plan';
+      return { text: `Under way for ${seconds} seconds: ${what}. It goes on by itself.\nNext: call ${tool} again with ${again}.` };
+    }
+    try {
+      return await (core.withHost ? core.withHost(onHost) : onHost(core));
+    } catch (error) {
+      return { text: say.errorText(error), isError: true };
+    }
+  }
+
+  return Object.entries(DEFINITIONS).map(([name, { description, inputSchema }]) => ({ name, description, inputSchema, call: (given) => call(name, given) }));
+}
+
+function workFor(core) {
+  const { caller } = core;
   // ---- Who may
 
   async function mustBeABot() {
@@ -435,30 +466,7 @@ export function openTools(core, { answerMs, unheardMs } = {}) {
     return say.textOf({ text: `The Codespace ${name} is deleted.`, notices });
   }
 
-  // ---- The call
-
-  async function call(tool, given) {
-    if (holdsTokenInside(given)) return { text: say.TOKEN_GIVEN_TEXT, isError: true };
-    const outcome = async () => {
-      try {
-        const answer = await work[tool](given);
-        return typeof answer === 'string' ? { text: answer } : answer;
-      } catch (error) {
-        return { text: say.errorText(error), isError: true };
-      }
-    };
-    // Two calls with one plan and the person's words are the same work, whatever else they say. One without words
-    // is refused on its own.
-    const isYes = tool === 'codespace_yes' && typeof given.words === 'string' && given.words.trim() !== '';
-    const about = isYes ? given.plan : JSON.stringify(Object.entries(given).sort());
-    const { outcome: answer, seconds } = await run(`${tool} ${about}`, outcome);
-    if (answer) return answer;
-    const { doing, again = 'the same arguments' } = DEFINITIONS[tool];
-    const what = doing ?? PLAN_DOES[(await core.planKind(given.plan)).kind] ?? 'the plan';
-    return { text: `Under way for ${seconds} seconds: ${what}. It goes on by itself.\nNext: call ${tool} again with ${again}.` };
-  }
-
-  return Object.entries(DEFINITIONS).map(([name, { description, inputSchema }]) => ({ name, description, inputSchema, call: (given) => call(name, given) }));
+  return work;
 }
 
 // The refusal of the core, with the way on for a bot.

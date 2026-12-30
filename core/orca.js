@@ -1,6 +1,7 @@
 // What the plugin asks Orca, through its command `orca`.
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
+import { DEFAULT_HOST } from './host.js';
 import { holdsToken } from './secrets.js';
 
 // The sender of our letters. Orca 1.4.319 takes any plain name from a process that is no chat and no terminal.
@@ -129,8 +130,8 @@ export function openOrca(command) {
     addProject: (serverId, path) => ask('repo', 'add', '--path', path, '--environment', serverId),
 
     // The folder of the project with this repository on GitHub, wherever it lies there.
-    async projectPath(serverId, repository) {
-      const key = `github.com/${repository}`.toLowerCase();
+    async projectPath(serverId, repository, githubHost = DEFAULT_HOST) {
+      const key = `${githubHost}/${repository}`.toLowerCase();
       const projects = listed(await ask('repo', 'list', '--environment', serverId), 'repos');
       return projects.find(({ gitRemoteIdentity }) => gitRemoteIdentity?.canonicalKey?.toLowerCase() === key)?.path;
     },

@@ -1,20 +1,37 @@
-// One record per Codespace: `<dir>/<GitHub's permanent id>.json`.
+// One record per Codespace, in the directory for its GitHub host.
 //
 // `power` is what the connection script goes by: "on", "stopping" or "off". A record that is
 // missing or unreadable is none of the three, so nobody may take it for one.
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { PluginError } from './errors.js';
+import { DEFAULT_HOST, isValidHost } from './host.js';
 import { areWhole } from './settings.js';
 import { openStore } from './store.js';
 
 const POWER = ['on', 'stopping', 'off'];
 
-export function openRecords(dir, now = () => new Date(), lockClock) {
+export const recordsDirectory = (root, githubHost) =>
+  githubHost === DEFAULT_HOST ? root : join(root, 'hosts', githubHost);
+
+export async function recordHosts(root) {
+  const entries = await readdir(join(root, 'hosts'), { withFileTypes: true }).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return [];
+  });
+  const enterprise = entries.filter((entry) => entry.isDirectory() && isValidHost(entry.name) && entry.name !== DEFAULT_HOST);
+  return [DEFAULT_HOST, ...enterprise.map(({ name }) => name).sort()];
+}
+
+export function openRecords(root, now = () => new Date(), lockClock, githubHost = DEFAULT_HOST) {
+  const dir = recordsDirectory(root, githubHost);
   const store = openStore(
     dir,
     (record, id) =>
       record !== null &&
       typeof record === 'object' &&
       String(record.id) === id &&
+      (record.githubHost === githubHost || (githubHost === DEFAULT_HOST && !Object.hasOwn(record, 'githubHost'))) &&
       POWER.includes(record.power) &&
       (record.settings === undefined || areWhole(record.settings, now())),
     lockClock,

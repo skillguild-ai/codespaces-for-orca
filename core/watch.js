@@ -20,13 +20,14 @@ export function watch({ core, host, log, everyMs = EVERY_MS }) {
   const tell = openTell(host);
   let broken;
   let brokenPorts;
+  let githubHost;
   let round = 0;
   let stopped = false;
   let timer;
 
-  async function look() {
+  async function look(scope) {
     const isWhole = round % WHOLE === 0;
-    const news = await core.newConnections(isWhole ? {} : { onlyNew: true, except: [...troubles.keys()] });
+    const news = await scope.newConnections(isWhole ? {} : { onlyNew: true, except: [...troubles.keys()] });
     if (isWhole) {
       broken = undefined;
       for (const id of troubles.keys()) if (!news.some((one) => one.id === id && one.status === 'failed')) troubles.delete(id);
@@ -58,8 +59,8 @@ export function watch({ core, host, log, everyMs = EVERY_MS }) {
   }
 
   // After the news, because a new connection is one reason for a look at the ports.
-  async function lookAtPorts() {
-    const { looks, on } = await core.checkPorts({ done: [...ports.values()].map(({ key }) => key) });
+  async function lookAtPorts(scope) {
+    const { looks, on } = await scope.checkPorts({ done: [...ports.values()].map(({ key }) => key) });
     if (stopped) return;
     brokenPorts = undefined;
     for (const id of ports.keys()) if (!on.includes(id)) ports.delete(id);
@@ -101,13 +102,26 @@ export function watch({ core, host, log, everyMs = EVERY_MS }) {
     return text;
   }
 
+  async function pass(scope) {
+    if (scope.githubHost !== githubHost) {
+      githubHost = scope.githubHost;
+      // The first pass on a host checks every connection and port there.
+      round = 0;
+      troubles.clear();
+      ports.clear();
+      broken = brokenPorts = undefined;
+    }
+    await look(scope).catch((error) => (broken = faultOf('for new connections', broken, error)));
+    if (round % WHOLE === 0 && !stopped) {
+      await lookAtPorts(scope).catch((error) => (brokenPorts = faultOf('at the ports', brokenPorts, error)));
+    }
+  }
+
   function next() {
     if (stopped) return;
     timer = setTimeout(() => {
-      look()
+      (core.withHost ? core.withHost(pass) : pass(core))
         .catch((error) => (broken = faultOf('for new connections', broken, error)))
-        .then(() => round % WHOLE === 0 && !stopped && lookAtPorts())
-        .catch((error) => (brokenPorts = faultOf('at the ports', brokenPorts, error)))
         .finally(() => (round += 1))
         .then(next, next);
     }, everyMs);
