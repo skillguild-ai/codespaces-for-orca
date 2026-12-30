@@ -2,7 +2,7 @@
 
 ### Requirement: One GitHub host at a time
 
-The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or `<name>.ghe.com`), and every `gh` call, SSH connection script call, and GitHub link SHALL use it. Switching SHALL be refused while any plugin-made Codespace on the current host is on, starting, or stopping, or a panel action is under way. On `github.com`, behaviour SHALL stay unchanged.
+The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or `<name>.ghe.com`), and every `gh` call, SSH connection script call, and GitHub link SHALL use it. Switching SHALL be refused while any plugin-made Codespace on the current host is on, starting, stopping, or its state cannot be told, or a panel action is under way. On `github.com`, behaviour SHALL stay unchanged.
 
 #### Scenario: Default host
 
