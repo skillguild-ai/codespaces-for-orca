@@ -3,6 +3,7 @@
 import { PluginError } from './errors.js';
 import { openJobs } from './jobs.js';
 import { short } from './foreign-text.js';
+import { hostLine } from './host.js';
 import { nameOf } from './losses.js';
 import { clicksToConnect } from './orca.js';
 import { isStopped } from './on-time.js';
@@ -161,11 +162,22 @@ const PLAN_DOES = { create: 'the creation', size: 'the change of the size', dele
 
 // ---- The tools
 
+export async function tokenText(core) {
+  try {
+    return core.withHost
+      ? await core.withHost(({ githubHost }) => say.tokenGiven(githubHost))
+      : say.tokenGiven(core.githubHost);
+  } catch {
+    // The token must still be refused when the host setting cannot be read.
+    return say.tokenGiven(null);
+  }
+}
+
 export function openTools(core, { answerMs, unheardMs } = {}) {
   const run = openJobs({ answerMs, unheardMs, isKept: (key) => key.startsWith('codespace_yes ') });
 
   async function call(tool, given) {
-    if (holdsTokenInside(given)) return { text: say.TOKEN_GIVEN_TEXT, isError: true };
+    if (holdsTokenInside(given)) return { text: await tokenText(core), isError: true };
     // Two calls with one plan and the person's words are the same work on that host.
     const isYes = tool === 'codespace_yes' && typeof given.words === 'string' && given.words.trim() !== '';
     const about = isYes ? given.plan : JSON.stringify(Object.entries(given).sort());
@@ -263,25 +275,28 @@ function workFor(core) {
 
   const work = {
     async codespaces_look({ codespace: name, inside }) {
+      const { githubHost } = core;
+      const host = hostLine(githubHost);
       if (name === undefined) {
         if (inside) throw refusal('bad-arguments', 'A look inside is for one Codespace.', 'Name it as codespace.');
         const all = await core.list();
-        if (all.length === 0) return 'There is no Codespace. codespace_template and codespace_new make one.';
+        if (all.length === 0) return say.lines(host, 'There is no Codespace. codespace_template and codespace_new make one.');
         const now = core.now();
         const uses = await Promise.all(
           all.map(async (entry) => (entry.record === 'ok' ? useOf((await core.recordOf(entry.id)).record, now) : null)),
         );
         return say.lines(
+          host,
           `${all.length} Codespace${all.length === 1 ? '' : 's'}.`,
           all.map((entry, i) => `- ${say.lineOf(entry, uses[i])}`),
-          say.ESTIMATE_NOTE,
+          say.estimateNote(githubHost),
         );
       }
       const seen = await core.facts(name);
       const { entry, status, record } = seen;
       if (status !== 'ok') {
         const noMore = inside || status === 'unreadable' ? 'The plugin has no good record of it, so it cannot tell more.' : null;
-        return say.lines(say.detailsOf(seen), noMore);
+        return say.lines(host, say.detailsOf(seen, { githubHost }), noMore);
       }
       let { lastLook } = record;
       let note = lastLook ? null : 'The plugin has not looked on it so far.';
@@ -293,7 +308,13 @@ function workFor(core) {
       const { settings } = await core.settings.of(name);
       // The worker asks Orca for the agents each minute, and looks on it far less often.
       const newer = record.agents?.list && !(Date.parse(lastLook?.at) >= Date.parse(record.agents.at)) ? record.agents : null;
-      return say.lines(say.detailsOf(seen, settings, useOf(record, core.now())), note, lastLook && say.insideOf(lastLook, entry.name), newer && say.agentsOf(newer));
+      return say.lines(
+        host,
+        say.detailsOf(seen, { settings, use: useOf(record, core.now()), githubHost }),
+        note,
+        lastLook && say.insideOf(lastLook, entry.name, githubHost),
+        newer && say.agentsOf(newer),
+      );
     },
 
     async codespace_template({ repository, branch, agentTools: tools, options, files }) {

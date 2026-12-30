@@ -1,13 +1,13 @@
 // The words of the tools' answers. What comes from a Codespace or from GitHub is data: each such text
 // goes through short(), which keeps it on one line and cuts it.
 import { createHash } from 'node:crypto';
-import { YOUR_CLASSIC_TOKENS, YOUR_TOKENS } from './access-ways.js';
 import { roleOf } from './bots.js';
 import { PluginError } from './errors.js';
 import { clean, cut, oneLine, short } from './foreign-text.js';
+import { DEFAULT_HOST, ghCommand, webUrl } from './host.js';
 import { losses, nameOf, notLookedAt, onlyThere } from './losses.js';
 import { clock, isGone, isStopped, isUnclear } from './on-time.js';
-import { dollars, PRICES_READ_ON, priceOf, STORAGE_PER_GB_MONTH } from './prices.js';
+import { dollars, listPriceNote, priceOf, STORAGE_PER_GB_MONTH } from './prices.js';
 import { inWords } from './reasons.js';
 import { redact } from './secrets.js';
 import { STAY_CONNECTED } from './staying-on.js';
@@ -20,15 +20,23 @@ const DIFFERENCE = 20_000;
 const MINUTE_MS = 60_000;
 const LAST_TIME = 'GitHub stops it 12 hours after its start all the same';
 
-export const ESTIMATE_NOTE =
-  `Estimates at GitHub's list prices, read on ${PRICES_READ_ON}, before any free hours. ` +
+export const estimateNote = (githubHost) =>
+  `Estimates at ${listPriceNote(githubHost)} ` +
   `Storage costs ${dollars(STORAGE_PER_GB_MONTH)} per GB and month, also while stopped. Storage is not in the estimate because GitHub does not say how much is used.`;
 
-export const TOKEN_GIVEN = new PluginError('token-given', {
-  what: 'This call holds what looks like a GitHub token. No tool here takes one.',
-  state: 'It was refused before anything was kept or sent.',
-  next: `The token was in this chat, so tell the person to take it back and to make a new one: at ${YOUR_TOKENS}, or for the classic kind at ${YOUR_CLASSIC_TOKENS}. A token belongs only on GitHub's own page, or at the prompt of \`gh secret set\` in a terminal of the person: codespace_access gives the steps.`,
-});
+export function tokenGiven(githubHost = DEFAULT_HOST) {
+  const revoke = githubHost
+    ? `: at ${webUrl(githubHost, '/settings/personal-access-tokens')}, or for the classic kind at ${webUrl(githubHost, '/settings/tokens')}.`
+    : " in GitHub's settings for the host that issued it.";
+  const where = githubHost
+    ? `GitHub's own page, or at the prompt of \`${ghCommand(githubHost, 'secret set')}\` in a terminal of the person: codespace_access gives the steps.`
+    : "GitHub's own page.";
+  return errorText(new PluginError('token-given', {
+    what: 'This call holds what looks like a GitHub token. No tool here takes one.',
+    state: 'It was refused before anything was kept or sent.',
+    next: `The token was in this chat, so tell the person to take it back and to make a new one${revoke} A token belongs only on ${where}`,
+  }));
+}
 
 export const lines = (...parts) => parts.flat().filter(Boolean).join('\n');
 
@@ -62,8 +70,6 @@ export function errorText(error) {
     difference && withCode(difference),
   );
 }
-
-export const TOKEN_GIVEN_TEXT = errorText(TOKEN_GIVEN);
 
 export const planText = (plan, more) =>
   lines(
@@ -126,13 +132,13 @@ export const lineOf = (entry, use) => {
   return [`${label}: ${facts.filter(Boolean).join(', ')}.`, whose(entry), sinceWhen(entry), useText(use), creation].filter(Boolean).join(' ');
 };
 
-export function detailsOf({ entry, record }, settings, use) {
+export function detailsOf({ entry, record }, { settings, use, githubHost } = {}) {
   const { payer } = entry;
   const { order, reason, connected, notKept } = record ?? {};
   return lines(
     lineOf(entry, use),
     payer && `${short(payer)} pays for it.`,
-    ESTIMATE_NOTE,
+    estimateNote(githubHost),
     record && (connected ? `Orca knows it since ${clock(connected.at)}. The project is in ${short(connected.path)}.` : 'Orca was not connected to it so far.'),
     notKept && !isStopped(entry.state) && `It does not stay on by itself: GitHub may stop it while agents work there. ${STAY_CONNECTED}`,
     order && `A ${order.want} was asked for at ${clock(order.at)} and is not finished.`,
@@ -172,7 +178,7 @@ function noteText(text) {
   return head + rest.slice(-(NOTE_LIMIT - head.length));
 }
 
-function setupProblems(template, name) {
+function setupProblems(template, name, githubHost) {
   if (!template) return [];
   const failedNotes = (template.notes ?? []).filter(({ state }) => state === 'failed');
   const failed = failedNotes.map(({ what, text }) => {
@@ -187,11 +193,11 @@ function setupProblems(template, name) {
   }
   if (failed.length === 0) return [];
   const needsRebuild = failedNotes.some(({ text }) => IMAGE_BUILD_FAILURE.test(text));
-  return ['Setup failed:', ...failed, ...(needsRebuild ? [rebuildText(name)] : [])];
+  return ['Setup failed:', ...failed, ...(needsRebuild ? [rebuildText(name, githubHost)] : [])];
 }
 
 // What a look on the Codespace found, or found the last time.
-export function insideOf({ at, answer }, name) {
+export function insideOf({ at, answer }, name, githubHost) {
   const { agents, bots, template, notSeen } = answer;
   const lost = losses(answer);
   const { items, isWhole } = onlyThere(answer, lost);
@@ -201,7 +207,7 @@ export function insideOf({ at, answer }, name) {
     agents && (agents.length > 0 ? agents.map((agent) => `- agent ${agentOf(agent)}`) : '- no agent'),
     bots?.length > 0 && `- bots that live there: ${bots.map(({ name: botName }) => short(botName)).join(', ')}`,
     template === null && (templateMissed ? `What failed in the setup could not be read: ${inWords(templateMissed.reason)}.` : 'What failed in the setup could not be read.'),
-    setupProblems(template, name),
+    setupProblems(template, name, githubHost),
     items.length > 0 && ['Not on GitHub, only there:', ...items.map((item) => `- ${item}`)],
     isWhole && items.length === 0 && 'Nothing was found that is not on GitHub.',
     !isWhole && 'It is not known whether everything there is on GitHub, because not everything could be looked at.',

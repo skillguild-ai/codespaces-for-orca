@@ -1,4 +1,6 @@
 // What GitHub really set, against what the plan said. A rule of an organization can change it.
+import { webUrl } from './host.js';
+
 const NO_WORK_YET = 'Tell the person before any work starts there.';
 
 const retentionOf = ({ retention_period_minutes: minutes }) => (Number.isFinite(minutes) ? minutes : null);
@@ -45,10 +47,10 @@ const days = (minutes) => {
 };
 
 // `stopped`: 'yes' (GitHub says so), 'not-confirmed', or 'not-tried' (a stop could delete it).
-export function otherPayerNotice(plan, { name, billable_owner: payer }, stopped) {
+export function otherPayerNotice(plan, { name, billable_owner: payer }, stopped, githubHost) {
   const now = {
     yes: 'It is stopped now: GitHub confirmed that.',
-    'not-confirmed': `The plugin asked GitHub to stop it, but GitHub did not confirm that. It may still be on and cost ${payer.login} money: look at https://github.com/codespaces.`,
+    'not-confirmed': `The plugin asked GitHub to stop it, but GitHub did not confirm that. It may still be on and cost ${payer.login} money: look at ${webUrl(githubHost, '/codespaces')}.`,
     'not-tried': `It is on and costs ${payer.login} money. The plugin did not stop it, because a stop could delete everything on it.`,
   }[stopped];
   return {

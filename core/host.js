@@ -49,6 +49,9 @@ export function webUrl(githubHost, path) {
   return `https://${githubHost}${path}`;
 }
 
+export const hostLine = (githubHost = DEFAULT_HOST) =>
+  githubHost === DEFAULT_HOST ? null : `Host: ${githubHost}.`;
+
 export function ghCommand(githubHost, args) {
   const prefix = githubHost === DEFAULT_HOST ? '' : `GH_HOST=${githubHost} `;
   return `${prefix}gh ${args}`;

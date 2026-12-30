@@ -8,6 +8,7 @@
 //   made       finished
 //   used       refused, or replaced by a new plan
 import { PluginError } from './errors.js';
+import { webUrl } from './host.js';
 import { isStopped, noteState } from './on-time.js';
 import { holdsUntil, samePromise } from './plan.js';
 import { compareWithPlan, otherPayerNotice, stopWouldDelete } from './read-back.js';
@@ -60,13 +61,13 @@ async function goOn(core, file, shown, yes) {
 
 // GitHub shows a Codespace only to the account that made it. Without it, a look would not find it, and a
 // new plan could make a second one.
-async function sameAccount({ gh }, { account, displayName }) {
+async function sameAccount({ gh, githubHost }, { account, displayName }) {
   const present = await gh.account();
   if (present === account) return;
   throw new PluginError('other-account', {
     what: `The creation of "${displayName}" was sent to GitHub for the account ${account}, but ${present} is signed in now.`,
     state: `Only ${account} can see whether it was made. The plan still holds for it, and nothing more is sent.`,
-    next: `Sign in as ${account} again with: gh auth switch -h github.com -u ${account}. Then call codespace_yes again with the same plan: that looks for it and never makes a second one.`,
+    next: `Sign in as ${account} again with: gh auth switch -h ${githubHost} -u ${account}. Then call codespace_yes again with the same plan: that looks for it and never makes a second one.`,
   });
 }
 
@@ -95,7 +96,7 @@ async function finish(core, file, plan, looks, { error, next } = {}) {
     await file.write({ ...plan, status: 'used' });
     throw new PluginError('creation-refused', { what: error.what, state: NOTHING_MADE, next });
   }
-  if (!codespace && plan.name) throw notFinished(plan.name, lookError);
+  if (!codespace && plan.name) throw notFinished(core.githubHost, plan.name, lookError);
   if (!codespace) {
     const look = lookError?.what ?? 'The Codespace that was asked for is not in the list of Codespaces.';
     throw new PluginError('creation-unknown', {
@@ -103,7 +104,7 @@ async function finish(core, file, plan, looks, { error, next } = {}) {
       state: `It is not known whether the Codespace "${plan.displayName}" exists.`,
       next:
         'Nothing is tried again by itself. Call codespace_yes again with the same plan to look once more: that never makes a second one. ' +
-        'Or ask the person to look at https://github.com/codespaces. Only when it is not there, ask for a new plan with codespace_new.',
+        `Or ask the person to look at ${webUrl(core.githubHost, '/codespaces')}. Only when it is not there, ask for a new plan with codespace_new.`,
     });
   }
 
@@ -111,11 +112,11 @@ async function finish(core, file, plan, looks, { error, next } = {}) {
     const notices = await adopt(core, plan, codespace);
     return await made(core, await file.write({ ...plan, status: 'made', name: codespace.name, notices }));
   } catch (cause) {
-    throw notFinished(codespace.name, cause);
+    throw notFinished(core.githubHost, codespace.name, cause);
   }
 }
 
-const notFinished = (name, cause) =>
+const notFinished = (githubHost, name, cause) =>
   new PluginError(
     'made-not-finished',
     {
@@ -123,7 +124,7 @@ const notFinished = (name, cause) =>
       state: 'It may be on, and then it costs money.',
       next:
         'Call codespace_yes again with the same plan: that finishes it and makes no second one. ' +
-        'You can also look at https://github.com/codespaces.',
+        `You can also look at ${webUrl(githubHost, '/codespaces')}.`,
     },
     { cause },
   );
@@ -182,7 +183,7 @@ async function adopt(core, plan, codespace) {
   if (otherPays) {
     let outcome = 'not-tried';
     if (stopped || toStop) outcome = stopped || (await stop(core, codespace)) ? 'yes' : 'not-confirmed';
-    notices.unshift(otherPayerNotice(plan, codespace, outcome));
+    notices.unshift(otherPayerNotice(plan, codespace, outcome, core.githubHost));
   }
   return notices;
 }

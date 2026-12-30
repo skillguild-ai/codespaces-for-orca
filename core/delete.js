@@ -11,6 +11,7 @@ import { checkCodespace } from './check.js';
 import { WAY_ERRORS } from './connection.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
+import { hostLine, webUrl } from './host.js';
 import { losses, lossText, nameOf, onlyThere } from './losses.js';
 import { clock } from './on-time.js';
 import { holdsUntil, planHost } from './plan.js';
@@ -41,9 +42,11 @@ export async function planDelete(core, name, options) {
       look,
       lost,
       begun: true,
-      text:
+      text: [
+        hostLine(core.githubHost),
         `The person said yes to the deletion of the Codespace ${name} at ${clock(yes.at)}, and it is not finished. ` +
-        'It needs no new question: call codespace_yes again with this plan, and it goes on.',
+          'It needs no new question: call codespace_yes again with this plan, and it goes on.',
+      ].filter(Boolean).join('\n'),
     };
   }
   if (error) {
@@ -103,7 +106,7 @@ async function draftDeletion(core, account, codespace, options) {
     ...seen,
     lost: seen.look && losses(seen.look.answer),
   };
-  return { ...plan, text: lossText(plan, reason) };
+  return { ...plan, text: [hostLine(core.githubHost), lossText(plan, reason)].filter(Boolean).join('\n') };
 }
 
 // Somebody deleted it elsewhere. Only what this computer has of it is left to clear up.
@@ -116,7 +119,7 @@ async function draftClearing(core, account, record, { confirmedOnAccount = false
       throw new PluginError('account-not-known', {
         what: `GitHub does not find the Codespace ${name}, and with which account it was made is not known. So "not found" proves nothing: it may still be there, for another account.`,
         state: 'Nothing was deleted.',
-        next: 'Look at https://github.com/codespaces with the account that made it.',
+        next: `Look at ${webUrl(core.githubHost, '/codespaces')} with the account that made it.`,
       });
     }
     await sameAccount(core, { account: made.account, codespace: { name } });
@@ -133,10 +136,11 @@ async function draftClearing(core, account, record, { confirmedOnAccount = false
     look: null,
     lost: null,
     text: [
+      hostLine(core.githubHost),
       `GitHub has the Codespace ${name}${displayName ? ` ("${short(displayName)}")` : ''} no longer. Somebody deleted it elsewhere, so nothing is deleted there any more, and it costs nothing.`,
       `This clears up what is left of it on this computer: the plugin's record of it, its entry in the SSH configuration, and its host in Orca.`,
       `Shall what is left of the Codespace ${name} be cleared up? That needs the person's yes.`,
-    ].join('\n'),
+    ].filter(Boolean).join('\n'),
   };
 }
 
@@ -259,11 +263,11 @@ async function remove(core, file, plan, order, { isFirst }) {
 
 const look = (core, plan) => codespaceOf(core, plan).then((codespace) => ({ codespace }), (error) => ({ error }));
 
-const notConfirmed = ({ codespace: { name } }, why) =>
+const notConfirmed = (plan, why) =>
   new PluginError('delete-not-confirmed', {
-    what: `The deletion of the Codespace ${name} is not confirmed: ${why}`,
+    what: `The deletion of the Codespace ${plan.codespace.name} is not confirmed: ${why}`,
     state: 'It may still be there and cost money.',
-    next: 'Call codespace_yes again with the same plan: it looks first, and then goes on. You can also look at https://github.com/codespaces.',
+    next: `Call codespace_yes again with the same plan: it looks first, and then goes on. You can also look at ${webUrl(planHost(plan), '/codespaces')}.`,
   });
 
 const gone = async (core, file, plan, order) => cleanUp(core, file, await file.write({ ...plan, status: 'gone' }), order);

@@ -4,7 +4,7 @@
 // refused; a token in a call is never repeated in the answer.
 import readline from 'node:readline';
 import { holdsTokenInside, redact } from './secrets.js';
-import { TOKEN_GIVEN_TEXT } from './tool-texts.js';
+import { tokenGiven } from './tool-texts.js';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const PARSE_ERROR = -32700;
@@ -42,15 +42,15 @@ function problemOf({ properties = {}, required = [] }, args) {
 
 // Each tool has `call(args)`, which gives { text, isError }. The promise is there when the input has ended and
 // all that was asked has its answer.
-export async function serveMcp({ input, output, server, instructions, tools }) {
+export async function serveMcp({ input, output, server, instructions, tools, tokenText = tokenGiven }) {
   const send = (message) => output.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   const fail = (id, code, message) => send({ id, error: { code, message } });
 
   async function callTool(id, { name, arguments: args = {} }) {
     const tool = tools.find((one) => one.name === name);
-    if (!tool) return fail(id, INVALID_PARAMS, holdsTokenInside([name, args]) ? `There is no such tool.\n${TOKEN_GIVEN_TEXT}` : 'There is no such tool.');
+    if (!tool) return fail(id, INVALID_PARAMS, holdsTokenInside([name, args]) ? `There is no such tool.\n${await tokenText()}` : 'There is no such tool.');
     const problem = isObject(args) ? problemOf(tool.inputSchema, args) : 'the arguments must be an object';
-    if (problem) return fail(id, INVALID_PARAMS, holdsTokenInside(args) ? `Wrong arguments: ${redact(problem)}.\n${TOKEN_GIVEN_TEXT}` : `Wrong arguments: ${problem}.`);
+    if (problem) return fail(id, INVALID_PARAMS, holdsTokenInside(args) ? `Wrong arguments: ${redact(problem)}.\n${await tokenText()}` : `Wrong arguments: ${problem}.`);
     const { text, isError = false } = await tool.call(args);
     return send({ id, result: { content: [{ type: 'text', text }], isError } });
   }

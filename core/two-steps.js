@@ -80,7 +80,7 @@ export async function sameAccount(core, { account, codespace }) {
   throw new PluginError('other-account', {
     what: `The account ${present} is signed in, but the plan for ${codespace.name} was made with ${account}.`,
     state: NOTHING_DONE,
-    next: `Sign in as ${account} again with: gh auth switch -h github.com -u ${account}`,
+    next: `Sign in as ${account} again with: gh auth switch -h ${core.githubHost} -u ${account}`,
   });
 }
 
