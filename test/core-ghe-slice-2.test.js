@@ -135,6 +135,8 @@ test('a long-lived tool starts using the new host while an in-flight plan keeps 
   const { core, publicWorld, call, switchTo, apiHosts } = await twoHosts(t, {
     publicSpaces: [stopped(NAME)], enterpriseSpaces: [stopped(ENTERPRISE_NAME)],
   });
+  // Freeze the command and tool deadlines. The fixture still polls its events in real time.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const before = await call('codespaces_look', {});
   assert.match(before.text, /hello-public/);
 
@@ -167,6 +169,8 @@ test('a new background round can handle the same ID on the new host while the ol
   });
   const oldRecord = seedRecord(recordsDir, PUBLIC, NAME);
   const newRecord = seedRecord(recordsDir, ENTERPRISE, ENTERPRISE_NAME);
+  // The paused command must wait for the fixture release, even if the new round is slow.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   publicWorld.change((state) => { state.holdCall = { number: 1, when: 'before' }; });
   const pending = core.round();
   let second;
