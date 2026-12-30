@@ -2,7 +2,7 @@
 
 ### Requirement: One GitHub host at a time
 
-The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or `<name>.ghe.com`), and every `gh` call, SSH connection script call, and GitHub link SHALL use it. Switching SHALL be refused while any plugin-made Codespace on the current host is on, starting, stopping, or its state cannot be told, or a panel action is under way. On `github.com`, behaviour SHALL stay unchanged.
+The plugin SHALL use one GitHub host at a time (`github.com` default, or `<name>.ghe.com`) for all `gh` calls, SSH scripts, and GitHub links. Switching SHALL be refused while an action runs or a plugin-made Codespace on the current host is on, starting, stopping, or its state cannot be told. When the current host cannot be reached at all, the plugin SHALL decide by its own records, and SHALL allow the switch when they all say off. On `github.com`, behaviour stays unchanged.
 
 #### Scenario: Default host
 
@@ -18,6 +18,11 @@ The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or 
 
 - **WHEN** any plugin-made Codespace on the current host is on, being started, or being stopped (or a panel action is under way) and the person tries to switch to another host
 - **THEN** the plugin SHALL refuse the switch, SHALL name those Codespaces, SHALL tell the person to stop them first in the panel (or wait for the action to finish), and SHALL keep the current host
+
+#### Scenario: Switching when the current host cannot be reached
+
+- **WHEN** the current host cannot be reached at all and the person tries to switch to another host
+- **THEN** the plugin SHALL decide by its own records: the switch SHALL be allowed when every plugin-made Codespace's record says off, and SHALL be refused when any record says on or stopping or has an order
 
 #### Scenario: Tool called for a Codespace of another host
 
