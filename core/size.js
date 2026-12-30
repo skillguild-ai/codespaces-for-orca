@@ -81,7 +81,7 @@ function planText({ githubHost, codespace, payer, running, from, to, price }) {
     hostLine(githubHost),
     `Now: ${sizeText(running)}`,
     ...(from && from.name !== running.name ? [`From the next start on: ${sizeText(from)}`] : []),
-    `New: ${short(to.label)}, ${dollars(price.perHour)} per hour while it is on. These are ${listPriceNote(githubHost)}`,
+    `New: ${short(to.label)}, ${dollars(price.perHour)} per hour while it is on. These are ${listPriceNote(githubHost !== DEFAULT_HOST)}`,
     'The new size takes effect at the next start. Going through a stop and a start ends the programs that run there; files stay.',
     from?.diskGb === to.diskGb
       ? 'GitHub does not stop the Codespace for this change by itself.'

@@ -20,8 +20,8 @@ const DIFFERENCE = 20_000;
 const MINUTE_MS = 60_000;
 const LAST_TIME = 'GitHub stops it 12 hours after its start all the same';
 
-export const estimateNote = (githubHost) =>
-  `Estimates at ${listPriceNote(githubHost)} ` +
+export const estimateNote = (githubHost = DEFAULT_HOST) =>
+  `Estimates at ${listPriceNote(githubHost !== DEFAULT_HOST)} ` +
   `Storage costs ${dollars(STORAGE_PER_GB_MONTH)} per GB and month, also while stopped. Storage is not in the estimate because GitHub does not say how much is used.`;
 
 export function tokenGiven(githubHost = DEFAULT_HOST) {

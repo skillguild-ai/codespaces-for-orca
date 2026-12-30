@@ -118,7 +118,7 @@ function planText({ githubHost, codespaceKind, bot, account, payer, repository, 
     `Price while it is on: ${dollars(price.perHour)} per hour.`,
     `Price of storage, also while it is stopped: ${dollars(price.storagePerGbMonth)} per GB and month for what is stored, ` +
       `so at most about ${dollars(price.storagePerGbMonth * diskGb)} a month when its disk of ${diskGb} GB is full.`,
-    `These are ${listPriceNote(githubHost)}`,
+    `These are ${listPriceNote(githubHost !== DEFAULT_HOST)}`,
     `GitHub is asked to stop it after ${idleMinutes} minutes without use, and to delete it ${days(retentionDays)} after a stop. These two are fixed at the creation; the settings below can be changed at any time.`,
     stopAfterMinutes === 'never'
       ? `The plugin never stops it for lack of work. A whole day on can cost about ${dollars(24 * price.perHour)}.`
