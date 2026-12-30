@@ -177,6 +177,8 @@ export function openForwards({ dir, ssh, times, clock: given }) {
 
     // Its input ends, so that the other side ends too, and no connection is left for which `ssh` would wait.
     function end() {
+      // An explicit shutdown can finish while a helper still holds stderr open.
+      stderrDone.resolve(false);
       isEnding = true;
       over();
       clock.clearTimeout(idle);
