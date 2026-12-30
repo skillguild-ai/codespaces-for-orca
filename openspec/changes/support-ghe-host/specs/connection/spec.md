@@ -2,7 +2,7 @@
 
 ### Requirement: One GitHub host at a time
 
-The plugin SHALL use one GitHub host at a time (`github.com` default, or `<name>.ghe.com`) for all `gh` calls, SSH scripts, and GitHub links. Switching SHALL be refused while an action runs or a plugin-made Codespace on the current host is on, starting, stopping, or its state cannot be told. When the current host cannot be reached at all, the plugin SHALL decide by its own records, and SHALL allow the switch when they all say off. On `github.com`, behaviour stays unchanged.
+The plugin SHALL use one GitHub host at a time (`github.com` default, or `<name>.ghe.com`) for all `gh` calls, SSH scripts, and GitHub links. Switching SHALL be refused while an action runs or a plugin-made Codespace on the current host is on, starting, stopping, or its state cannot be told. When the current host cannot be reached at all, the plugin SHALL decide by its own records, and SHALL allow the switch when they all say off. On `github.com`, behaviour SHALL stay unchanged.
 
 #### Scenario: Default host
 
