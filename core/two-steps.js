@@ -1,6 +1,7 @@
 // The second of the two steps for what costs or destroys (specs/agent-tools): a yes that names a
 // plan. The plan's lock is held for the whole call, so of two calls only one acts.
 import { PluginError } from './errors.js';
+import { planHost } from './plan.js';
 
 // Callers that start together can turn each other away at a single try, so that none gets the plan.
 // A call that is really at work holds it for longer than this.
@@ -26,6 +27,7 @@ export async function withPlan(core, { planId, yes }, kind, work) {
           next: 'Look at the list of Codespaces with codespaces_look, then ask for a new plan.',
         });
       }
+      mustUsePlanHost(core.githubHost, plan);
       if ((plan.kind ?? 'create') !== kind) {
         throw refusal('plan-for-something-else', 'This plan was made for something else.', 'Pass it to codespace_yes, which knows what each plan is for, or ask for a new one.');
       }
@@ -40,6 +42,17 @@ export async function withPlan(core, { planId, yes }, kind, work) {
       next: 'Wait for the other call, or look with codespaces_look in a few minutes.',
     });
   }
+}
+
+export function mustUsePlanHost(activeHost, plan) {
+  const githubHost = planHost(plan);
+  if (githubHost === activeHost) return;
+  throw new PluginError('other-host', {
+    what: `This plan belongs to ${githubHost}. The active GitHub host is ${activeHost}.`,
+    state: NOTHING_DONE,
+    next: 'Ask the person to switch the GitHub host in the Codespaces panel, then call codespace_yes again with the same plan.',
+    githubHost,
+  });
 }
 
 export function mustHold(core, plan) {

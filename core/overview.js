@@ -2,6 +2,7 @@
 import { short } from './foreign-text.js';
 import { isStopped, isUnclear } from './on-time.js';
 import { clicksToConnect } from './orca.js';
+import { planHost } from './plan.js';
 import { orderOf } from './power.js';
 import { PRICES_READ_ON, STORAGE_PER_GB_MONTH } from './prices.js';
 import { STAY_CONNECTED } from './staying-on.js';
@@ -146,11 +147,11 @@ const WHAT = {
   delete: ({ status, codespace }) => ['done', 'gone'].includes(status) && { what: 'deleted', name: codespace.name },
 };
 
-export async function yeses({ plans }) {
+export async function yeses({ plans, githubHost }) {
   const read = await Promise.all((await plans.keys()).map((id) => plans.read(id)));
   return read
     .flatMap(({ value: plan }) => {
-      const it = plan?.yes?.words && WHAT[plan.kind ?? 'create']?.(plan);
+      const it = plan?.yes?.words && planHost(plan) === githubHost && WHAT[plan.kind ?? 'create']?.(plan);
       return it ? [{ what: it.what, name: short(it.name), words: short(plan.yes.words), at: plan.yes.at }] : [];
     })
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
