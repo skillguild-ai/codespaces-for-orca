@@ -2,7 +2,7 @@
 
 ### Requirement: One GitHub host at a time
 
-The plugin SHALL talk to one configured GitHub host at a time: `github.com` by default, or a GitHub Enterprise Cloud with data residency host (`<name>.ghe.com`). Every `gh` call, SSH connection script call, and web link to GitHub SHALL use that host. When the configured host is `github.com`, behaviour SHALL remain unchanged.
+The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or `<name>.ghe.com`), and every `gh` call, SSH connection script call, and GitHub link SHALL use it. Switching SHALL be refused while any plugin-made Codespace on the current host is on, starting, or stopping, or a panel action is under way. On `github.com`, behaviour SHALL stay unchanged.
 
 #### Scenario: Default host
 
@@ -11,18 +11,18 @@ The plugin SHALL talk to one configured GitHub host at a time: `github.com` by d
 
 #### Scenario: Switching to a GHE.com host
 
-- **WHEN** the person switches the host in the panel to `example.ghe.com`
+- **WHEN** all plugin-made Codespaces on the current host are off and no action is under way, and the person switches the host in the panel to `example.ghe.com`
 - **THEN** subsequent `gh` calls, web links, background rounds, and open bot chats' tool calls SHALL use `example.ghe.com` without restarting Orca or reopening chats
 
-#### Scenario: Switching while an action is under way
+#### Scenario: Switching while a Codespace on the current host is on or busy
 
-- **WHEN** a start, stop, or panel action is under way on the current host and the person tries to switch to another host
-- **THEN** the plugin SHALL refuse the switch, name what is under way, and keep the current host
+- **WHEN** any plugin-made Codespace on the current host is on, being started, or being stopped (or a panel action is under way) and the person tries to switch to another host
+- **THEN** the plugin SHALL refuse the switch, SHALL name those Codespaces, SHALL tell the person to stop them first in the panel (or wait for the action to finish), and SHALL keep the current host
 
-#### Scenario: Switching while a Codespace on the current host is on
+#### Scenario: Tool called for a Codespace of another host
 
-- **WHEN** one or more plugin-made Codespaces on the current host are on and the person chooses another host
-- **THEN** the plugin SHALL warn that it stops watching and auto-stopping them while switched away, and SHALL switch only after the person confirms
+- **WHEN** a tool call names a plugin-made Codespace whose record is under another GitHub host
+- **THEN** the plugin SHALL do nothing, SHALL name that GitHub host, and SHALL say that the person switches the host in the panel
 
 #### Scenario: Switching back keeps prior SSH entries and records
 
@@ -33,7 +33,7 @@ The plugin SHALL talk to one configured GitHub host at a time: `github.com` by d
 
 ### Requirement: Signing in is the person's act
 
-When GitHub's `gh` is not signed in to the configured host or lacks the right for Codespaces on it, the plugin SHALL name the command with `-h <host>` that the person runs, and SHALL NOT run it. When a wanted host is not signed in, the panel SHALL show only the one sign-in command for the person to run. For each agent tool that needs a sign-in on a new Codespace, it SHALL open the sign-in there and tell the person where to click. After the sign-in it SHALL make that account the active one there.
+When GitHub's `gh` is not signed in to the configured host or lacks the right for Codespaces on it, the plugin SHALL name the command with `-h <host>` that the person runs, and SHALL NOT run it. When Settings opens, the panel SHALL have no text input for a host name and SHALL show one sign-in command line for the person to run. For each agent tool that needs a sign-in on a new Codespace, it SHALL open the sign-in there and tell the person where to click. After the sign-in it SHALL make that account the active one there.
 
 #### Scenario: Not signed in to the active GHE.com host
 
@@ -47,8 +47,8 @@ When GitHub's `gh` is not signed in to the configured host or lacks the right fo
 
 #### Scenario: Wanted host is not signed in
 
-- **WHEN** the person opens Settings in the panel and wants a GHE.com host that `gh` is not signed in to
-- **THEN** the panel SHALL offer no free-text host input and SHALL show only the one sign-in command for the person to run in a terminal
+- **WHEN** Settings opens in the panel
+- **THEN** it SHALL offer no text input for a host name, and SHALL show one sign-in command line: `gh auth login -h <activeHost> -s codespace` when the active host is not signed in, else `gh auth login -h <name>.ghe.com -s codespace` (a visible placeholder, never `example.ghe.com`)
 
 #### Scenario: Signed in on the Codespace
 
