@@ -3,33 +3,37 @@
 // command that connects to it (ssh, ports, logs, cp ...).
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
+import { DEFAULT_HOST } from './host.js';
 
 const CREATE_LIMIT_MS = 180_000; // gh itself waits up to 2 minutes for a creation in the background
 const LIST_LIMIT_MS = 60_000;
 const WRITE_LIMIT_MS = 45_000;
 const PORTS_LIMIT_MS = 20_000; // a stop from elsewhere takes longer, and gh would start the Codespace after it
 
-export function openGh(command) {
-  const run = (args, timeoutMs, input) => runCommand(command, args, { timeoutMs, env: environment(), input });
+export function openGh(command, githubHost = DEFAULT_HOST) {
+  const apiPrefix = ['api', '--hostname', githubHost];
+  // Words of gh 2.102.0 (pkg/cmd/codespace/create.go), when it has no terminal to ask in.
+  const approval = new RegExp(String.raw`authorize additional permissions: (https://${RegExp.escape(githubHost)}/\S+)`);
+  const run = (args, timeoutMs, input) => runCommand(command, args, { timeoutMs, env: environment(githubHost), input });
 
   // `what` is the sentence for the person when it fails.
   async function api(what, args, timeoutMs, input) {
     let stdout;
     try {
-      ({ stdout } = await run(['api', '--hostname', 'github.com', ...args], timeoutMs, input));
+      ({ stdout } = await run([...apiPrefix, ...args], timeoutMs, input));
     } catch (error) {
-      throw explain(error, what);
+      throw explain(error, what, githubHost);
     }
     return stdout;
   }
   // Sends an order once. `refused` means that nothing was done, for sure.
   async function order(what, args) {
     try {
-      await run(['api', '--hostname', 'github.com', ...args]);
+      await run([...apiPrefix, ...args]);
       return { outcome: 'taken' };
     } catch (error) {
       const refused = error.code === 'command-missing' || error.exitCode === 4 || /HTTP 4(?!08)\d\d/.test(error.stderr);
-      return { outcome: refused ? 'refused' : 'unknown', error: explain(error, what) };
+      return { outcome: refused ? 'refused' : 'unknown', error: explain(error, what, githubHost) };
     }
   }
   const json = async (what, args, timeoutMs) => parse(what, await api(what, args, timeoutMs));
@@ -38,7 +42,7 @@ export function openGh(command) {
     try {
       return (await run(['codespace', ...args], PORTS_LIMIT_MS)).stdout;
     } catch (error) {
-      throw explain(error, what);
+      throw explain(error, what, githubHost);
     }
   }
 
@@ -68,7 +72,7 @@ export function openGh(command) {
       const [head, body] = splitOnce(answer.replaceAll('\r\n', '\n'), '\n\n');
       const scopes = /^x-oauth-scopes:(.*)$/im.exec(head)?.[1].trim();
       // A fine-grained token names no scopes: GitHub then answers for itself at the next question.
-      if (scopes && !scopes.split(',').some((scope) => scope.trim() === 'codespace')) throw scopeMissing(what);
+      if (scopes && !scopes.split(',').some((scope) => scope.trim() === 'codespace')) throw scopeMissing(what, githubHost);
       return field(what, parse(what, body), 'login');
     },
 
@@ -177,7 +181,7 @@ export function openGh(command) {
         const { stdout } = await run(['codespace', 'ssh', '-c', name, '--', ...ssh, 'bash', '-s'], WRITE_LIMIT_MS, settingsScript(content));
         if (stdout.trimEnd().split('\n').at(-1) === WRITTEN) return;
       } catch (error) {
-        throw explain(error, what);
+        throw explain(error, what, githubHost);
       }
       throw badAnswer(what);
     },
@@ -250,9 +254,9 @@ export function openGh(command) {
         return { outcome: 'sent', name: NAME.test(name) ? name : null };
       } catch (error) {
         const said = error.stderr ?? '';
-        const url = APPROVAL.exec(said)?.[1];
+        const url = approval.exec(said)?.[1];
         if (url) return { outcome: 'approval', url };
-        const explained = explain(error, 'The creation of the Codespace failed.');
+        const explained = explain(error, 'The creation of the Codespace failed.', githubHost);
         if (error.code === 'command-missing' || error.exitCode === 4) return { outcome: 'not-sent', error: explained };
         if (!SURELY_NOTHING_MADE.test(said)) return { outcome: 'unknown', error: explained };
         const next = PROMPT.test(said) ? NAME_THE_DEVCONTAINER : 'Solve what it says, then ask for a new plan.';
@@ -280,8 +284,6 @@ const settingsScript = (content) => `{
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 
-// Words of gh 2.102.0 (pkg/cmd/codespace/create.go), when it has no terminal to ask in.
-const APPROVAL = /authorize additional permissions: (https:\/\/github\.com\/\S+)/;
 // Either gh ended before it asked GitHub to make anything, or GitHub answered the request itself
 // with a refusal. "error creating codespace: failed to get codespace: HTTP 404" is none of these:
 // there GitHub had begun to make one. Nor is 408, a time-out.
@@ -301,23 +303,23 @@ const NOT_FOR_GH = [
   'GITHUB_API_URL', 'GITHUB_SERVER_URL', 'VSCS_LOCATION', 'VSCS_TARGET', 'VSCS_TARGET_URL',
 ];
 
-// No questions, no colours, and github.com only.
-function environment() {
-  const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1', GH_HOST: 'github.com' };
+// No questions, no colours, and the same host for every call.
+function environment(githubHost) {
+  const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1', GH_HOST: githubHost };
   for (const name of NOT_FOR_GH) delete env[name];
   return env;
 }
 
 const NOTHING_CHANGED = 'Nothing was changed by this.';
 
-function explain(error, what) {
+function explain(error, what, githubHost) {
   if (!(error instanceof PluginError)) return error;
   const said = error.stderr?.trim().replace(/([^.])$/, '$1.');
   const make = (code, next, state = NOTHING_CHANGED) =>
     new PluginError(code, { what: said ? `${what} gh said: ${said}` : what, state, next });
 
   if (error.code === 'command-missing') {
-    return make('gh-missing', 'Install the GitHub command line tool gh (https://cli.github.com), then run: gh auth login -h github.com -s codespace');
+    return make('gh-missing', `Install the GitHub command line tool gh (https://cli.github.com), then run: gh auth login -h ${githubHost} -s codespace`);
   }
   if (error.code === 'command-timed-out') {
     return make('gh-timed-out', 'Check the network and try again.', 'GitHub gave no answer in time, so the present state is not known.');
@@ -326,20 +328,20 @@ function explain(error, what) {
     what += ' gh printed too much and was ended.';
     return make('gh-too-much-output', 'Look at the present state before you try again.', 'What it had done before that is not known.');
   }
-  if (/needs the "codespace" scope/.test(said)) return scopeMissing(what);
+  if (/needs the "codespace" scope/.test(said)) return scopeMissing(what, githubHost);
   if (error.exitCode === 4 || /HTTP 401/.test(said)) {
-    return make('signed-out', 'Sign in on this computer with: gh auth login -h github.com -s codespace');
+    return make('signed-out', `Sign in on this computer with: gh auth login -h ${githubHost} -s codespace`);
   }
   if (/HTTP 404/.test(said)) return notFound(`${what} gh said: ${said}`);
   if (/HTTP 4\d\d/.test(said)) return make('gh-failed', 'GitHub refused it: solve what it says, then try again.');
   return make('gh-failed', 'Check the network and https://www.githubstatus.com, then try again.');
 }
 
-const scopeMissing = (what) =>
+const scopeMissing = (what, githubHost) =>
   new PluginError('scope-missing', {
     what: `${what} The sign-in of gh lacks the right "codespace", which lets gh list, create, start, stop, connect to, change, and delete your Codespaces.`,
     state: NOTHING_CHANGED,
-    next: 'Run this on your computer: gh auth refresh -h github.com -s codespace',
+    next: `Run this on your computer: gh auth refresh -h ${githubHost} -s codespace`,
   });
 
 const notFound = (what) =>
