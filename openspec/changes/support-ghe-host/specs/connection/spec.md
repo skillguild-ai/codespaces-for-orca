@@ -33,7 +33,7 @@ The plugin SHALL talk to one GitHub host at a time (`github.com` by default, or 
 
 ### Requirement: Signing in is the person's act
 
-When GitHub's `gh` is not signed in to the configured host or lacks the right for Codespaces on it, the plugin SHALL name the command with `-h <host>` that the person runs, and SHALL NOT run it. When Settings opens, the panel SHALL have no text input for a host name and SHALL show one sign-in command line for the person to run. For each agent tool that needs a sign-in on a new Codespace, it SHALL open the sign-in there and tell the person where to click. After the sign-in it SHALL make that account the active one there.
+When GitHub's `gh` is not signed in to the configured host or lacks the right for Codespaces on it, the plugin SHALL name the command with `-h <host>` that the person runs, and SHALL NOT run it. When Settings opens, the panel SHALL have no text input for a host name, SHALL show one general sign-in command line, and for each listed host that is not signed in SHALL show its own sign-in or refresh command. For each agent tool that needs a sign-in on a new Codespace, it SHALL open the sign-in there and tell the person where to click. After the sign-in it SHALL make that account the active one there.
 
 #### Scenario: Not signed in to the active GHE.com host
 
@@ -48,7 +48,7 @@ When GitHub's `gh` is not signed in to the configured host or lacks the right fo
 #### Scenario: Wanted host is not signed in
 
 - **WHEN** Settings opens in the panel
-- **THEN** it SHALL offer no text input for a host name, and SHALL show one sign-in command line: `gh auth login -h <activeHost> -s codespace` when the active host is not signed in, else `gh auth login -h <name>.ghe.com -s codespace` (a visible placeholder, never `example.ghe.com`)
+- **THEN** it SHALL offer no text input for a host name, SHALL show one general sign-in command line (`gh auth login -h <activeHost> -s codespace` when the active host is not signed in, else the visible placeholder `gh auth login -h <name>.ghe.com -s codespace`, never `example.ghe.com`), and for each listed host that is not signed in SHALL show its own sign-in or refresh command
 
 #### Scenario: Signed in on the Codespace
 
