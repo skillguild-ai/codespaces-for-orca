@@ -89,6 +89,8 @@ export function openForwards({ dir, ssh, times, clock: given }) {
     let idle;
     child.stdin.on('error', () => {});
     child.stderr.setEncoding('utf8').on('data', (text) => (said = (said + text).slice(-SAID_KEPT)));
+    const stderrDone = Promise.withResolvers();
+    child.once('close', () => stderrDone.resolve(true));
 
     const server = createServer(serverTimes, (request, response) => {
       if (!letIn(request)) return void response.writeHead(403, { connection: 'close' }).end();
@@ -160,7 +162,10 @@ export function openForwards({ dir, ssh, times, clock: given }) {
         if (isEnded) return;
         isEnding = isEnded = true;
         over();
-        if (error) said = error.message;
+        if (error) {
+          said = error.message;
+          stderrDone.resolve(true);
+        }
         clock.clearTimeout(idle);
         await shut();
         await rm(socket, { force: true }).catch(() => {});
@@ -189,7 +194,15 @@ export function openForwards({ dir, ssh, times, clock: given }) {
       try {
         for (;;) {
           if (isEnded) {
-            const words = redact(said).trim().slice(-SAID_LIMIT);
+            // SSH can exit before stderr is drained. A helper holding the pipe open must not extend the deadline.
+            let limit;
+            const late = new Promise((resolve) => {
+              limit = clock.setTimeout(() => resolve(false), Math.max(0, until - clock.now()));
+            });
+            const complete = await Promise.race([stderrDone.promise, late]);
+            clock.clearTimeout(limit);
+            if (!complete) child.stderr.destroy();
+            const words = complete ? redact(said).trim().slice(-SAID_LIMIT) : '';
             why = `The connection ended.${words ? ` ssh said: ${words}` : ''}`;
             break;
           }
