@@ -26,7 +26,7 @@ export async function newConnections(core, { onlyNew = false, except = [] } = {}
   return (await Promise.all(news)).filter(Boolean);
 }
 
-async function addProject({ gh, orca, records, now }, one, { id: server, name }) {
+async function addProject({ githubHost, gh, orca, records, now }, one, { id: server, name }) {
   let path = `/workspaces/${one.repository.split('/')[1]}`;
   try {
     try {
@@ -35,7 +35,7 @@ async function addProject({ gh, orca, records, now }, one, { id: server, name })
       const codespace = await gh.codespace(one.name).catch(() => null);
       if (codespace?.id !== one.id || codespace.state !== 'Available') return null;
       // The person may have added it from another folder.
-      const found = await orca.projectPath(server, one.repository).catch(() => null);
+      const found = await orca.projectPath(server, one.repository, githubHost).catch(() => null);
       if (!found) throw error;
       path = found;
     }

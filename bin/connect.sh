@@ -14,12 +14,12 @@ id=${id%.json}
 
 unset GH_DEBUG DEBUG GH_FORCE_TTY CLICOLOR_FORCE GH_REPO GITHUB_API_URL GITHUB_SERVER_URL \
   VSCS_LOCATION VSCS_TARGET VSCS_TARGET_URL
-export GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
+export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 
 # The two ends of the connection are 3 and 4 from here on, so that nothing else can touch them.
 exec 3<&0 4>&1 </dev/null >/dev/null
 
-child= relay= word=
+child= relay= word= record_host= github_host=
 
 finish() {
   trap - EXIT
@@ -33,15 +33,25 @@ alive() { kill -0 $child 2>/dev/null || kill -0 $relay 2>/dev/null; }
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 
-# Sets `word` to the `power` of the record. The core writes a record with one key on each line, those
-# of the record itself behind two spaces (core/store.js). Each look reads all of it, in one piece
-# because line by line is slow, and sees that it is complete.
+# The core writes one key on each line, with top-level keys after two spaces (core/store.js).
+# Read all of it in one piece, so the power and the host always come from the same record.
 look() {
-  local text= power nl=$'\n'
+  local text= power nl=$'\n' host_field=$'\n  "githubHost"' field=
+  local valid_host='^[[:blank:]]*:[[:blank:]]*"(github\.com|[a-z0-9]([a-z0-9-]*[a-z0-9])?\.ghe\.com)",?$'
+  local LC_ALL=C
   word='not known, because its record is missing or damaged'
+  record_host=
   [ -r "$record" ] && IFS= read -r -d '' text <"$record"
   [[ $text == "{$nl"*"$nl}$nl" ]] || return
   [[ $text == *"$nl  \"id\": $id"[,$nl]* || $text == *"$nl  \"id\": \"$id\""[,$nl]* ]] || return
+  record_host=github.com
+  if [[ $text == *"$host_field"* ]]; then
+    record_host=
+    field=${text#*"$host_field"}
+    if [[ $field != *"$host_field"* && ${field%%"$nl"*} =~ $valid_host ]]; then
+      record_host=${BASH_REMATCH[1]}
+    fi
+  fi
   for power in on off stopping; do
     [[ $text == *"$nl  \"power\": \"$power\""[,$nl]* ]] && word=$power && return
   done
@@ -59,6 +69,8 @@ may_connect() {
   local file= sum= now=
   look
   [ "$word" = on ] || refuse "The Codespace $name is $word. Not connecting."
+  [ -n "$record_host" ] || refuse "The Codespace $name has an invalid GitHub host in its record. Not connecting."
+  [ -z "$github_host" ] || [ "$record_host" = "$github_host" ] || refuse "The GitHub host of the Codespace $name changed. Not connecting."
   { IFS= read -r file && read -r sum; } 2>/dev/null <"${record%.json}.checked"
   if [ -n "$sum" ]; then
     now=$(cksum 2>/dev/null <"$file") || refuse "The program cksum could not read $file. So nobody can tell whether it is as the plugin checked it for the Codespace $name. Not connecting."
@@ -67,6 +79,8 @@ may_connect() {
   refuse "The SSH configuration or the record of the Codespace $name changed, and the plugin has not found the way there good since. Switch the plugin on, or wait a minute while it is on. When something is wrong, its panel says what. Not connecting."
 }
 may_connect
+github_host=$record_host
+export GH_HOST="$github_host"
 
 # Optional test-only limits and clock; ssh never sets them.
 limit_seconds=30
@@ -108,7 +122,7 @@ read_clock
 if ((now < limit_seconds)); then
   exec 6< <(
     exec 3<&- 4>&- 5<&- 2>/dev/null
-    "$gh" api --hostname github.com "user/codespaces/$name" --jq .state &
+    "$gh" api --hostname "$github_host" "user/codespaces/$name" --jq .state &
     api_pid=$!
     echo "process $api_pid"
     if [ -n "${CODESPACES_FOR_ORCA_CONNECT_API_PIPE:-}" ]; then
@@ -158,6 +172,7 @@ while kill -0 $child 2>/dev/null; do
     echo "The Codespace $name is $word. The connection ends." >&2
     exit 1
   fi
+  [ "$record_host" = "$github_host" ] || refuse "The GitHub host of the Codespace $name changed. The connection ends."
   if ! kill -0 $relay 2>/dev/null; then
     pause
     break

@@ -14,8 +14,10 @@ import { lookAtCopy, openCopies, showCopy, writeCopy } from './copy.js';
 import { createCodespace } from './create.js';
 import { deleteCodespace, planDelete } from './delete.js';
 import { desktopPassword, openDesktop, showPassword } from './desktop.js';
+import { PluginError } from './errors.js';
 import { openForwards } from './forward.js';
 import { openGh } from './gh.js';
+import { DEFAULT_HOST, openHost } from './host.js';
 import { openNews, openUnreadable } from './news.js';
 import { newConnections } from './notice.js';
 import { isStopped, noteState, onTime, sizesOf } from './on-time.js';
@@ -26,7 +28,7 @@ import { draftPlan } from './plan.js';
 import { checkPorts, closePorts } from './ports.js';
 import { goOn, keepUp, startCodespace, stopCodespace } from './power.js';
 import { priceOf } from './prices.js';
-import { openRecords } from './records.js';
+import { openRecords, recordHosts, recordsDirectory } from './records.js';
 import { openRounds } from './rounds.js';
 import { openSettings } from './settings.js';
 import { openSignIn, signIns, tryAgent } from './sign-ins.js';
@@ -48,20 +50,70 @@ export function createCore({
   forwardTimes,
   forwardClock,
 } = {}) {
-  const gh = openGh(command);
   const orca = openOrca(orcaCommand);
-  const records = openRecords(recordsDir, now, lockClock);
   const plans = openStore(join(recordsDir, 'plans'), (plan, id) => plan?.id === id && typeof plan.status === 'string');
   const copies = openCopies(recordsDir);
+  const connectionTo = (host) => [ssh, host, 'bash', '-ls'];
+  const hostSetting = openHost(recordsDir);
+  const scopes = new Map();
+  let desktopEnded;
+
+  function forHost(githubHost) {
+    if (!scopes.has(githubHost)) {
+      const scope = openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, lockClock, forwardTimes, forwardClock, plans, copies, connectionTo }, githubHost);
+      scope.forwards.onEnd((event) => desktopEnded?.(event));
+      scopes.set(githubHost, scope);
+    }
+    return scopes.get(githubHost);
+  }
+
+  const shared = {
+    now,
+    connectionTo,
+    caller: openCaller(orca),
+    bots: () => orca.bots(),
+    showPanel: () => orca.openPanel('codespaces-for-orca', 'codespaces'),
+    onDesktopEnd: (listener) => (desktopEnded = listener),
+    async closeDesktops() {
+      await Promise.all([...scopes.values()].map(({ forwards }) => forwards.close()));
+    },
+    keepLauncher: (options) => keepLauncher(recordsDir, options),
+    // Every host shares the installed copy of the script.
+    renewConnectionScript: () => forHost(DEFAULT_HOST).connection.renew(),
+  };
+
+  // The tool server and the watch loop can make several calls as one operation.
+  async function withHost(work) {
+    const githubHost = await hostSetting.read();
+    const { actions, connection, settings } = forHost(githubHost);
+    return work({ ...shared, ...actions, connection, settings, githubHost });
+  }
+
+  const { actions, connection, settings } = forHost(DEFAULT_HOST);
+  const bind = (methods, select) => Object.fromEntries(
+    Object.keys(methods).map((method) => [method, (...args) => withHost((scope) => select(scope)[method](...args))]),
+  );
+  return {
+    ...shared,
+    ...bind(actions, (scope) => scope),
+    connection: bind(connection, (scope) => scope.connection),
+    settings: bind(settings, (scope) => scope.settings),
+    withHost,
+  };
+}
+
+function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, lockClock, forwardTimes, forwardClock, plans, copies, connectionTo }, githubHost) {
+  const dir = recordsDirectory(recordsDir, githubHost);
+  const gh = openGh(command, githubHost);
+  const records = openRecords(recordsDir, now, lockClock, githubHost);
   const { forPlan, ...settings } = openSettings({ recordsDir, gh, records, now });
   const draft = async (wish) => draftPlan({ gh, orca }, wish, await forPlan(wish?.settings), now());
-  const connection = openConnection({ dir: recordsDir, gh: command, sshConfig });
+  const connection = openConnection({ dir: recordsDir, gh: command, sshConfig, githubHost });
   // Only for its locks: see core/power.js.
-  const orders = openStore(join(recordsDir, 'orders'), () => false);
-  const connectionTo = (host) => [ssh, host, 'bash', '-ls'];
-  const unreadable = openUnreadable(recordsDir);
-  const forwards = openForwards({ dir: recordsDir, ssh, times: forwardTimes, clock: forwardClock });
-  const core = { recordsDir, gh, orca, records, unreadable, plans, copies, orders, connection, connectionTo, forwards, now, wait, draft, show, entry, list };
+  const orders = openStore(join(dir, 'orders'), () => false);
+  const unreadable = openUnreadable(dir);
+  const forwards = openForwards({ dir, ssh, times: forwardTimes, clock: forwardClock });
+  const core = { recordsDir, githubHost, gh, orca, records, unreadable, plans, copies, orders, connection, connectionTo, forwards, now, wait, draft, show, entry, list };
   core.closePorts = (name) => closePorts(core, name);
   core.checkWay = checkWay;
 
@@ -155,7 +207,21 @@ export function createCore({
     return connection.add({ ...options, id, name, host });
   }
 
-  return {
+  async function refuseInactive(name) {
+    for (const host of await recordHosts(recordsDir)) {
+      if (host === githubHost || !(await openRecords(recordsDir, now, lockClock, host).named(name))) continue;
+      // If both hosts have a record with that name, the active host is the one the person selected.
+      if (await records.named(name)) return;
+      throw new PluginError('other-host', {
+        what: `The Codespace ${name} belongs to ${host}.`,
+        state: 'This call did nothing.',
+        next: 'Ask the person to switch the GitHub host in the Codespaces panel, then try again.',
+        githubHost: host,
+      });
+    }
+  }
+
+  const actions = {
     plan: async (wish) => show(await draft(wish)),
     create: (order) => createCodespace(core, order),
     planSize: async (name, wish) => show(await draftSize(core, name, wish)),
@@ -172,14 +238,12 @@ export function createCore({
 
     // The same with the whole record, for the tools: whose it is, and more to tell. Never show the words of a yes.
     async facts(name) {
+      await refuseInactive(name);
       const codespace = await gh.codespace(name);
       return { entry: await entry(codespace, await plansWithCreation()), ...(await records.read(codespace.id)) };
     },
     recordOf: (id) => records.read(id),
     recordNamed: (name) => records.named(name),
-    now,
-    caller: openCaller(orca),
-    bots: () => orca.bots(),
 
     // What a plan or a shown copy is for. One that is not there or damaged counts as a creation, which refuses it.
     async planKind(id) {
@@ -190,7 +254,6 @@ export function createCore({
     },
 
     connect,
-    connectionTo,
 
     stop: (name, options) => stopCodespace(core, name, options),
     start: (name) => startCodespace(core, name),
@@ -199,20 +262,14 @@ export function createCore({
     nameBot: (name, wish) => nameBot(core, name, wish),
     tellNews: openNews(core),
 
-    settings: {
-      ...settings,
-      async change(name, change) {
-        const answer = await settings.change(name, change);
-        const notice = await keepUp(core, answer.id);
-        return notice ? { ...answer, notices: [...answer.notices, notice] } : answer;
-      },
-    },
-    connection,
     newConnections: (options) => newConnections(core, options),
     closePorts: core.closePorts,
     checkPorts: (options) => checkPorts(core, options),
     check: (name, options) => checkCodespace(core, name, options),
-    waysToAccess: (repository, options) => waysToAccess(core, repository, options),
+    async waysToAccess(repository, options) {
+      if (options?.name !== undefined) await refuseInactive(options.name);
+      return waysToAccess(core, repository, options);
+    },
     checkAccess: (name, repository, options) => checkAccess(core, name, repository, options),
     signIns: (name, options) => signIns(core, name, options),
     openSignIn: (name, options) => openSignIn(core, name, options),
@@ -231,22 +288,33 @@ export function createCore({
       return startCodespace(core, name);
     },
     openDesktop: (name, options) => openDesktop(core, name, options),
-    onDesktopEnd: (listener) => forwards.onEnd(listener),
-    closeDesktops: () => forwards.close(),
     desktopPassword: (name, options) => desktopPassword(core, name, options),
     showPassword: (name) => showPassword(core, name),
-    showPanel: () => orca.openPanel('codespaces-for-orca', 'codespaces'),
     countOn: () => countOn(core),
     botTools: (id) => botTools(core, id),
     giveTools: (id) => giveTools(core, id),
     takeTools: (id) => takeTools(core, id),
-    keepLauncher: (options) => keepLauncher(recordsDir, options),
-    // A copy of bin/connect.sh from an older version, renewed under the lock of the connection. It never fails.
-    renewConnectionScript: () => connection.renew(),
 
     lookAtCopy: (place) => lookAtCopy(gh, place),
     showCopy: (wish) => showCopy(core, wish),
     writeCopy: (order) => writeCopy(core, order),
+  };
+  return {
+    actions,
+    connection,
+    forwards,
+    settings: {
+      ...settings,
+      async of(name) {
+        await refuseInactive(name);
+        return settings.of(name);
+      },
+      async change(name, change) {
+        const answer = await settings.change(name, change);
+        const notice = await keepUp(core, answer.id);
+        return notice ? { ...answer, notices: [...answer.notices, notice] } : answer;
+      },
+    },
   };
 }
 

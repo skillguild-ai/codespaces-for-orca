@@ -3,12 +3,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { access, chmod, constants, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
+import { DEFAULT_HOST } from './host.js';
 import { editFile, writeWhole } from './person-file.js';
-import { checked } from './records.js';
+import { checked, recordHosts, recordsDirectory } from './records.js';
 import { explainSettings, readSettings } from './ssh-settings.js';
 import { takeLock } from './store.js';
 
@@ -17,9 +18,10 @@ const LOCK_WAIT_MS = 30_000;
 // What `check` says when the way is not good, or when nobody can tell.
 export const WAY_ERRORS = ['settings-differ', 'ssh-config-bad', 'ssh-config-failed', 'block-unclear', 'sum-failed'];
 
-export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'config') }) {
+export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'config'), githubHost = DEFAULT_HOST }) {
   const key = join(dir, 'ssh-key');
   const script = join(dir, 'connect.sh');
+  const recordDir = recordsDirectory(dir, githubHost);
   // ssh takes the home folder from the system and not from HOME, and with -F it leaves out the
   // configuration of the computer. So the file is named only when it is not the usual one.
   const which = sshConfig === join(userInfo().homedir, '.ssh', 'config') ? [] : ['-F', sshConfig];
@@ -27,7 +29,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
   // The entry of the host. ssh takes the first value that it finds, and this stands at the top of the
   // file. What it cannot take back (forwarded ports, variables) is refused in ssh-settings.js.
   function entryOf({ id, name, host }, ghPath) {
-    const command = ['/bin/bash', script, join(dir, `${id}.json`), name, ghPath, key];
+    const command = ['/bin/bash', script, join(recordDir, `${id}.json`), name, ghPath, key];
     if (command.some((word) => /["\r\n]|\$\{/.test(word))) throw badPath(dir, ghPath);
     return [
       `Host ${host}`,
@@ -62,14 +64,15 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(name)) throw badName(`The name of the Codespace, "${name}",`);
     if (typeof host !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(host)) throw badName(`The name for Orca, "${host}",`);
     const ghPath = await fullPath(gh);
-    const block = makeBlock({ id, name, host }, entryOf({ id, name, host }, ghPath));
+    const blockId = blockKey(githubHost, id);
+    const block = makeBlock({ id: blockId, name, host }, entryOf({ id, name, host }, ghPath));
     return locked(async () => {
       await makeKey();
       await copyScript();
       await editOwn((text) => {
-        const found = findBlock(text, id, sshConfig);
+        const found = findBlock(text, blockId, sshConfig);
         if (!found) return `${endLike(text, block)}${text ?? endLike(text, MADE_HERE)}`;
-        if (found.edited) agree(found, entryOf(found, ghPath), agreedTo, sshConfig);
+        if (found.edited) agree(found, entryOf({ ...found, id }, ghPath), agreedTo, sshConfig);
         else if (withLf(found.text) === block) return text;
         return found.before + endLike(text, block) + found.after;
       });
@@ -81,7 +84,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
       } finally {
         // Without the block nothing can connect.
         if (!found || differences.length > 0) {
-          await editOwn((text) => without(text, findBlock(text, id, sshConfig)));
+          await editOwn((text) => without(text, findBlock(text, blockId, sshConfig)));
         }
       }
       throw settingsDiffer(host, asWithout(found, differences), 'The plugin took its own entry out again, so that nothing connects this way.');
@@ -99,56 +102,66 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
 
   // Nothing new may connect until a check is good again.
   async function shut(given) {
-    await unmark(checked(given));
+    await unmark(markFile(githubHost, checked(given)));
     await renewScript();
   }
 
   // The same as whatHolds, and leaves the mark by which bin/connect.sh goes: the file that was checked, and its sum.
   // Without a mark, or with another sum, the script lets nothing new through. When it cannot be told what holds, the
   // mark stays: it still says what was good.
-  const markFile = (id) => join(dir, `${id}.checked`);
+  const markFile = (host, id) => join(recordsDirectory(dir, host), `${id}.checked`);
   const sums = async (files) => (await runCommand('cksum', files).catch(() => null))?.stdout;
   const sum = async () => (await sums([sshConfig]))?.match(/^\d+ \d+/)?.[0];
-  const unmark = (id) => rm(markFile(id), { force: true });
+  const unmark = (file) => rm(file, { force: true });
   // As a whole, because bin/connect.sh can read it at any moment. Not by writeWhole, which needs the lock.
-  async function mark(id, now) {
-    const fresh = `${markFile(id)}.${randomBytes(6).toString('hex')}.tmp`;
+  async function mark(file, now) {
+    const fresh = `${file}.${randomBytes(6).toString('hex')}.tmp`;
     try {
+      await mkdir(dirname(file), { recursive: true, mode: 0o700 });
       await writeFile(fresh, markWith(now), { mode: 0o600 });
-      await rename(fresh, markFile(id));
+      await rename(fresh, file);
     } finally {
       await rm(fresh, { force: true });
     }
   }
   const markWith = (now) => `${resolve(sshConfig)}\n${now}\n`;
-  const hasMark = async (id, now) => (await readFile(markFile(id), 'utf8').catch(() => null)) === markWith(now);
+  const hasMark = async (file, now) => (await readFile(file, 'utf8').catch(() => null)) === markWith(now);
   const lasts = new Map();
-  async function look(id, { onlyIfChanged = false } = {}) {
-    const last = lasts.get(id);
-    if (onlyIfChanged && last && (await sums(last.seen.files)) === last.all && (await hasMark(id, last.now)) === last.isGood) return last.seen;
+  async function look(id, { onlyIfChanged = false } = {}, host = githubHost) {
+    const blockId = blockKey(host, id);
+    const file = markFile(host, id);
+    const last = lasts.get(blockId);
+    if (onlyIfChanged && last && (await sums(last.seen.files)) === last.all && (await hasMark(file, last.now)) === last.isGood) return last.seen;
     const now = await sum();
     const begun = Date.now();
-    const seen = await whatHolds(id);
+    const seen = await whatHolds(blockId);
     const isGood = seen.differences.length === 0;
-    if (!isGood) await unmark(id);
+    if (!isGood) await unmark(file);
     else if (!now) throw noSum(sshConfig);
     const [after, all] = await Promise.all([sum(), sums(seen.files)]);
     // With a change meanwhile nobody knows which content ssh read. The next look tells.
-    if (isGood && after === now && !(await hasMark(id, now))) await mark(id, now);
+    if (isGood && after === now && !(await hasMark(file, now))) await mark(file, now);
     const isOld = (file) => stat(file).then(({ ctimeMs }) => ctimeMs < begun, () => false);
     const isSettled = all && after === now && (await Promise.all(seen.files.map(isOld))).every(Boolean);
-    if (isSettled) lasts.set(id, { seen, now, all, isGood });
-    else lasts.delete(id);
+    if (isSettled) lasts.set(blockId, { seen, now, all, isGood });
+    else lasts.delete(blockId);
     return seen;
   }
 
   // Changes the file for one Codespace, and looks again at the others that were good until then.
   async function editOwn(change) {
     const before = await sum();
-    const ids = (await readdir(dir)).map((name) => /^(\d+)\.checked$/.exec(name)?.[1]).filter(Boolean);
-    const good = (await Promise.all(ids.map(async (id) => (await hasMark(id, before)) && id))).filter(Boolean);
+    const good = await Promise.all((await recordHosts(dir)).map(async (host) => {
+      const files = await readdir(recordsDirectory(dir, host)).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return [];
+      });
+      const ids = files.map((name) => /^(\d+)\.checked$/.exec(name)?.[1]).filter(Boolean);
+      const marked = await Promise.all(ids.map(async (id) => (await hasMark(markFile(host, id), before)) && { id, host }));
+      return marked.filter(Boolean);
+    }));
     const left = await editFile(sshConfig, change);
-    if ((await sum()) !== before) await Promise.all(good.map((id) => look(id).catch(() => {})));
+    if ((await sum()) !== before) await Promise.all(good.flat().map(({ id, host }) => look(id, {}, host).catch(() => {})));
     return left;
   }
 
@@ -185,21 +198,22 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
 
   // Orca's name for the Codespace, or null when it has no block.
   async function host(id) {
-    return findBlock(await editFile(sshConfig, (text) => text), checked(id), sshConfig)?.host ?? null;
+    return findBlock(await editFile(sshConfig, (text) => text), blockKey(githubHost, checked(id)), sshConfig)?.host ?? null;
   }
 
   async function remove(given, { agreedTo } = {}) {
     const id = checked(given);
+    const blockId = blockKey(githubHost, id);
     return locked(async () => {
       let removed = false;
       const left = await editOwn(async (text) => {
-        const found = findBlock(text, id, sshConfig);
+        const found = findBlock(text, blockId, sshConfig);
         removed = found !== null;
         // Without gh on this computer a block can still go.
-        if (found?.edited) agree(found, entryOf(found, await fullPath(gh).catch(() => gh)), agreedTo, sshConfig);
+        if (found?.edited) agree(found, entryOf({ ...found, id }, await fullPath(gh).catch(() => gh)), agreedTo, sshConfig);
         return without(text, found);
       });
-      await unmark(id);
+      await unmark(markFile(githubHost, id));
       if (!hasBlocks(left)) await Promise.all([key, `${key}.pub`, script].map((file) => rm(file, { force: true })));
       return { removed };
     });
@@ -276,6 +290,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
 
 const BEGIN = '# >>> codespaces-for-orca';
 const END = '# <<< codespaces-for-orca';
+const blockKey = (host, id) => host === DEFAULT_HOST ? id : `${host}/${id}`;
 // Below the first block of a file that the plugin made, so that the last removal deletes the file.
 const MADE_HERE = '# The plugin codespaces-for-orca made this file.\n';
 
@@ -294,13 +309,14 @@ const markOf = (text) => createHash('sha256').update(withLf(text), 'latin1').dig
 const bytes = (text) => Buffer.from(text, 'utf8').toString('latin1');
 const withLf = (text) => text.replaceAll('\r\n', '\n');
 const endLike = (text, added) => (/^[^\n]*\r\n/.test(text ?? '') ? added.replaceAll('\n', '\r\n') : added);
-const isMark = (line) => /^# (?:>>>|<<<) codespaces-for-orca [1-9][0-9]*(?:\s|$)/.test(line);
+const isMark = (line) => /^# (?:>>>|<<<) codespaces-for-orca (?:[a-z0-9-]+\.ghe\.com\/)?[1-9][0-9]*(?:\s|$)/.test(line);
 const hasBlocks = (text) => (text ?? '').split('\n').some(isMark);
 
 function findBlock(text, id, file) {
   const lines = (text ?? '').match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const at = (marker) => lines.flatMap((line, index) => (marker.test(line) ? [index] : []));
-  const [begins, ends] = [at(new RegExp(`^${BEGIN} ${id}(?:\\s|$)`)), at(new RegExp(`^${END} ${id}\\s*$`))];
+  const escaped = id.replaceAll('.', '\\.');
+  const [begins, ends] = [at(new RegExp(`^${BEGIN} ${escaped}(?:\\s|$)`)), at(new RegExp(`^${END} ${escaped}\\s*$`))];
   if (begins.length === 0 && ends.length === 0) return null;
   const [begin, end] = [begins[0], ends[0]];
   const facts = /^(\S+) (\S+) ([0-9a-f]{16})$/.exec(lines[begin]?.trimEnd().slice(`${BEGIN} ${id} `.length));

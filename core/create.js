@@ -174,6 +174,7 @@ async function adopt(core, plan, codespace) {
     power: 'on',
     ...noteState(seen, codespace, core.now()),
     ...current,
+    githubHost: core.githubHost,
     ...(power && { power }),
   }));
 
