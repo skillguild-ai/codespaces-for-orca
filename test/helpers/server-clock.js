@@ -116,6 +116,8 @@ const isIdle = () =>
   openChildren.size === 0 &&
   !process.getActiveResourcesInfo().some((what) => /Req|ProcessWrap|WriteWrap|Immediate/.test(what));
 
+const LOOK_OBSERVER = Symbol.for('codespaces-for-orca.server-clock.onLook');
+
 let idle = 0;
 const looking = realInterval(() => {
   lookId = executionAsyncId();
@@ -127,13 +129,30 @@ const looking = realInterval(() => {
     else timer.close();
     timer.work();
   }
-  idle = due.length === 0 && !happened && isIdle() ? idle + 1 : 0;
+  const wasHappened = happened;
+  const wasIdle = isIdle();
+  idle = due.length === 0 && !wasHappened && wasIdle ? idle + 1 : 0;
   happened = false;
   // What does not keep the server alive, or comes again and again, is nothing that somebody waits for.
   const waits = [...pending].filter((timer) => timer.isRef && !timer.again).map((timer) => timer.at - at);
-  if (idle < IDLE_LOOKS || waits.length === 0 || !files.marked('time flies')) return;
-  idle = 0;
-  files.advance(Math.max(0, Math.min(...waits)));
+  const jumped = idle >= IDLE_LOOKS && waits.length > 0 && files.marked('time flies');
+  if (jumped) {
+    idle = 0;
+    files.advance(Math.max(0, Math.min(...waits)));
+  }
+  const observe = globalThis[LOOK_OBSERVER];
+  if (observe) {
+    observe({
+      due: due.length,
+      happened: wasHappened,
+      onFiles: onFiles.size,
+      isIdle: wasIdle,
+      hasProcessWrap: process.getActiveResourcesInfo().includes('ProcessWrap'),
+      idle,
+      jumped,
+      at,
+    });
+  }
 }, LOOK_MS);
 // While the test lets the time fly only up to an answer (the file "time flies until an answer"), the next thing that the
 // server writes ends the flight before it is written: the clock then stands where it was when that answer went out.
