@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,6 +26,66 @@ const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ash', 'ksh', 'csh', '
 const SHELL_CMD_RE = /^(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:sh|bash|dash|zsh|ash|ksh|csh|tcsh)(?:\s|$)/;
 
 const shQuote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
+
+// Track per-test temporary roots and writer fds so SIGTERM/SIGINT leaves nothing behind.
+const activeRoots = new Set();
+const activeFds = new Set();
+
+function closeFdQuietly(fd) {
+  try {
+    fs.closeSync(fd);
+  } catch {} // already closed (EBADF)
+}
+
+function removeOwnedRoot(root) {
+  try {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  } catch {} // best-effort synchronous cleanup
+}
+
+function installInterruptCleanup() {
+  // Ensure waiting.js registers its SIGTERM/SIGINT handler first so all child/group kills
+  // in atStop run BEFORE we close pipe writers and remove owned temporary roots.
+  onStop(() => {})();
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    const cleanup = () => {
+      for (const fd of [...activeFds]) {
+        activeFds.delete(fd);
+        closeFdQuietly(fd);
+      }
+      for (const root of [...activeRoots]) {
+        activeRoots.delete(root);
+        removeOwnedRoot(root);
+      }
+      process.removeListener(signal, cleanup);
+      process.kill(process.pid, signal);
+    };
+    process.on(signal, cleanup);
+  }
+}
+
+installInterruptCleanup();
+
+/**
+ * Creates a short-named owned temporary root and directs process.env.TMPDIR into it for the
+ * lifetime of the test so folders created by helpers live inside one root removed on normal
+ * teardown (atEnd, LIFO so last) and on SIGTERM/SIGINT.
+ */
+function makeOwnedRoot(t) {
+  const base = fs.realpathSync(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(base, 'g-'));
+  activeRoots.add(root);
+  const hadTmpdir = Object.prototype.hasOwnProperty.call(process.env, 'TMPDIR');
+  const prevTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = root;
+  atEnd(t, () => {
+    if (hadTmpdir) process.env.TMPDIR = prevTmpdir;
+    else delete process.env.TMPDIR;
+    activeRoots.delete(root);
+    removeOwnedRoot(root);
+  });
+  return root;
+}
 
 function isThere(pid) {
   try {
@@ -71,13 +132,19 @@ async function ownPipe(t, folder, name) {
   const both = fs.openSync(pipe, 'r+');
   const fd = fs.openSync(pipe, fs.constants.O_WRONLY);
   fs.closeSync(both);
+  activeFds.add(fd);
   let open = true;
   const close = () => {
     if (!open) return;
     open = false;
-    fs.closeSync(fd);
+    activeFds.delete(fd);
+    closeFdQuietly(fd);
   };
-  atEnd(t, close);
+  const disarm = onStop(close);
+  atEnd(t, () => {
+    disarm();
+    close();
+  });
   return { pipe, fd, close };
 }
 
@@ -195,6 +262,7 @@ function waitForJson(file, exitState, what) {
 
 // AC1: start() with shell: null and direct: true must not invoke a shell as its gate process.
 test('AC1: start() with shell: null and direct: true does not invoke a shell as its gate process', async (t) => {
+  makeOwnedRoot(t);
   const marks = await temporaryFolder(t);
   const hold = await ownPipe(t, await temporaryFolder(t), 'guard-hold');
   const target = path.join(marks, 'pass.test.js');
@@ -238,6 +306,7 @@ test('marks ran', () => {
 
 // AC1: start() with shell: null and direct: false must not invoke a shell as its gate process.
 test('AC1: start() with shell: null and direct: false does not invoke a shell as its gate process', async (t) => {
+  makeOwnedRoot(t);
   const marks = await temporaryFolder(t);
   const hold = await ownPipe(t, await temporaryFolder(t), 'guard-hold');
   const target = path.join(marks, 'pass.test.js');
@@ -282,6 +351,7 @@ test('marks ran', () => {
 // AC2: start() with shell: null handles paths and arguments with spaces and shell metacharacters verbatim,
 // preserving guard-arming order, PID/PGID identity, and cleanup when the run ends.
 test('AC2: start() with shell: null preserves metacharacter paths and args verbatim with guard order, PID/PGID, and cleanup', async (t) => {
+  makeOwnedRoot(t);
   const folder = await temporaryFolder(t);
   const marks = await temporaryFolder(t);
   const hold = await ownPipe(t, await temporaryFolder(t), 'run-hold');
@@ -305,6 +375,8 @@ test(${JSON.stringify(testName)}, () => {
   const marks = ${JSON.stringify(marks)};
   const guardFile = path.join(marks, 'guard-' + process.ppid + '.json');
   const guardArmed = fs.existsSync(guardFile);
+  // Open the reader before publishing readiness; the parent already holds the writer.
+  const fd = fs.openSync(${JSON.stringify(hold.pipe)}, fs.constants.O_RDONLY);
   const out = ${JSON.stringify(testOut)};
   fs.writeFileSync(out + '.part', JSON.stringify({
     parentPid: process.ppid,
@@ -313,7 +385,6 @@ test(${JSON.stringify(testName)}, () => {
     sentinel: process.env.FIXTURE_SENTINEL,
   }));
   fs.renameSync(out + '.part', out);
-  const fd = fs.openSync(${JSON.stringify(hold.pipe)}, fs.constants.O_RDONLY);
   fs.readSync(fd, Buffer.alloc(1));
   fs.closeSync(fd);
 });
@@ -331,8 +402,7 @@ test(${JSON.stringify(testName)}, () => {
   });
   endsAnyway(t, started.run.pid);
 
-  await until(() => fs.existsSync(testOut), 'start() metacharacter test file to run and mark');
-  const seen = JSON.parse(fs.readFileSync(testOut, 'utf8'));
+  const { 'test-ran': seen } = await started.marked('test-ran');
   const pgid = Number(await psField('pgid', started.run.pid));
 
   assert.equal(seen.filePath, weirdFile, 'test file path with metacharacters arrived verbatim');
@@ -351,6 +421,7 @@ test(${JSON.stringify(testName)}, () => {
 
 // AC3: startOwned() handles an executable path containing spaces and shell metacharacters with args = [].
 test('AC3: startOwned() executes a metacharacter command path with args = [] without shell interpretation', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const markerName = 'shell-ran-empty-args';
   const marker = place.at(markerName);
@@ -380,6 +451,7 @@ test('AC3: startOwned() executes a metacharacter command path with args = [] wit
 
 // AC3: startOwned() handles executable path and multiple arguments containing spaces and shell metacharacters verbatim.
 test('AC3: startOwned() preserves executable path and multiple metacharacter arguments verbatim', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const markerCmdName = 'shell-ran-cmd';
   const markerArgName = 'shell-ran-arg';
@@ -421,6 +493,7 @@ test('AC3: startOwned() preserves executable path and multiple metacharacter arg
 
 // AC4: startOwned() resolves a bare command name via options.env.PATH containing spaces and metacharacters.
 test('AC4: startOwned() resolves a bare command via options.env.PATH containing spaces and metacharacters', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const markerName = 'shell-ran-path';
   const marker = place.at(markerName);
@@ -455,6 +528,7 @@ test('AC4: startOwned() resolves a bare command via options.env.PATH containing 
 
 // AC4: startOwned() preserves target PID and PGID equality with child.pid.
 test('AC4: startOwned() preserves target PID and PGID equality with child.pid', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const recorder = place.at('recorder.js');
   const outFile = place.at('recorded.json');
@@ -480,6 +554,7 @@ test('AC4: startOwned() preserves target PID and PGID equality with child.pid', 
 // AC4: startOwned() closes fd 3 so the gate pipe is not leaked to the exec'd target.
 // Use /bin/sh directly because Node's own runtime opens an internal FIFO on fd 3.
 test('AC4: startOwned() closes fd 3 before execing the target', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const checkFd = place.at('check-fd3.sh');
   const outFile = place.at('fd3.txt');
@@ -508,6 +583,7 @@ printf 'fd1=%s\\nfd3=%s\\n' "$fd1" "$fd3" > ${shQuote(outFile)}
 
 // AC4: startOwned() exits with code 127 when a bare target command does not exist.
 test('AC4: startOwned() exits with code 127 when a bare target command does not exist', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const { child, done } = place.startOwned('definitely-no-such-command-issue-78', [], {
     env: place.env,
@@ -520,6 +596,7 @@ test('AC4: startOwned() exits with code 127 when a bare target command does not 
 
 // AC4: startOwned() exits with code 127 when an absolute target path does not exist.
 test('AC4: startOwned() exits with code 127 when an absolute target path does not exist', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const { child, done } = place.startOwned(place.at('does-not-exist-command'), [], {
     env: place.env,
@@ -532,6 +609,7 @@ test('AC4: startOwned() exits with code 127 when an absolute target path does no
 
 // AC4: startOwned() forwards exit codes 0 and 42 verbatim.
 test('AC4: startOwned() forwards exit codes 0 and 42 verbatim', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const recorder = place.at('recorder.js');
   writeRecorderScript(recorder);
@@ -550,6 +628,7 @@ test('AC4: startOwned() forwards exit codes 0 and 42 verbatim', async (t) => {
 
 // AC4: startOwned() done() terminates the whole process group with no lingering processes.
 test('AC4: startOwned() done() terminates the process group including grandchild processes', async (t) => {
+  makeOwnedRoot(t);
   const place = await makeTemplatePlace(t);
   const readyFile = place.at('group-ready.json');
   const script = place.at('spawns-grandchild.js');
