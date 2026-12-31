@@ -35,18 +35,20 @@ const TARGETS = [
 // `ssh-forward-stand-in.js` process. It controls real Unix socket bind/listen ordering at the
 // Node/OS boundary, synchronously records the stand-in's real `'listening'` event on disk before
 // any stand-in listen callback runs, observes real `ECONNREFUSED` socket errors and the test's
-// listen/retry-count wait transitions, and tracks exact child-created temporary directories without
-// nesting an extra TMPDIR layer above the socket path.
+// listen/retry-count wait transitions, and hands the single parent-reserved short records directory
+// to `makeForwardPlace`'s `f-` `fs.promises.mkdtemp` request while leaving all other temporary
+// directory calls under the child's scratch-contained TMPDIR.
 const LISTEN_ORDER_HOOK = `
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const port = Number(process.env.FORWARD_LISTEN_ORDER_PORT);
 const listenedFile = process.env.FORWARD_LISTEN_ORDER_LISTENED_FILE || '';
-const childDirsFile = process.env.FORWARD_LISTEN_ORDER_DIRS_FILE || '';
+const reservedRecordsDir = process.env.FORWARD_LISTEN_ORDER_RECORDS_DIR || '';
 const notesDir = process.env.CODESPACES_FOR_ORCA_NOTES || '';
 
 if (Number.isInteger(port) && port > 0) {
@@ -61,8 +63,6 @@ if (Number.isInteger(port) && port > 0) {
 
   const origExistsSync = fs.existsSync;
   const origWriteFileSync = fs.writeFileSync;
-  const origAppendFileSync = fs.appendFileSync;
-  const origMkdtempSync = fs.mkdtempSync;
   const origConnect = net.Socket.prototype.connect;
   const origCreateConnection = net.connect;
 
@@ -76,43 +76,6 @@ if (Number.isInteger(port) && port > 0) {
     if (!coordinator.destroyed) {
       coordinator.write(\`\${JSON.stringify(msg)}\\n\`);
     }
-  };
-
-  const recordChildDir = (dir) => {
-    const raw = pathOf(dir);
-    if (!raw) return;
-    if (childDirsFile) {
-      try {
-        origAppendFileSync.call(fs, childDirsFile, \`\${raw}\\n\`, 'utf8');
-      } catch {}
-    }
-    sendToCoordinator({ type: 'child-dir', dir: raw });
-  };
-
-  // Record every child-created temporary directory synchronously in the same turn as creation so
-  // outer cleanup removes only exact directories owned by this run without adding a wrapper TMPDIR.
-  fs.mkdtempSync = function (prefix, options) {
-    const dir = origMkdtempSync.call(this, prefix, options);
-    recordChildDir(dir);
-    return dir;
-  };
-  fs.mkdtemp = function (prefix, options, callback) {
-    const cb = typeof options === 'function' ? options : callback;
-    const opts = typeof options === 'function' ? undefined : options;
-    let dir;
-    try {
-      dir = origMkdtempSync.call(this, prefix, opts);
-      recordChildDir(dir);
-    } catch (err) {
-      process.nextTick(cb, err);
-      return;
-    }
-    process.nextTick(cb, null, dir);
-  };
-  fs.promises.mkdtemp = async function (prefix, options) {
-    const dir = origMkdtempSync.call(fs, prefix, options);
-    recordChildDir(dir);
-    return dir;
   };
 
   if (scriptName === 'ssh-forward-stand-in.js') {
@@ -229,10 +192,25 @@ if (Number.isInteger(port) && port > 0) {
       return server;
     };
   } else {
-    // Test worker observer: reports real ECONNREFUSED socket errors, the start of the listen wait
-    // and retry-counting wait (via waiting.js notes), whether the stand-in had already emitted its
-    // real 'listening' event when retry counting began, and negative fs.existsSync polls while
-    // waiting for listening.
+    // Test worker observer: hands the single parent-reserved short records directory to
+    // makeForwardPlace's 'f-' fs.promises.mkdtemp call, reports real ECONNREFUSED socket errors,
+    // the start of the listen wait and retry-counting wait (via waiting.js notes), whether the
+    // stand-in had already emitted its real 'listening' event when retry counting began, and
+    // negative fs.existsSync polls while waiting for listening.
+    if (reservedRecordsDir) {
+      const origPromisesMkdtemp = fs.promises.mkdtemp;
+      const expectedRecordsPrefix = path.join(fs.realpathSync(os.tmpdir()), 'f-');
+      let reservedRecordsDirUsed = false;
+      fs.promises.mkdtemp = async function (prefix, options) {
+        if (!reservedRecordsDirUsed && pathOf(prefix) === expectedRecordsPrefix) {
+          reservedRecordsDirUsed = true;
+          delete process.env.FORWARD_LISTEN_ORDER_RECORDS_DIR;
+          return reservedRecordsDir;
+        }
+        return origPromisesMkdtemp.call(this, prefix, options);
+      };
+    }
+
     const observedSockets = new WeakSet();
     const notesPrefix = notesDir ? (notesDir.endsWith(path.sep) ? notesDir : \`\${notesDir}\${path.sep}\`) : '';
     let listeningWaitStarted = false;
@@ -322,7 +300,6 @@ async function startCoordinator(t) {
     retryCountStarted: false,
     listenedWhenCountingStarted: null,
     refusalsAfterRetryCountStart: 0,
-    childDirs: new Set(),
     events: [],
   };
 
@@ -363,11 +340,6 @@ async function startCoordinator(t) {
         try {
           msg = JSON.parse(raw);
         } catch {
-          continue;
-        }
-
-        if (msg.type === 'child-dir') {
-          if (typeof msg.dir === 'string' && msg.dir) state.childDirs.add(msg.dir);
           continue;
         }
 
@@ -481,8 +453,6 @@ async function startCoordinator(t) {
 
 async function assertPassesWhenSocketPathRefusesBeforeListen(t, target) {
   const folders = [];
-  let childDirsFile = null;
-  let recordedChildDirs = new Set();
   let childPid = null;
   let groupEnded = false;
   let closeCoordinatorSync = () => {};
@@ -496,22 +466,6 @@ async function assertPassesWhenSocketPathRefusesBeforeListen(t, target) {
   };
 
   const cleanupOwnedDirsSync = () => {
-    const owned = new Set();
-    if (childDirsFile) {
-      try {
-        const raw = fs.readFileSync(childDirsFile, 'utf8');
-        for (const line of raw.split('\n')) {
-          const dir = line.trim();
-          if (dir) owned.add(dir);
-        }
-      } catch {} // not created yet or already removed
-    }
-    for (const dir of recordedChildDirs) owned.add(dir);
-    for (const dir of owned) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 });
-      } catch {}
-    }
     for (const folder of [...folders].reverse()) {
       try {
         fs.rmSync(folder, { recursive: true, force: true, maxRetries: 20 });
@@ -520,38 +474,54 @@ async function assertPassesWhenSocketPathRefusesBeforeListen(t, target) {
   };
 
   // Register stop cleanup BEFORE creating any directory so SIGTERM/SIGINT during setup or run
-  // synchronously kills the detached child process group, closes the coordinator, and removes
-  // every directory owned by this test.
-  const disarmStop = onStop(() => {
+  // (or an EPIPE abort if the outer `node --test` runner exits on a signal first) synchronously
+  // kills the detached child process group, closes the coordinator, and removes only the exact
+  // directories created and owned by this parent process.
+  const stopCleanup = () => {
     endChildGroup();
     closeCoordinatorSync();
     cleanupOwnedDirsSync();
+  };
+  const onUncaughtMonitor = (err) => {
+    if (err?.code === 'EPIPE') stopCleanup();
+  };
+  process.on('uncaughtExceptionMonitor', onUncaughtMonitor);
+  const disarmStop = onStop(stopCleanup);
+  atEnd(t, () => {
+    disarmStop();
+    process.removeListener('uncaughtExceptionMonitor', onUncaughtMonitor);
   });
-  atEnd(t, disarmStop);
   atEnd(t, cleanupOwnedDirsSync);
 
-  // Create and register the wrapper scratch folder in the same synchronous turn before any await.
-  const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'codespaces-for-orca-'));
+  // Create and register both parent-owned directories synchronously before any await:
+  // - reservedRecordsDir at the exact os.tmpdir() depth used by makeForwardPlace (preserving the
+  //   103-character Unix socket path limit without adding a nesting layer),
+  // - scratch for wrapper files and the child's TMPDIR so all other child temp data stays inside it.
+  const realTmp = fs.realpathSync(os.tmpdir());
+  const reservedRecordsDir = fs.mkdtempSync(path.join(realTmp, 'f-'));
+  folders.push(reservedRecordsDir);
+  const scratch = fs.mkdtempSync(path.join(realTmp, 'codespaces-for-orca-'));
   folders.push(scratch);
 
+  const childTmp = path.join(scratch, 'tmp');
+  fs.mkdirSync(childTmp);
   const notesDir = path.join(scratch, 'notes');
   fs.mkdirSync(notesDir);
   const listenedFile = path.join(scratch, 'standin-listened');
-  childDirsFile = path.join(scratch, 'child-dirs.log');
 
   const coordinator = await startCoordinator(t);
   closeCoordinatorSync = coordinator.closeSync;
-  recordedChildDirs = coordinator.state.childDirs;
 
   const hookFile = path.join(scratch, 'listen-order-hook.mjs');
   fs.writeFileSync(hookFile, LISTEN_ORDER_HOOK, 'utf8');
 
   const env = {
     ...process.env,
+    TMPDIR: childTmp,
     CODESPACES_FOR_ORCA_NOTES: notesDir,
     FORWARD_LISTEN_ORDER_PORT: String(coordinator.port),
     FORWARD_LISTEN_ORDER_LISTENED_FILE: listenedFile,
-    FORWARD_LISTEN_ORDER_DIRS_FILE: childDirsFile,
+    FORWARD_LISTEN_ORDER_RECORDS_DIR: reservedRecordsDir,
     NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(hookFile).href}`].filter(Boolean).join(' '),
     NO_COLOR: '1',
   };
@@ -564,6 +534,10 @@ async function assertPassesWhenSocketPathRefusesBeforeListen(t, target) {
     `--test-name-pattern=^${escapeRegex(target.name)}$`,
     TARGET_FILE,
   ];
+  // Yield one check-phase turn before spawning so any SIGTERM/SIGINT queued during synchronous
+  // setup is dispatched by libuv before launching a detached child process group.
+  await new Promise((resolve) => setImmediate(resolve));
+
   const child = spawn(process.execPath, args, {
     cwd: REPO,
     env,
