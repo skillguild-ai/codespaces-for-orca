@@ -10,8 +10,8 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
-import { note } from './waiting.js';
-import { isAlive, temporaryFolder, until } from './world.js';
+import { groupEnds, note, onStop } from './waiting.js';
+import { atEnd, isAlive, temporaryFolder, until } from './world.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 export const SCRIPT = here('../../bin/connect.sh');
@@ -95,6 +95,20 @@ export function asSshUsesIt(value, says = null, host = HOST) {
 
 // ---- processes ----
 
+function processInspectionError(error) {
+  if (error?.processInspectionUnavailable) return error;
+  const code = error?.code;
+  const denied = code === 'EPERM' || code === 'EACCES';
+  const detail = denied ? `permission denied (${code})` : code ? `failed (${code})` : 'failed';
+  const wrapped = new Error(
+    `Process inspection prerequisite unavailable: ps ${detail}: ${error?.message ?? String(error)}. Connection tests require permission to inspect processes with ps.`,
+    { cause: error },
+  );
+  wrapped.processInspectionUnavailable = true;
+  if (code !== undefined) wrapped.code = code;
+  return wrapped;
+}
+
 async function allProcesses() {
   const text = await new Promise((resolve, reject) =>
     execFile('ps', ['-axwwo', 'pid=,ppid=,stat=,command='], { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) =>
@@ -107,9 +121,17 @@ async function allProcesses() {
     .map(([, pid, parent, , command]) => ({ pid: Number(pid), parent: Number(parent), command }));
 }
 
+async function inspectProcesses(listProcesses) {
+  try {
+    return await listProcesses();
+  } catch (error) {
+    throw processInspectionError(error);
+  }
+}
+
 /** Processes that are still there: of this family, or with the temporary folder in their command. */
-async function leftOf(root, family = new Map(), self = null) {
-  return (await allProcesses()).filter(
+async function leftOf(root, family = new Map(), self = null, listProcesses = allProcesses) {
+  return (await inspectProcesses(listProcesses)).filter(
     ({ pid, command }) => command.includes(root) || family.get(pid) === command || (pid === self && command.includes('connect.sh')),
   );
 }
@@ -137,29 +159,50 @@ function makeGhProber(small, callsFrom = 0) {
   };
 }
 
-async function assertNothingLeft(root, family = new Map(), small = null, callsFrom = 0) {
+async function assertNothingLeft(root, family = new Map(), small = null, callsFrom = 0, listProcesses = allProcesses) {
   const probeAndCheck = makeGhProber(small, callsFrom);
   await until(async () => {
     probeAndCheck();
-    return (await leftOf(root, family)).length === 0;
+    return (await leftOf(root, family, null, listProcesses)).length === 0;
   }, 'the end of all processes');
   probeAndCheck();
 }
 
-// One look at the processes for all runs of this file together, a few times each second.
-const watched = new Set();
-let watching = false;
-async function watchFamilies() {
-  if (watching) return;
-  watching = true;
+// One look at the processes for all runs sharing a process-inspection source, a few times each second.
+// Custom `listProcesses` sources get their own watcher so injected failures never affect sibling tests.
+const watchers = new Map();
+function watcherFor(listProcesses) {
+  let state = watchers.get(listProcesses);
+  if (!state) {
+    state = { watched: new Set(), watching: false };
+    watchers.set(listProcesses, state);
+  }
+  return state;
+}
+
+async function watchFamilies(listProcesses) {
+  const state = watcherFor(listProcesses);
+  if (state.watching) return;
+  state.watching = true;
   try {
-    while (watched.size > 0) {
-      const all = await allProcesses();
-      for (const run of watched) run.noteFamily(all);
-      await pause(200);
+    while (state.watched.size > 0) {
+      let all;
+      try {
+        all = await inspectProcesses(listProcesses);
+      } catch (error) {
+        const failed = [...state.watched];
+        state.watched.clear();
+        for (const run of failed) run.failWatch(error);
+        return;
+      }
+      for (const run of state.watched) run.noteFamily(all);
+      if (state.watched.size > 0) await pause(200);
     }
   } finally {
-    watching = false;
+    state.watching = false;
+    if (state.watched.size === 0 && listProcesses !== allProcesses) {
+      watchers.delete(listProcesses);
+    }
   }
 }
 
@@ -190,13 +233,22 @@ function killNow(pid) {
 }
 
 /** One temporary place. `odd` puts the records and `gh` into a folder with this name. */
-export async function makePlace(t, { odd = '' } = {}) {
-  const cleanups = [];
-  // Before the folder goes: hooks run in the order in which they were made.
-  t.after(async () => {
-    for (const cleanup of cleanups.reverse()) await cleanup();
-  });
+export async function makePlace(t, { odd = '', listProcesses = allProcesses } = {}) {
   const root = await temporaryFolder(t);
+  const cleanups = [];
+  // Registered after temporaryFolder(t): atEnd runs last-in-first-out, so these run before `root`
+  // is removed and every later cleanup, sibling place, and folder still runs if one throws.
+  atEnd(t, async () => {
+    let firstError = null;
+    for (const cleanup of cleanups.reverse()) {
+      try {
+        await cleanup();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError) throw firstError;
+  });
   const recordsDir = path.join(root, odd, 'records');
   const sshConfig = path.join(root, 'home', '.ssh', 'config');
   fs.mkdirSync(path.dirname(sshConfig), { recursive: true, mode: 0o700 });
@@ -323,9 +375,14 @@ export async function makePlace(t, { odd = '' } = {}) {
         },
       );
       let closed = false;
+      let proxyInspectionReported = false;
       cleanups.push(async () => {
         if (!closed) killNow(-child.pid);
-        for (const { pid } of await leftOf(root)) killNow(pid);
+        try {
+          for (const { pid } of await leftOf(root, new Map(), null, listProcesses)) killNow(pid);
+        } catch (error) {
+          if (!proxyInspectionReported) throw error;
+        }
       });
       const out = [];
       let errors = '';
@@ -342,7 +399,12 @@ export async function makePlace(t, { odd = '' } = {}) {
       await until(() => closed, 'the command to end');
       const all = Buffer.concat(out);
       assert.ok(all.length >= bytes.length, `the command gave ${all.length} of ${bytes.length} bytes, and said: ${errors}`);
-      await assertNothingLeft(root, new Map(), small, callsFrom);
+      try {
+        await assertNothingLeft(root, new Map(), small, callsFrom, listProcesses);
+      } catch (error) {
+        if (error?.processInspectionUnavailable) proxyInspectionReported = true;
+        throw error;
+      }
       return all;
     },
 
@@ -405,11 +467,35 @@ export async function makePlace(t, { odd = '' } = {}) {
         cwd: folder,
         env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: temporary, ...seamEnv, ...env },
         stdio: ['pipe', 'ignore', 'ignore'],
+        detached: true,
+      });
+      const childClosed = new Promise((resolve) => child.once('close', resolve));
+      const disarmStop = onStop(() => {
+        if (child.pid) killNow(-child.pid);
       });
       child.stdin.on('error', () => {}); // the script may be gone
       const pidOf = async (name) =>
         Number(await until(() => fs.existsSync(at(name)) && fs.readFileSync(at(name), 'utf8').trim(), `the start of the ${name}`));
-      const [pid, reader, writer] = await Promise.all(['script', 'reader', 'writer'].map(pidOf));
+      let pid;
+      let reader;
+      let writer;
+      try {
+        [pid, reader, writer] = await Promise.all(['script', 'reader', 'writer'].map(pidOf));
+      } catch (error) {
+        if (child.pid) killNow(-child.pid);
+        child.stdin.destroy();
+        for (const fd of [tickFd, apiPipeFd]) {
+          if (fd !== null) {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
+        }
+        await childClosed;
+        if (child.pid) await groupEnds(child.pid, 'the end of the launcher process group');
+        disarmStop();
+        throw error;
+      }
       let exited = null;
       const isOver = () => {
         const over = leave ? !isAlive(pid) : fs.existsSync(at('code'));
@@ -427,6 +513,20 @@ export async function makePlace(t, { odd = '' } = {}) {
       const length = () => fs.statSync(at('out')).size;
       const said = () => `it said: ${run.errors.trim() || 'nothing'}`;
       let ticksSent = 0;
+      let watchError = null;
+      let runInspectionReported = false;
+      const lookWaiters = new Set();
+      const settleWaiters = () => {
+        for (const waiter of [...lookWaiters]) {
+          if (watchError) {
+            lookWaiters.delete(waiter);
+            waiter.reject(watchError);
+          } else if (run.looks >= waiter.enough) {
+            lookWaiters.delete(waiter);
+            waiter.resolve();
+          }
+        }
+      };
       const probeAndCheckGh = makeGhProber(small, callsFrom);
       const readTrace = () => (traceFile && fs.existsSync(traceFile) ? fs.readFileSync(traceFile, 'utf8').split('\n').filter(Boolean) : []);
       const run = {
@@ -507,11 +607,30 @@ export async function makePlace(t, { odd = '' } = {}) {
               }
             }
           }
+          settleWaiters();
+        },
+        failWatch(error) {
+          watchError ??= error;
+          settleWaiters();
         },
         /** Waits for so many more looks at the processes of the script. */
         async lookedAt(times) {
+          if (watchError) {
+            runInspectionReported = true;
+            throw watchError;
+          }
           const enough = run.looks + times;
-          await until(() => run.looks >= enough, 'more looks at the processes');
+          const done = note('more looks at the processes');
+          try {
+            await new Promise((resolve, reject) => {
+              lookWaiters.add({ enough, resolve, reject });
+            });
+          } catch (error) {
+            runInspectionReported = true;
+            throw error;
+          } finally {
+            done();
+          }
         },
 
         /** The script ended, and what it said is all there. */
@@ -568,14 +687,31 @@ export async function makePlace(t, { odd = '' } = {}) {
         },
         /** No process that came from the script is alive or holds its output, and no temporary file is there. */
         async leavesNothing() {
-          await assertNothingLeft(root, run.family, small, callsFrom);
+          try {
+            await assertNothingLeft(root, run.family, small, callsFrom, listProcesses);
+          } catch (error) {
+            if (error?.processInspectionUnavailable) runInspectionReported = true;
+            throw error;
+          }
           assert.ok(isReadToTheEnd(), 'the end of its output, which something still holds open');
           assert.deepEqual(fs.readdirSync(temporary), [], 'no temporary file is left');
         },
       };
       cleanups.push(async () => {
-        watched.delete(run);
-        for (const left of await leftOf(root, run.family, pid)) killNow(left.pid);
+        const state = watcherFor(listProcesses);
+        state.watched.delete(run);
+        let cleanupError = null;
+        try {
+          for (const left of await leftOf(root, run.family, pid, listProcesses)) killNow(left.pid);
+        } catch (error) {
+          cleanupError = error;
+        }
+        // Terminate the whole launcher process group (script, pipe cats, and any hanging descendants)
+        // even when process inspection failed and run.family is empty.
+        if (child.pid) killNow(-child.pid);
+        if (cleanupError) {
+          for (const familyPid of run.family.keys()) killNow(familyPid);
+        }
         child.kill('SIGKILL');
         child.stdin.destroy(); // so that the two `cat` end
         for (const fd of [tickFd, apiPipeFd]) {
@@ -585,13 +721,21 @@ export async function makePlace(t, { odd = '' } = {}) {
             } catch {}
           }
         }
+        await childClosed;
+        if (child.pid) await groupEnds(child.pid, 'the end of the launcher process group');
+        disarmStop();
+        if (state.watched.size === 0 && !state.watching && listProcesses !== allProcesses) {
+          watchers.delete(listProcesses);
+        }
+        const unreported = cleanupError ?? watchError;
+        if (unreported && !runInspectionReported) throw unreported;
       });
       if (leave) {
         const starter = await pidOf('starter');
         await until(() => !isAlive(starter), 'the process that started the script to end');
       }
-      watched.add(run);
-      watchFamilies();
+      watcherFor(listProcesses).watched.add(run);
+      watchFamilies(listProcesses);
       return run;
     },
   };
