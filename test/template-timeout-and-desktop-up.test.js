@@ -7,17 +7,21 @@
 // `template/keeper.sh`, and `core/check.sh`.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { makePlace, reasons } from './helpers/check-place.js';
 import { makeDesktopPlace, SERVER, THREE } from './helpers/desktop-place.js';
-import { agents, makeCodespace, makeTemplatePlace, STATE, waitFor } from './helpers/template-place.js';
-import { atEnd, isAlive } from './helpers/world.js';
+import { askMember, endsAlone, isGroupThere, isThere, startRun } from './helpers/stopped-run.js';
+import { agents, guardsOf, makeCodespace, makeTemplatePlace, STATE, waitFor } from './helpers/template-place.js';
+import { endsWithTheRun } from './helpers/waiting.js';
+import { atEnd, isAlive, until } from './helpers/world.js';
+import { mark } from './fixtures/run/mark.js';
+import { endsWithItsOwner } from './fixtures/stop/owner.js';
 
 const test = it;
+const HOLD_LOCK_SUBRUN = process.env.ISSUE54_HOLD_LOCK_SUBRUN === '1';
 
 /** Finds the first executable (or entry) named `name` along a PATH string, or null. */
 function findOnPath(pathEnv, name) {
@@ -92,29 +96,58 @@ function assertSystemPathHonored(place, noTimeoutDir) {
   }
 }
 
-/** Holds `lockFile` with another `flock` process until the returned async function releases it. */
+/** Holds `lockFile` with an owned `flock` process group until the returned async function releases it. */
 async function holdLock(t, place, lockFile) {
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-  const child = spawn('flock', [lockFile, process.execPath, '-e', 'process.stdout.write("held\\n"); setInterval(() => {}, 60_000)'], {
-    env: place.env,
-    detached: true,
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
+  const probeFile = `${lockFile}.holder-alive`;
+  const { child, done } = place.startOwned(
+    'flock',
+    [
+      lockFile,
+      process.execPath,
+      '-e',
+      'const fs = require("node:fs"); process.on("SIGUSR2", () => fs.writeFileSync(process.argv[1], `${process.pid}\\n`)); process.stdout.write(`held ${process.pid}\\n`); setInterval(() => {}, 60_000);',
+      probeFile,
+    ],
+    {
+      env: place.env,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    },
+  );
   const closed = once(child, 'close');
   let released = false;
   const release = async () => {
     if (released) return;
     released = true;
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-    } catch {} // already gone
+    done();
     await closed;
   };
   atEnd(t, release);
-  const [said] = await once(child.stdout, 'data');
-  assert.equal(String(said), 'held\n');
+  const line = await new Promise((resolve, reject) => {
+    let buffered = '';
+    const cleanup = () => {
+      child.stdout.off('data', onData);
+      child.off('close', onClose);
+    };
+    const onData = (chunk) => {
+      buffered += String(chunk);
+      const newline = buffered.indexOf('\n');
+      if (newline !== -1) {
+        cleanup();
+        resolve(buffered.slice(0, newline));
+      }
+    };
+    const onClose = (code, signal) => {
+      cleanup();
+      reject(new Error(`flock lock holder exited before holding lock (code=${code}, signal=${signal}): ${buffered}`));
+    };
+    child.stdout.on('data', onData);
+    child.once('close', onClose);
+  });
+  const match = /^held (\d+)$/.exec(line);
+  assert.ok(match, `unexpected lock holder stdout: ${JSON.stringify(line)}`);
   child.stdout.resume();
-  return release;
+  return Object.assign(release, { groupPid: child.pid, childPid: Number(match[1]), probeFile });
 }
 
 /**
@@ -155,6 +188,23 @@ async function expectUpToReject(upPromise, isStalled, what, unblockIfStalled) {
   return outcome.error;
 }
 
+if (HOLD_LOCK_SUBRUN) {
+  endsWithItsOwner();
+  test('sub-run: holdLock holds desktop.lock until SIGTERM', async (t) => {
+    const place = await makeDesktopPlace(t);
+    const lockFile = path.join(place.state, 'desktop.lock');
+    const release = await holdLock(t, place, lockFile);
+    assert.equal(await place.lockIsFree(), false, 'desktop.lock must be held before marking ready');
+    mark('ready', {
+      root: place.root,
+      lockFile,
+      groupPid: release.groupPid,
+      childPid: release.childPid,
+      probeFile: release.probeFile,
+    });
+    return new Promise(() => setInterval(() => {}, 2 ** 30));
+  });
+} else {
 describe('issue #54 (1): template test places without system timeout', { concurrency: 3 }, () => {
   // Requirement 1a: desktop startup under makeDesktopPlace with systemPath lacking timeout.
   test('makeDesktopPlace with systemPath lacking timeout honors systemPath and brings up the desktop', async (t) => {
@@ -337,16 +387,16 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     started.ended.then(() => {
       exited = true;
     });
-    const upPromise = place.up();
+    let pollsAfterExit = 0;
+    const upPromise = place.up([], {
+      onPoll() {
+        if (exited) pollsAfterExit += 1;
+      },
+    });
 
-    let emptyPolls = 0;
     const error = await expectUpToReject(
       upPromise,
-      async () => {
-        if (!exited) return false;
-        if ((await place.desktops()).length === 0) emptyPolls += 1;
-        return emptyPolls >= 5;
-      },
+      () => pollsAfterExit >= 2,
       'desktop.sh exited 0 with lock held',
       async () => {
         await releaseLock();
@@ -376,16 +426,16 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     started.ended.then(() => {
       exited = true;
     });
-    const upPromise = place.up();
+    let pollsAfterExit = 0;
+    const upPromise = place.up([], {
+      onPoll() {
+        if (exited) pollsAfterExit += 1;
+      },
+    });
 
-    let emptyPolls = 0;
     const error = await expectUpToReject(
       upPromise,
-      async () => {
-        if (!exited) return false;
-        if ((await place.desktops()).length === 0) emptyPolls += 1;
-        return emptyPolls >= 5;
-      },
+      () => pollsAfterExit >= 2,
       'desktop.sh exited with code 42',
       async () => {
         fs.writeFileSync(script, original, { mode: 0o755 });
@@ -466,4 +516,278 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     for (const name of THREE) assert.equal(typeof up[name], 'number', `${name} is running`);
     await waitFor(() => !place.notes().desktop, 'the desktop failure note to clear after recovery');
   });
+
+  // Requirement (Round 2, Blocker 1a): place.up() stays pending while keeper.sh sleeps 60 and Xtigervnc is gated,
+  // then resolves with all three programs and the same first Xtigervnc PID once released.
+  test('place.up() stays pending while keeper.sh sleeps 60 and Xtigervnc is gated, then resolves with the same server once released', async (t) => {
+    const place = await makeDesktopPlace(t);
+    place.choose();
+    place.minuteIs(0.05);
+    place.does('server', place.waitsFor('go'));
+    atEnd(t, () => place.letGo('go'));
+
+    await place.start();
+    await waitFor(() => place.starts(SERVER).length === 1, 'first Xtigervnc launch to start and reach gate');
+    const firstServerPid = place.starts(SERVER)[0].pid;
+    const sleepsAtUp = place.sleeps();
+
+    let polls = 0;
+    let settled = false;
+    let outcome;
+    const upPromise = place.up([], {
+      onPoll() {
+        polls += 1;
+      },
+    });
+    upPromise.then(
+      (value) => {
+        settled = true;
+        outcome = { status: 'resolved', value };
+      },
+      (error) => {
+        settled = true;
+        outcome = { status: 'rejected', error };
+      },
+    );
+
+    await waitFor(() => settled || place.sleeps() >= sleepsAtUp + 3, 'keeper.sh to record 3 sleep 60 rounds while Xtigervnc is gated');
+    if (!settled) {
+      const pollsAfterSleeps = polls;
+      await waitFor(() => settled || polls >= pollsAfterSleeps + 2, 'place.up() to complete a poll pass after keeper.sh sleep 60 rounds');
+    }
+
+    const settledWhileGated = settled;
+    const pollsWhileGated = polls;
+    place.letGo('go');
+
+    if (settledWhileGated) {
+      assert.fail(
+        `place.up() must remain pending while keeper.sh sleeps 60 and Xtigervnc is gated, but ${outcome.status}: ${
+          outcome.status === 'rejected' ? outcome.error.message : JSON.stringify(outcome.value)
+        }`,
+      );
+    }
+
+    const up = await upPromise;
+    assert.ok(pollsWhileGated >= 1, `expected place.up() to invoke onPoll while gated, got ${pollsWhileGated}`);
+    assert.deepEqual(Object.keys(up).sort(), [...THREE].sort());
+    assert.equal(up[SERVER], firstServerPid, 'place.up() must resolve with the same first Xtigervnc PID');
+    assert.equal(place.starts(SERVER).length, 1, 'Xtigervnc must only have started once');
+    const counts = await place.running();
+    for (const name of THREE) {
+      assert.equal(counts[name].length, 1, `exactly one ${name} running`);
+      assert.equal(counts[name][0], up[name], `${name} pid matches place.up()`);
+    }
+  });
+
+  // Requirement (Round 2, Blocker 1b): after 1 failed Xtigervnc launch, place.up() stays pending while the 2nd launch
+  // is live and gated, then resolves with that 2nd Xtigervnc PID once released.
+  test('place.up() stays pending after 1 failed Xtigervnc launch while the 2nd launch is gated, then resolves with the 2nd server once released', async (t) => {
+    const place = await makeDesktopPlace(t);
+    place.minuteIs(0.05);
+    const firstFailed = place.mark('first-server-failed');
+    place.does(
+      'server',
+      `if [ ! -e ${firstFailed} ]; then : > ${firstFailed}; echo "transient first start failure" >&2; exit 1; fi\n${place.waitsFor('go-second')}`,
+    );
+    atEnd(t, () => place.letGo('go-second'));
+    place.desktop();
+
+    let polls = 0;
+    let settled = false;
+    let outcome;
+    const upPromise = place.up([], {
+      onPoll() {
+        polls += 1;
+      },
+    });
+    upPromise.then(
+      (value) => {
+        settled = true;
+        outcome = { status: 'resolved', value };
+      },
+      (error) => {
+        settled = true;
+        outcome = { status: 'rejected', error };
+      },
+    );
+
+    let secondServerPid = null;
+    await waitFor(async () => {
+      if (settled) return true;
+      const serverStarts = place.starts(SERVER);
+      if (serverStarts.length < 2) return false;
+      const candidate = serverStarts[1].pid;
+      const runningServers = (await place.running())[SERVER];
+      if (!runningServers.includes(candidate)) return false;
+      secondServerPid = candidate;
+      return true;
+    }, 'second Xtigervnc launch to be live and gated');
+
+    if (!settled) {
+      const pollsAfterSecondStart = polls;
+      await waitFor(() => settled || polls >= pollsAfterSecondStart + 2, 'place.up() to complete a poll pass after the second Xtigervnc launch began');
+    }
+
+    const settledWhileGated = settled;
+    const pollsWhileGated = polls;
+    place.letGo('go-second');
+
+    if (settledWhileGated) {
+      assert.fail(
+        `place.up() must remain pending while the 2nd Xtigervnc launch is live and gated, but ${outcome.status}: ${
+          outcome.status === 'rejected' ? outcome.error.message : JSON.stringify(outcome.value)
+        }`,
+      );
+    }
+
+    const up = await upPromise;
+    assert.ok(pollsWhileGated >= 1, `expected place.up() to invoke onPoll while the 2nd Xtigervnc launch was gated, got ${pollsWhileGated}`);
+    assert.deepEqual(Object.keys(up).sort(), [...THREE].sort());
+    assert.equal(up[SERVER], secondServerPid, 'place.up() must resolve with the second Xtigervnc PID');
+    assert.equal(place.starts(SERVER).length, 2, 'no third Xtigervnc launch should have occurred');
+    const counts = await place.running();
+    for (const name of THREE) {
+      assert.equal(counts[name].length, 1, `exactly one ${name} running`);
+      assert.equal(counts[name][0], up[name], `${name} pid matches place.up()`);
+    }
+  });
+
+  // Requirement (Round 2, Blocker 1c): persistent failure before starting Xtigervnc (broken tigervncpasswd) still
+  // rejects promptly (bounded by observable tigervncpasswd starts, zero timers) with informative diagnostics.
+  test('place.up() rejects promptly with diagnostics when desktop.sh repeatedly fails before starting Xtigervnc', async (t) => {
+    const place = await makeDesktopPlace(t);
+    place.minuteIs(0.05);
+    const passwdBin = place.at('bin', 'tigervncpasswd');
+    const originalPasswd = fs.readFileSync(passwdBin, 'utf8');
+    const passwdStarts = place.mark('passwd-starts');
+    place.program(passwdBin, `echo "$$" >> ${passwdStarts}\necho "passwd tool broken" >&2\nexit 1`);
+    place.desktop();
+
+    const upPromise = place.up();
+    const error = await expectUpToReject(
+      upPromise,
+      () => place.marks('passwd-starts').length >= 6,
+      'desktop.sh repeatedly failed in tigervncpasswd before starting Xtigervnc',
+      () => {
+        fs.writeFileSync(passwdBin, originalPasswd, { mode: 0o755 });
+      },
+    );
+
+    assert.ok(error instanceof Error);
+    assert.equal(place.starts(SERVER).length, 0, 'Xtigervnc should not have started when tigervncpasswd fails');
+    assert.match(error.message, /passwd tool broken/i, `error should include tigervncpasswd diagnostic text: ${error.message}`);
+    assert.match(error.message, /desktop\.log|notes\/desktop|Xtigervnc|before starting/i, `error should include state/log context: ${error.message}`);
+  });
+
+  // Requirement (Round 2, Blocker 1 / Blocker 3): place.up([], { onPoll }) invokes onPoll on completed poll passes
+  // while healthy desktop startup is gated, then resolves once released.
+  test('place.up() invokes onPoll while healthy Xtigervnc startup is gated and resolves once released', async (t) => {
+    const place = await makeDesktopPlace(t);
+    place.does('server', place.waitsFor('go-poll'));
+    atEnd(t, () => place.letGo('go-poll'));
+    place.desktop();
+
+    await waitFor(() => place.starts(SERVER).length === 1, 'first Xtigervnc launch to start and reach gate');
+    const firstServerPid = place.starts(SERVER)[0].pid;
+    const askedBefore = place.marks('asked').length;
+
+    let polls = 0;
+    let settled = false;
+    let outcome;
+    const upPromise = place.up([], {
+      onPoll() {
+        polls += 1;
+      },
+    });
+    upPromise.then(
+      (value) => {
+        settled = true;
+        outcome = { status: 'resolved', value };
+      },
+      (error) => {
+        settled = true;
+        outcome = { status: 'rejected', error };
+      },
+    );
+
+    await waitFor(
+      () => settled || polls >= 1 || place.marks('asked').length >= askedBefore + 4,
+      'place.up() to invoke onPoll while Xtigervnc is gated',
+    );
+
+    const settledWhileGated = settled;
+    const pollsWhileGated = polls;
+    place.letGo('go-poll');
+
+    if (settledWhileGated) {
+      assert.fail(
+        `place.up() must remain pending while Xtigervnc is gated, but ${outcome.status}: ${
+          outcome.status === 'rejected' ? outcome.error.message : JSON.stringify(outcome.value)
+        }`,
+      );
+    }
+
+    const up = await upPromise;
+    assert.ok(pollsWhileGated >= 1, `place.up() must invoke onPoll while Xtigervnc is gated, got ${pollsWhileGated}`);
+    assert.deepEqual(Object.keys(up).sort(), [...THREE].sort());
+    assert.equal(up[SERVER], firstServerPid, 'place.up() must resolve with the gated Xtigervnc PID');
+    assert.equal(place.starts(SERVER).length, 1, 'Xtigervnc must only have started once');
+  });
+
+  // Requirement (Round 2, Blocker 2): interrupting a run holding desktop.lock via holdLock() with SIGTERM
+  // exits 143 and leaves zero surviving processes in the lock-holder's process group.
+  test('stopping a run holding desktop.lock via holdLock() with SIGTERM exits 143 and leaves no lock-holder processes', async (t) => {
+    const run = await startRun(t, '../../template-timeout-and-desktop-up.test.js', {
+      ISSUE54_HOLD_LOCK_SUBRUN: '1',
+    });
+    const ready = await run.marked('ready');
+    const guards = [
+      ...(await guardsOf(ready.groupPid)),
+      ...(await guardsOf(ready.root)),
+    ];
+    endsWithTheRun(t, ready.groupPid, atEnd);
+    endsAlone(t, ready.childPid);
+    endsAlone(t, ready.groupPid);
+    for (const guard of guards) endsAlone(t, guard);
+    atEnd(t, async () => {
+      for (const target of [-ready.groupPid, ready.groupPid, ready.childPid, ...guards]) {
+        try {
+          process.kill(target, 'SIGKILL');
+        } catch {}
+      }
+      await until(
+        () => !isGroupThere(ready.groupPid) && !isThere(ready.childPid) && !guards.some(isThere),
+        `lock-holder group (${ready.groupPid}), child (${ready.childPid}), and guards to be cleaned up`,
+      );
+    });
+
+    assert.equal(isGroupThere(ready.groupPid), true, `lock-holder group ${ready.groupPid} must be alive before SIGTERM`);
+    assert.equal(isThere(ready.childPid), true, `lock-holder node child ${ready.childPid} must be alive before SIGTERM`);
+
+    run.stop();
+    const ended = await run.end();
+    assert.equal(ended.code, 128 + os.constants.signals.SIGTERM, `stopped run must exit 143\n${run.shown()}`);
+
+    askMember(ready.childPid);
+    await until(
+      () => fs.existsSync(ready.probeFile) || !isThere(ready.childPid),
+      `lock-holder child (${ready.childPid}) to answer SIGUSR2 or be gone after SIGTERM`,
+    );
+    assert.equal(
+      fs.existsSync(ready.probeFile),
+      false,
+      `lock-holder node child (${ready.childPid}) survived SIGTERM and answered SIGUSR2`,
+    );
+    await until(
+      () => !isGroupThere(ready.groupPid) && !isThere(ready.childPid),
+      `lock-holder process group (${ready.groupPid}) and child (${ready.childPid}) to be gone after SIGTERM`,
+    );
+    assert.equal(isGroupThere(ready.groupPid), false, `lock-holder process group (${ready.groupPid}) survived SIGTERM`);
+    assert.equal(isThere(ready.childPid), false, `lock-holder node child (${ready.childPid}) survived SIGTERM`);
+    if (guards.length > 0) {
+      await until(() => !guards.some(isThere), `guards (${guards}) to exit after SIGTERM`);
+    }
+  });
 });
+}
