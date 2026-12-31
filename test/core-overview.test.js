@@ -531,4 +531,73 @@ exec ${quote(world.gh)} "$@"
     });
     assert.deepEqual(await core.hostRecords(), [{ id: '2', status: 'ok', name: 'ghe-one', power: 'on', order: null }]);
   });
+
+  // Issue 62, Part 2a: hostRecords exposes cleaned/shortened displayName when present and omits it otherwise.
+  test('hostRecords exposes cleaned displayName when non-empty and omits it when missing, blank, control-only, or unreadable', async (t) => {
+    const root = await temporaryFolder(t);
+    const token = madeUpToken('gho_');
+    const dir = recordsDirectory(root, 'github.com');
+    fs.mkdirSync(dir, { recursive: true });
+    const writeRaw = (id, content) => fs.writeFileSync(path.join(dir, `${id}.json`), typeof content === 'string' ? content : JSON.stringify(content));
+
+    writeRaw(1, { id: 1, name: 'pub-clean', displayName: 'Public One', power: 'on' });
+    writeRaw(2, {
+      id: 2,
+      name: 'pub-dirty',
+      displayName: `My\nDev\u202e \u001b[31mred\u001b[0m ${token} https://evil.example/a?b=1 someone@private.example ${'z'.repeat(300)}`,
+      power: 'off',
+    });
+    writeRaw(3, { id: 3, name: 'pub-none', power: 'off' });
+    writeRaw(4, { id: 4, name: 'pub-empty', displayName: '', power: 'off' });
+    writeRaw(5, { id: 5, name: 'pub-spaces', displayName: '   \t  ', power: 'off' });
+    writeRaw(6, { id: 6, name: 'pub-ctrl', displayName: '\u202e\n\u0007', power: 'off' });
+    writeRaw(7, '{"id":7');
+
+    const pubRecords = openRecords(root, () => new Date(START), undefined, 'github.com');
+    const list = (await overviewModule.hostRecords({ records: pubRecords })).toSorted((a, b) => Number(a.id) - Number(b.id));
+    assert.equal(list.length, 7);
+
+    assert.deepEqual(list[0], { id: '1', status: 'ok', name: 'pub-clean', displayName: 'Public One', power: 'on', order: null });
+
+    const dirty = list[1];
+    assert.equal(dirty.id, '2');
+    assert.equal(dirty.status, 'ok');
+    assert.equal(dirty.name, 'pub-dirty');
+    assert.equal(typeof dirty.displayName, 'string');
+    assert.match(dirty.displayName, /^My Dev\b/);
+    assert.doesNotMatch(dirty.displayName, /[\p{C}\u2028\u2029]/u);
+    assert.doesNotMatch(dirty.displayName, /evil\.example|private\.example/i);
+    assertNothingOf(token, dirty.displayName, 'hostRecords displayName');
+    assert.ok(dirty.displayName.length <= 200, `expected shortened displayName, got ${dirty.displayName.length} chars`);
+
+    for (const [entry, expected] of [
+      [list[2], { id: '3', status: 'ok', name: 'pub-none', power: 'off', order: null }],
+      [list[3], { id: '4', status: 'ok', name: 'pub-empty', power: 'off', order: null }],
+      [list[4], { id: '5', status: 'ok', name: 'pub-spaces', power: 'off', order: null }],
+      [list[5], { id: '6', status: 'ok', name: 'pub-ctrl', power: 'off', order: null }],
+    ]) {
+      assert.deepEqual(entry, expected);
+      assert.equal(Object.hasOwn(entry, 'displayName'), false, `displayName omitted for ${expected.name}`);
+    }
+
+    assert.equal(list[6].id, '7');
+    assert.equal(list[6].status, 'unreadable');
+    assert.equal(Object.hasOwn(list[6], 'displayName'), false, 'displayName omitted for unreadable record');
+
+    // Also verify through createCore().hostRecords() scoped to the active host.
+    const gh = await fakeGhForHosts(t, { 'github.com': [{ active: true, state: 'success' }], 'example.ghe.com': [{ active: true, state: 'success' }] });
+    const gheDir = recordsDirectory(root, 'example.ghe.com');
+    fs.mkdirSync(gheDir, { recursive: true });
+    fs.writeFileSync(path.join(gheDir, '10.json'), JSON.stringify({ id: 10, githubHost: 'example.ghe.com', name: 'ghe-one', displayName: 'Enterprise One', power: 'on' }));
+    fs.writeFileSync(path.join(gheDir, '11.json'), JSON.stringify({ id: 11, githubHost: 'example.ghe.com', name: 'ghe-plain', power: 'off' }));
+
+    const core = createCore({ recordsDir: root, gh, now: () => new Date(START) });
+    assert.equal((await core.hostRecords()).find(({ id }) => id === '1')?.displayName, 'Public One');
+    await core.setHost('example.ghe.com');
+    const gheList = (await core.hostRecords()).toSorted((a, b) => Number(a.id) - Number(b.id));
+    assert.deepEqual(gheList, [
+      { id: '10', status: 'ok', name: 'ghe-one', displayName: 'Enterprise One', power: 'on', order: null },
+      { id: '11', status: 'ok', name: 'ghe-plain', power: 'off', order: null },
+    ]);
+  });
 });
