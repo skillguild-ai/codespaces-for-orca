@@ -1,6 +1,6 @@
 // The worker's part of the panel and of the status bar item. What the panel asks for goes to the core, with
 // the click of the person as their yes.
-import { errorOf, PluginError } from './errors.js';
+import { errorOf } from './errors.js';
 import { clean, cut, shortName } from './foreign-text.js';
 import { DEFAULT_HOST, isValidHost } from './host.js';
 
@@ -133,18 +133,22 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
   async function switchHost({ githubHost: rawTarget }) {
     const target = typeof rawTarget === 'string' ? rawTarget.toLowerCase() : '';
     if (!isValidHost(target)) {
-      throw new PluginError('bad-host', {
-        what: 'The GitHub host is invalid.',
-        state: 'The GitHub host was not changed.',
-        next: 'Choose github.com or a host of the form <name>.ghe.com.',
-      });
+      return {
+        error: {
+          what: 'The GitHub host is invalid.',
+          state: 'The GitHub host was not changed.',
+          next: 'Choose github.com or a host of the form <name>.ghe.com.',
+        },
+      };
     }
     if (switching) {
-      throw new PluginError('switch-busy', {
-        what: 'A GitHub host switch is already under way.',
-        state: 'The GitHub host was not changed.',
-        next: 'Wait a moment and try again.',
-      });
+      return {
+        error: {
+          what: 'A GitHub host switch is already under way.',
+          state: 'The GitHub host was not changed.',
+          next: 'Wait a moment and try again.',
+        },
+      };
     }
     switching = true;
     try {
@@ -153,15 +157,19 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
           ? scope.githubHost
           : ((await scope.githubHost?.()) ?? activeHost);
         if (target === currentHost) return { currentHost, same: true };
-        if (busy.size > 0) {
+        const busyNames = [...busy.keys()];
+        if (busyNames.length > 0) {
           const records = scope.hostRecords ? await scope.hostRecords().catch(() => []) : [];
           const recordTitles = new Map(records.map((rec) => [rec.name, rec.displayName]));
-          const names = [...new Set([...busy.keys()].map((name) => displayOf(titles.get(name), recordTitles.get(name), name)))];
-          throw new PluginError('switch-busy', {
-            what: `Cannot switch GitHub host while work is under way for ${names.join(', ')}.`,
-            state: `The GitHub host stayed ${currentHost}.`,
-            next: 'Wait for the action to finish in the panel, then try switching again.',
-          });
+          const names = [...new Set(busyNames.map((name) => displayOf(titles.get(name), recordTitles.get(name), name)))];
+          return {
+            currentHost,
+            error: {
+              what: `Cannot switch GitHub host while work is under way for ${names.join(', ')}.`,
+              state: `The GitHub host stayed ${currentHost}.`,
+              next: 'Wait for the action to finish in the panel, then try switching again.',
+            },
+          };
         }
         const [list, records] = await Promise.all([
           scope.overview().catch(() => null),
@@ -172,6 +180,7 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
       const check = typeof core.withHost === 'function'
         ? await core.withHost(readCurrent)
         : await readCurrent(core);
+      if (check.error) return { error: check.error };
       if (check.same) return { githubHost: check.currentHost };
 
       const liveTitles = new Map((check.list?.codespaces ?? []).map((cs) => [cs.name, cs.title]));
@@ -190,11 +199,13 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
       if (blocking.size > 0) {
         const names = [...new Set(blocking.values())];
         const verb = names.length === 1 ? 'is' : 'are';
-        throw new PluginError('switch-blocked', {
-          what: `Cannot switch GitHub host while ${names.join(', ')} ${verb} on, starting, stopping, or not known on ${check.currentHost}.`,
-          state: `The GitHub host stayed ${check.currentHost}.`,
-          next: 'Stop them first in the panel (or wait for any start or stop to finish), then try switching again.',
-        });
+        return {
+          error: {
+            what: `Cannot switch GitHub host while ${names.join(', ')} ${verb} on, starting, stopping, or not known on ${check.currentHost}.`,
+            state: `The GitHub host stayed ${check.currentHost}.`,
+            next: 'Stop them first in the panel (or wait for any start or stop to finish), then try switching again.',
+          },
+        };
       }
       await core.closeDesktops();
       const switched = await core.setHost(target);
