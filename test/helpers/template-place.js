@@ -8,7 +8,7 @@
 //   date   as it is, but once the test has set the clock (`clockAt`), "now" is that time.
 //   flock  as it is, and it writes down each call that can wait for its lock (`lockWaits`). Written
 //          in perl where the system has none (macOS).
-//   setsid   written in perl, only where the system has none (macOS).
+//   setsid   written in perl so every detached session is tracked and ends with the test.
 //   apt-get, dpkg, sudo   nothing is installed and nobody becomes root. The packages are made up.
 //   pgrep  sees only what the test started with `runs`: this computer can have a real Chrome.
 // The programs of the desktop are in desktop-place.js.
@@ -113,11 +113,17 @@ function groupLives(pid) {
 const GATE = 'read -r word <&3 && [ "$word" = go ] || exit 125; exec 3<&-; exec "$@"';
 const GUARD = 'read -r word; [ "$word" = done ] || kill -s KILL -- "-$1" 2>/dev/null; exit 0';
 const GUARD_NAME = 'guard-of-group';
+const PLACE_GUARD_NAME = 'guard-of-place';
+// Watches a template place for a SIGKILL of its test process: on EOF without "done", marks `stopped` so any in-flight
+// setsid/sudo exits before exec, then kills every tracked detached group and leftover process in two passes. Single
+// line so `ps -o pid=,command=` always prints one line ending with `guard-of-place <root>`.
+const PLACE_GUARD = 'read -r word; [ "$word" = done ] && exit 0; : > "$1/said/stopped" 2>/dev/null; for pass in 1 2; do if [ -r "$1/said/pids" ]; then while IFS= read -r p; do case $p in "" | *[!0-9]* | 0 | 1) continue ;; esac; [ "$p" -ne "$$" ] || continue; kill -s KILL -- "-$p" "$p" 2>/dev/null; done < "$1/said/pids"; fi; for file in "$1/said/left" "$1/said/hanging"; do [ -r "$file" ] || continue; while IFS= read -r p; do case $p in "" | *[!0-9]* | 0 | 1) continue ;; esac; [ "$p" -ne "$$" ] || continue; kill -s KILL -- "$p" 2>/dev/null; done < "$file"; done; [ "$pass" = 1 ] && sleep 0.05; done; exit 0';
 
-/** The guards that watch the process group `group` for the test that started it: their pids. */
-export async function guardsOf(group) {
+/** The guards that watch a process group `target` or a template place `target` (`place.root`): their pids. */
+export async function guardsOf(target) {
   const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,command='], { maxBuffer: 64 * 1024 ** 2 });
-  const guard = new RegExp(`^\\s*(\\d+)\\s.*\\s${GUARD_NAME} ${group}$`);
+  const escaped = String(target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const guard = new RegExp(`^\\s*(\\d+)\\s.*\\s(?:${GUARD_NAME}|${PLACE_GUARD_NAME}) ${escaped}$`);
   return stdout.split('\n').map((line) => guard.exec(line)).filter(Boolean).map(([, pid]) => Number(pid));
 }
 
@@ -190,13 +196,18 @@ else {
 exit 0 unless @ARGV;
 exit(system(@ARGV) >> 8);
 `;
-const SETSID = (pids) => `#!/usr/bin/perl
+const SETSID = (said, pids, stopped) => `#!/usr/bin/perl
 # setsid [-f] <command...>
-use strict; use POSIX ();
-my $apart = $ARGV[0] =~ /^(-f|--fork)$/ ? shift : 0;
+use strict; use Fcntl qw(:DEFAULT); use POSIX ();
+my $apart = @ARGV && $ARGV[0] =~ /^(-f|--fork)$/ ? shift : 0;
+exit 0 if ! -d ${quoted(said)} || -e ${quoted(stopped)} || !kill(0, ${process.pid});
 if ($apart || getpgrp == $$) { my $child = fork; defined $child or die; exit 0 if $child }
 POSIX::setsid();
-open(my $pids, '>>', ${quoted(pids)}); print $pids "$$\\n"; close $pids;
+if (sysopen(my $out, ${quoted(pids)}, O_WRONLY | O_APPEND | O_CREAT, 0600)) {
+  syswrite($out, "$$\\n");
+  close $out;
+}
+exit 0 if ! -d ${quoted(said)} || -e ${quoted(stopped)} || !kill(0, ${process.pid});
 exec @ARGV or exit 127;
 `;
 
@@ -207,7 +218,9 @@ exec @ARGV or exit 127;
 export async function makeTemplatePlace(t, { callPort } = {}) {
   const root = fs.realpathSync(await temporaryFolder(t));
   const at = (...names) => path.join(root, ...names);
-  const [work, bin, said, pids] = [at('workspaces'), at('bin'), at('said'), at('said', 'pids')];
+  const [work, bin, said, pids, stopped, leftFile, hangingFile] = [
+    at('workspaces'), at('bin'), at('said'), at('said', 'pids'), at('said', 'stopped'), at('said', 'left'), at('said', 'hanging'),
+  ];
   const repo = path.join(work, 'hello');
   const copy = path.join(repo, '.devcontainer/orca');
   const state = path.join(work, STATE);
@@ -242,14 +255,69 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
 
   // ---- Processes
 
-  // What this file started, and what left its parent through the stand-in for setsid.
+  // What this file started, and what left its parent through the stand-ins for setsid and sudo.
   const started = new Set();
-  const processes = async () => {
-    const known = new Set([...started, ...linesOf(pids).map(Number), ...leftRunning()]);
-    return withChildren(await everyProcess(root), (each) => each.pid !== process.pid && (each.marked || known.has(each.pid) || known.has(each.group)));
+  const stoppedPids = new Set();
+  const validPids = (file) => linesOf(file).filter((line) => /^[1-9]\d*$/.test(line)).map(Number).filter((pid) => pid > 1 && pid !== process.pid);
+  const pidLives = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
   };
   /** What a stand-in left running on purpose, and nobody waits for. */
-  const leftRunning = () => linesOf(at('said', 'left')).map(Number);
+  const leftRunning = () => linesOf(leftFile).map(Number);
+  const trackedGroups = () => [...new Set([...started, ...validPids(pids)])];
+  const trackedSingles = () => [...new Set([...validPids(leftFile), ...validPids(hangingFile)])].filter((pid) => !stoppedPids.has(pid));
+  const killTracked = () => {
+    for (const group of trackedGroups()) {
+      for (const target of [-group, group]) {
+        try {
+          process.kill(target, 'SIGKILL');
+        } catch {} // it is gone
+      }
+    }
+    for (const pid of trackedSingles()) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {} // it is gone
+    }
+  };
+  const trackedLives = () => trackedGroups().some((group) => groupLives(group) || pidLives(group)) || trackedSingles().some(pidLives);
+  const markStopped = () => {
+    try {
+      fs.writeFileSync(stopped, '');
+    } catch {} // the folder can be gone
+  };
+
+  let placeGuard = null;
+  try {
+    placeGuard = spawn('/bin/sh', ['-c', PLACE_GUARD, PLACE_GUARD_NAME, root], {
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env: { PATH: SYSTEM },
+    });
+  } catch {}
+  placeGuard?.on('error', () => {}).unref();
+  placeGuard?.stdin.on('error', () => {}).unref();
+  let guardReleased = false;
+  const releaseGuard = () => {
+    if (guardReleased) return;
+    guardReleased = true;
+    placeGuard?.stdin.end('done\n');
+  };
+  // atEnd runs last-first: releaseGuard runs after endPlace (and before temporaryFolder removes root).
+  atEnd(t, releaseGuard);
+
+  const processes = async () => {
+    const known = new Set([...started, ...validPids(pids), ...trackedSingles()]);
+    return withChildren(
+      await everyProcess(root),
+      (each) => each.pid !== process.pid && each.pid !== placeGuard?.pid && (each.marked || known.has(each.pid) || known.has(each.group)),
+    );
+  };
   const isKeeper = (each) => /keeper\.sh/.test(each.command);
   const isDesktop = (each) => /desktop\.sh/.test(each.command);
   const withoutTheirOwn = (all) => all.filter((each) => !all.some((other) => other.pid === each.parent));
@@ -264,8 +332,15 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
       return all.length === 1 && all[0];
     }, 'exactly one keeper to run');
   /** As when the Codespace stops: every process is gone at once. */
-  const stop = () =>
-    waitFor(async () => {
+  const stop = async () => {
+    await waitFor(() => {
+      killTracked();
+      return !trackedLives();
+    }, 'all tracked processes of the test to end');
+    for (const pid of trackedSingles()) stoppedPids.add(pid);
+    started.clear();
+    if (fs.existsSync(pids)) fs.writeFileSync(pids, '');
+    await waitFor(async () => {
       const left = await processes();
       for (const { pid } of left) {
         try {
@@ -274,14 +349,26 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
       }
       return left.length === 0;
     }, 'all processes of the test to end');
-  atEnd(t, stop);
+  };
+  const disarmStop = onStop(() => {
+    markStopped();
+    killTracked();
+    killTracked();
+    releaseGuard();
+  });
+  atEnd(t, async () => {
+    disarmStop();
+    markStopped();
+    await stop();
+  });
 
   /**
    * Starts a program in a process group of its own. `ended` gives { code, output, ms }. From its start on, the group
    * is ended at once when the run is stopped, at the end of the test, and when this process is gone without any stop
    * work (startOwned), until nothing of it is left: a program that the test killed, or that ended, can leave members
-   * behind, which stay its own. What leaves the group on purpose, as the keeper, the setup and the desktop do through
-   * `setsid -f`, is not in it: the place ends those with the test, but not after a SIGKILL of this process.
+   * behind, which stay its own. What leaves the group on purpose, as the keeper, the setup, the desktop and sudo's
+   * child do through `setsid` and `sudo`, is tracked by the place and ended on stop, at the end of the test, and by
+   * the place guard after a SIGKILL of this process.
    */
   const launch = (command, args, { stdin = 'ignore', env: more = {} } = {}) => {
     const startedAt = Date.now();
@@ -291,7 +378,10 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (output += text));
     child.stdin?.on('error', () => {}); // nobody has to read it
     const ended = once(child, 'close').then(([code]) => {
-      if (!groupLives(child.pid)) done(); // nothing of it is left, so its number is no longer ours
+      if (!groupLives(child.pid)) {
+        started.delete(child.pid);
+        done(); // nothing of it is left, so its number is no longer ours
+      }
       return { code, output, ms: Date.now() - startedAt };
     });
     return { pid: child.pid, stdin: child.stdin, ended };
@@ -390,10 +480,11 @@ exec ${onSystem('curl')} "\${words[@]}"
   const minute = write(at('said', 'minute'), '0.3\n');
   // With a file hold-sleep-<its words>, it waits at its entry until the test lets it go (holdSleeps).
   program(path.join(bin, 'sleep'), `
+dead() { [ ! -d ${quoted(said)} ] || [ -e ${quoted(stopped)} ] || ! kill -0 ${process.pid} 2>/dev/null; }
 if [ -e ${quoted(said)}/hold-sleep-"$*" ]; then
   echo "$$" >> ${quoted(said)}/held-sleep-"$*"
   while [ ! -e ${quoted(said)}/go-sleep-$$ ]; do
-    kill -0 ${process.pid} 2>/dev/null || exit 1
+    if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
     ${onSystem('sleep')} 0.1
   done
 fi
@@ -402,15 +493,16 @@ case "$*" in *m) seconds=$((\${1%m} * 60)) ;; *) seconds=\${1%s} ;; esac
 case $seconds in '' | *[!0-9]*) seconds=0 ;; esac
 if [ $# = 1 ] && [ "$seconds" -gt 2 ]; then
   printf 'sleep\\t%s\\t%s\\037\\n' "$$" "$seconds" >> ${quoted(at('said', 'starts'))}
-  kill -0 ${process.pid} 2>/dev/null || kill -9 "$PPID"
+  if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
   exec ${onSystem('sleep')} "$(cat ${quoted(minute)})"
 fi
+if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
 exec ${onSystem('sleep')} "$@"`);
   // Each call that does not give up at once can wait for another one: its process group and its words.
   const flock = onSystem('flock') ?? write(at('said', 'flock.pl'), FLOCK, { mode: 0o755 });
   program(path.join(bin, 'flock'), `case " $* " in *' -n '* | *' --nonblock '*) ;; *) printf '%s\\t%s\\n' "$(ps -o pgid= -p $$ | tr -d ' ')" "$*" >> ${quoted(at('said', 'lock-waits'))} ;; esac
 exec ${quoted(flock)} "$@"`);
-  if (!onSystem('setsid')) write(path.join(bin, 'setsid'), SETSID(pids), { mode: 0o755 });
+  write(path.join(bin, 'setsid'), SETSID(said, pids, stopped), { mode: 0o755 });
   // Once the test has set the clock, `date` tells its time, in whole seconds as the real one. What asks for the time of
   // a file or of a given moment goes to the real one.
   const clock = at('said', 'clock');
@@ -494,7 +586,12 @@ while :; do
   case $1 in -u | -g) shift 2 ;; -*) shift ;; *) break ;; esac
 done
 set -m
-BY_SUDO=1 env "$@" &
+BY_SUDO=1 bash -c '
+  echo "$$" >> "$1"
+  [ -d "$2" ] && [ ! -e "$3" ] && kill -0 "$4" 2>/dev/null || exit 0
+  shift 4
+  exec env "$@"
+' _ ${quoted(pids)} ${quoted(said)} ${quoted(stopped)} ${process.pid} "$@" &
 child=$!
 trap 'kill -TERM -- "-$child" 2>/dev/null' TERM
 while :; do
@@ -617,7 +714,7 @@ ${last}
     /** The real sleep, for a stand-in that waits or never answers. */
     SLEEP: onSystem('sleep'),
     /** For a stand-in that waits until the test lets it go on. */
-    waitsFor: (name) => `while [ ! -e ${quoted(at('said', name))} ]; do ${onSystem('sleep')} 0.1; done`,
+    waitsFor: (name) => `while [ ! -e ${quoted(at('said', name))} ]; do [ -d ${quoted(said)} ] && [ ! -e ${quoted(stopped)} ] && kill -0 ${process.pid} 2>/dev/null || exit 1; ${onSystem('sleep')} 0.1; done`,
     letGo: (name) => write(at('said', name), ''),
     /**
      * From now on each `sleep <words>` waits at its entry, before it does anything, until the test lets it go.
