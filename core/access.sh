@@ -7,8 +7,8 @@
 # nothing, there or on GitHub: a dry push asks GitHub for the right to push and then stops. No token is in
 # what it prints.
 #
-# ACCESS_REPOSITORY: owner/name. ACCESS_SECONDS: how long it may take as a whole. It needs git, jq and
-# timeout. Bash 3.2 is enough.
+# ACCESS_REPOSITORY: owner/name. ACCESS_HOST: GitHub host (defaults to github.com).
+# ACCESS_SECONDS: how long it may take as a whole. It needs git, jq and timeout. Bash 3.2 is enough.
 # shellcheck shell=bash
 
 # Everything is in functions, so that a script that arrives cut off does nothing.
@@ -16,6 +16,12 @@ main() {
   exec </dev/null
   export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='' SSH_ASKPASS=''
   unset LANGUAGE
+  local host=${ACCESS_HOST-github.com}
+  local valid_host='^(github\.com|[a-z0-9]([a-z0-9-]*[a-z0-9])?\.ghe\.com)$'
+  if [[ ! $host =~ $valid_host ]]; then
+    echo 'ACCESS_HOST is not a supported GitHub host.' >&2
+    return 1
+  fi
   local tool
   for tool in git jq timeout; do
     command -v "$tool" >/dev/null || { echo "$tool is not there" >&2 && return 1; }
@@ -23,10 +29,14 @@ main() {
   local now
   read_clock
   deadline=$((now + ${ACCESS_SECONDS:-60}))
+  if ! matches_origin "$host"; then
+    echo "The Codespace's GitHub origin conflicts with the selected host $host." >&2
+    return 1
+  fi
   folder=$(mktemp -d) || return
   trap 'rm -rf -- "${folder:?}"' EXIT
 
-  local address="https://github.com/$ACCESS_REPOSITORY" read=false push=false reason='' said=''
+  local address="https://$host/$ACCESS_REPOSITORY" read=false push=false reason='' said=''
   limited git ls-remote "$address" >/dev/null 2>"$folder/read"
   local read_code=$?
   [ "$read_code" -ne 0 ] || read=true
@@ -35,15 +45,28 @@ main() {
   [ "$push_code" -ne 0 ] || push=true
 
   if [ "$read" = false ]; then
-    reason=$(why "$folder/read" "$read_code")
+    reason=$(why "$folder/read" "$read_code" "$host")
     said=$(said "$folder/read")
   elif [ "$push" = false ]; then
-    reason=$(why "$folder/push" "$push_code")
+    reason=$(why "$folder/push" "$push_code" "$host")
     said=$(said "$folder/push")
   fi
   jq -cn --argjson read "$read" --argjson push "$push" --arg reason "$reason" --arg said "$said" '
     def text: if . == "" then null else . end;
     {access: 1, read: $read, push: $push, reason: ($reason | text), said: ($said | text)}'
+}
+
+# Compare the selected host with both the process URLs and the host recorded by template startup.
+matches_origin() {
+  local host=$1 server api key
+  local list=$HOME/.local/state/orca-template/git-sign-in
+  server=$(printf '%s' "${GITHUB_SERVER_URL:-}" | tr '[:upper:]' '[:lower:]')
+  api=$(printf '%s' "${GITHUB_API_URL:-}" | tr '[:upper:]' '[:lower:]')
+  [[ -z $server || ${server%/} == "https://$host" ]] || return 1
+  [[ -z $api || ${api%/} == "https://api.$host" ]] || return 1
+  [ -e "$list" ] || return 0
+  key=$(limited git config --file "$list" --name-only --get-regexp '^credential\.https://[^/]+\.usehttppath$') || return 1
+  [ "$key" = "credential.https://$host.usehttppath" ]
 }
 
 # Sets `now` to the elapsed seconds, or from a test's clock file when CODESPACES_FOR_ORCA_CLOCK is set.
@@ -109,34 +132,43 @@ try_push() {
     limited git push --dry-run --no-verify "$1" "$commit:refs/heads/codespaces-for-orca-check-$commit"
 }
 
-# why <what git told> <its exit code>
+# why <what git told> <its exit code> <GitHub host>
 why() {
-  local helper first=''
+  local helper first='' host=$3 host_pattern
+  local host_helper="credential\.https://${host//./\\.}/?\.helper"
   case $2 in 124 | 137) echo not-reached && return ;; esac
   if grep -qE 'Could not resolve|Failed to connect|Couldn.t connect|timed out|returned error: 5[0-9][0-9]' "$1"; then
     echo not-reached && return
   fi
   # A sign-in of your own: the same rule as in sign_in() of the template's start.sh, which then writes
-  # nothing. Only for https://github.com itself, where our list stands, the helpers count in git's order.
-  if git config --show-scope --get-regexp '^credential\.(https://)?([^/]*@)?github\.com(/.*)?\.helper$' |
-    grep -E $'^global\t' | grep -vqE $'^global\tcredential\\.https://github\\.com/?\\.helper( |$)' ||
+  # nothing. For the host-wide HTTPS key, where our list stands, the helpers count in git's order.
+  host_pattern=$(awk -v host="$host" 'BEGIN {
+    for (i = 1; i <= length(host); i++) {
+      char = substr(host, i, 1)
+      if (char ~ /[a-z]/) printf "[%s%s]", char, toupper(char)
+      else if (char == ".") printf "\\."
+      else printf "%s", char
+    }
+  }')
+  if git config --show-scope --get-regexp "^credential\.([Hh][Tt][Tt][Pp][Ss]://)?([^/]*@)?$host_pattern(:443)?(/.*)?\.helper$" |
+    grep -E $'^global\t' | grep -vqE $'^global\t'"$host_helper( |$)" ||
     git config --show-scope --get-regexp '^credential\.helper$' | grep -qE $'^global\tcredential\\.helper *$'; then
     echo other-helper && return
   fi
   while IFS= read -r helper; do
     # Git takes them in turn, and an empty one takes away those before it.
     if [ -z "$helper" ]; then first=''; else first=${first:-$helper}; fi
-  done < <(git config --get-regexp '^credential\.https://github\.com/?\.helper$' | sed 's/^[^ ]* *//')
+  done < <(git config --get-regexp "^$host_helper$" | sed 's/^[^ ]* *//')
   # Our list always ends with ours. So when an empty one comes last, it is one that you wrote, and start.sh
   # steps back for it too.
-  if [ -z "$first" ] && git config --show-scope --get-regexp '^credential\.https://github\.com/?\.helper$' | grep -qE $'^global\t'; then
+  if [ -z "$first" ] && git config --show-scope --get-regexp "^$host_helper$" | grep -qE $'^global\t'; then
     echo other-helper && return
   fi
   case $first in
     '' | */git-sign-in.sh) [ -f "$first" ] && [ -x "$first" ] || { echo no-helper && return; } ;;
     *) echo other-helper && return ;;
   esac
-  case $(limited "$first" state 2>/dev/null) in
+  case $(GITHUB_SERVER_URL="https://$host" GITHUB_API_URL="https://api.$host" limited "$first" state 2>/dev/null) in
     no-token) echo no-token ;;
     not-valid) echo not-valid ;;
     valid) echo not-allowed ;;

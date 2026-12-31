@@ -77,7 +77,7 @@ function commandReply(reply) {
   return child;
 }
 
-async function setup(t, selectedHost, reply, holdList) {
+async function setupCore(t, selectedHost, reply) {
   const root = await temporaryFolder(t);
   const recordsDir = path.join(root, 'records');
   const host = openHost(recordsDir);
@@ -100,7 +100,12 @@ async function setup(t, selectedHost, reply, holdList) {
     syncBuiltinESMExports();
   });
 
-  const core = createCore({ recordsDir, gh, orca: path.join(root, 'fake-orca'), sshConfig: path.join(root, 'ssh') });
+  const core = createCore({ recordsDir, gh, orca: path.join(root, 'fake-orca'), ssh: path.join(root, 'fake-ssh'), sshConfig: path.join(root, 'ssh') });
+  return { core, switchTo: host.write };
+}
+
+async function setup(t, selectedHost, reply, holdList) {
+  const { core, switchTo } = await setupCore(t, selectedHost, reply);
   if (holdList) {
     const withHost = core.withHost;
     core.withHost = (work) => withHost((scope) => work({
@@ -113,7 +118,7 @@ async function setup(t, selectedHost, reply, holdList) {
     }));
   }
   const { call } = openTools(core).find(({ name }) => name === 'codespaces_look');
-  return { look: (args = {}) => call(args), switchTo: host.write };
+  return { look: (args = {}) => call(args), switchTo };
 }
 
 function withoutHost({ text, ...rest }) {
@@ -215,3 +220,92 @@ for (const host of [PUBLIC, ENTERPRISE]) {
     }
   });
 }
+
+const OWN_REPO = 'octo-lookup/own';
+const ACCESS_ARGS = { codespace: NAME, repository: OWN_REPO };
+const OWN_SPACE = { stdout: JSON.stringify({ id: 1002, name: NAME, state: 'Available', repository: { full_name: OWN_REPO } }) };
+const OWN_REPLY = {
+  text: 'It was not checked now:\n' +
+    `The plugin has no record of the Codespace ${NAME}, so it did not make it.\n` +
+    'Nothing was changed.\n' +
+    'Use a Codespace that the plugin made, or ask for a new one for the same repository with codespace_new.\n' +
+    `${OWN_REPO} is the Codespace's own repository. It reaches that by itself, with no token.`,
+};
+const ACCESS_PROGRESS = {
+  text: 'Under way for 45 seconds: the check of the access. It goes on by itself.\n' +
+    'Next: call codespace_access again with the same arguments.',
+};
+
+const accessTool = (core) => openTools(core).find(({ name }) => name === 'codespace_access').call;
+
+test('codespace_access retains its own-repository advice and identifies the selected enterprise host', async (t) => {
+  const { core, switchTo } = await setupCore(t, ENTERPRISE, (_host, endpoint) => {
+    if (endpoint === ONE) return OWN_SPACE;
+  });
+  const access = accessTool(core);
+  const enterprise = await access(ACCESS_ARGS);
+  await switchTo(PUBLIC);
+  assert.deepEqual(await access(ACCESS_ARGS), OWN_REPLY);
+  assert.deepEqual(withoutHost(enterprise), OWN_REPLY);
+  assertHost(enterprise, ENTERPRISE);
+});
+
+test('codespace_access keeps its sanitized error and names the host captured before a switch', async (t) => {
+  const token = madeUpToken('gho_');
+  const error = heldReply();
+  const { core, switchTo } = await setupCore(t, ENTERPRISE, (host, endpoint) => {
+    if (host === ENTERPRISE && endpoint === ONE) return error.receive();
+    if (host === PUBLIC && endpoint === ONE) return refused(404, 'Public space was not found');
+  });
+  const access = accessTool(core);
+  const original = access(ACCESS_ARGS);
+  try {
+    await error.waitFor(original);
+    await switchTo(PUBLIC);
+    assert.deepEqual(await access(ACCESS_ARGS), namedError('Public space was not found'));
+  } finally {
+    error.release(refused(404, `Cannot read this space with ${token}`));
+  }
+  const answer = await original;
+  assert.deepEqual(withoutHost(answer), namedError('Cannot read this space with [token removed]'));
+  assertNothingOf(token, answer.text, 'the access error reply');
+  assertHost(answer, ENTERPRISE);
+});
+
+test('codespace_access names a pending enterprise operation after switching hosts', async (t) => {
+  const held = heldReply();
+  const counts = { [ENTERPRISE]: 0, [PUBLIC]: 0 };
+  const { core, switchTo } = await setupCore(t, ENTERPRISE, (host, endpoint) => {
+    if (endpoint !== ONE) return;
+    counts[host] += 1;
+    return OWN_SPACE;
+  });
+  const withHost = core.withHost;
+  core.withHost = (work) => withHost((scope) => work({
+    ...scope,
+    async waysToAccess(...args) {
+      // Hold before any CLI deadline starts so only the tool's 45 seconds advance.
+      if (scope.githubHost === ENTERPRISE) await held.receive();
+      return scope.waysToAccess(...args);
+    },
+  }));
+  const access = accessTool(core);
+  const original = access(ACCESS_ARGS);
+  let progress;
+  let resumed;
+  try {
+    await held.waitFor(original);
+    await switchTo(PUBLIC);
+    assert.deepEqual(await access(ACCESS_ARGS), OWN_REPLY);
+    t.mock.timers.tick(45_000);
+    progress = await original;
+    await switchTo(ENTERPRISE);
+    resumed = access(ACCESS_ARGS);
+  } finally {
+    held.release();
+  }
+  assert.deepEqual(withoutHost(await resumed), OWN_REPLY);
+  assert.deepEqual(counts, { [ENTERPRISE]: 2, [PUBLIC]: 2 }, 'repeating the enterprise call shares the original operation');
+  assert.deepEqual(withoutHost(progress), ACCESS_PROGRESS);
+  assertHost(progress, ENTERPRISE);
+});
