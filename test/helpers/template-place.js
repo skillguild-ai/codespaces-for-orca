@@ -111,7 +111,8 @@ function groupLives(pid) {
 // template cannot watch such a pipe themselves. A gate in front of the command lets it run only once the guard is
 // there: until then the command waits for "go" on its fd 3, which also only the test holds, and ends if that pipe
 // ends first. So nothing of the group runs unguarded. The command keeps the pid and the group of the gate (exec).
-const GATE = 'read -r word <&3 && [ "$word" = go ] || exit 125; exec 3<&-; exec "$@"';
+const GATE = fileURLToPath(new URL('./gate.pl', import.meta.url));
+const PERL = '/usr/bin/perl';
 const GUARD = 'read -r word; [ "$word" = done ] || kill -s KILL -- "-$1" 2>/dev/null; exit 0';
 const GUARD_NAME = 'guard-of-group';
 const PLACE_GUARD_NAME = 'guard-of-place';
@@ -133,7 +134,7 @@ export async function guardsOf(target) {
  * three back, for when the group is over. `options` are those of spawn, `stdio` with three entries at most.
  */
 function startOwned(t, command, args, { stdio = ['ignore', 'pipe', 'pipe'], ...options } = {}) {
-  const child = spawn('/bin/sh', ['-c', GATE, 'gate', command, ...args], { ...options, detached: true, stdio: [...stdio, 'pipe'] });
+  const child = spawn(PERL, [GATE, command, ...args], { ...options, detached: true, stdio: [...stdio, 'pipe'] });
   const gate = child.stdio[3];
   gate.on('error', () => {}); // the command can be gone already
   let guard = null;

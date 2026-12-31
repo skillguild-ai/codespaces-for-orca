@@ -5,7 +5,7 @@
 // run has ended and the group was killed.
 // A kill of this process leaves it no stop work. So each run also has a guard (guard.js), a process outside
 // both groups whose input only this process holds: once this process is gone, the guard kills the run's group.
-// The run waits, in a shell, until the guard is armed, and ends by itself when this process goes before that.
+// The run waits, in gate.pl, until the guard is armed, and ends by itself when this process goes before that.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -19,6 +19,8 @@ export const REPO = fileURLToPath(new URL('../../..', import.meta.url));
 export const RUN = fileURLToPath(new URL('../../run.js', import.meta.url));
 export const fixture = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url));
 const GUARD = fixture('guard.js');
+const GATE = fileURLToPath(new URL('../../helpers/gate.pl', import.meta.url));
+const PERL = '/usr/bin/perl';
 
 export function killGroup(pid) {
   try {
@@ -50,8 +52,8 @@ export async function start(t, { args = [], direct = false, shell = null, output
   delete environment.CODESPACES_FOR_ORCA_NOTES; // the folder of the run around this one
   const [program, command] = shell !== null ? ['/bin/sh', ['-c', shell]] : [process.execPath, direct ? ['--test', ...args] : [RUN, ...args]];
   const what = shell !== null ? `sh -c ${shell}` : `${direct ? 'node --test' : 'node test/run.js'} ${args.map((arg) => path.basename(arg)).join(' ')}`;
-  // fd 3 of the shell: "go" once the guard is armed. Its end without "go" (this process is gone) ends the shell.
-  const run = spawn('/bin/sh', ['-c', 'read -r go <&3 || exit 1; exec "$@" 3<&-', 'sh', program, ...command], {
+  // fd 3 of the gate: "go" once the guard is armed. Its end without "go" (this process is gone) ends the gate.
+  const run = spawn(PERL, [GATE, program, ...command], {
     cwd,
     env: environment,
     detached: true,
