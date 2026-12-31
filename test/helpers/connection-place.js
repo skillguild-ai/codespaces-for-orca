@@ -10,8 +10,8 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createCore } from '../../core/index.js';
 import { openRecords } from '../../core/records.js';
-import { note } from './waiting.js';
-import { isAlive, temporaryFolder, until } from './world.js';
+import { groupEnds, note, onStop } from './waiting.js';
+import { atEnd, isAlive, temporaryFolder, until } from './world.js';
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 export const SCRIPT = here('../../bin/connect.sh');
@@ -234,9 +234,11 @@ function killNow(pid) {
 
 /** One temporary place. `odd` puts the records and `gh` into a folder with this name. */
 export async function makePlace(t, { odd = '', listProcesses = allProcesses } = {}) {
+  const root = await temporaryFolder(t);
   const cleanups = [];
-  // Before the folder goes: hooks run in the order in which they were made.
-  t.after(async () => {
+  // Registered after temporaryFolder(t): atEnd runs last-in-first-out, so these run before `root`
+  // is removed and every later cleanup, sibling place, and folder still runs if one throws.
+  atEnd(t, async () => {
     let firstError = null;
     for (const cleanup of cleanups.reverse()) {
       try {
@@ -247,7 +249,6 @@ export async function makePlace(t, { odd = '', listProcesses = allProcesses } = 
     }
     if (firstError) throw firstError;
   });
-  const root = await temporaryFolder(t);
   const recordsDir = path.join(root, odd, 'records');
   const sshConfig = path.join(root, 'home', '.ssh', 'config');
   fs.mkdirSync(path.dirname(sshConfig), { recursive: true, mode: 0o700 });
@@ -466,11 +467,35 @@ export async function makePlace(t, { odd = '', listProcesses = allProcesses } = 
         cwd: folder,
         env: { PATH: SHORT_PATH, HOME: path.join(root, 'home'), TMPDIR: temporary, ...seamEnv, ...env },
         stdio: ['pipe', 'ignore', 'ignore'],
+        detached: true,
+      });
+      const childClosed = new Promise((resolve) => child.once('close', resolve));
+      const disarmStop = onStop(() => {
+        if (child.pid) killNow(-child.pid);
       });
       child.stdin.on('error', () => {}); // the script may be gone
       const pidOf = async (name) =>
         Number(await until(() => fs.existsSync(at(name)) && fs.readFileSync(at(name), 'utf8').trim(), `the start of the ${name}`));
-      const [pid, reader, writer] = await Promise.all(['script', 'reader', 'writer'].map(pidOf));
+      let pid;
+      let reader;
+      let writer;
+      try {
+        [pid, reader, writer] = await Promise.all(['script', 'reader', 'writer'].map(pidOf));
+      } catch (error) {
+        if (child.pid) killNow(-child.pid);
+        child.stdin.destroy();
+        for (const fd of [tickFd, apiPipeFd]) {
+          if (fd !== null) {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
+        }
+        await childClosed;
+        if (child.pid) await groupEnds(child.pid, 'the end of the launcher process group');
+        disarmStop();
+        throw error;
+      }
       let exited = null;
       const isOver = () => {
         const over = leave ? !isAlive(pid) : fs.existsSync(at('code'));
@@ -681,14 +706,11 @@ export async function makePlace(t, { odd = '', listProcesses = allProcesses } = 
         } catch (error) {
           cleanupError = error;
         }
-        // A script that execs another program no longer carries its script path or connect.sh in command.
-        if (!isOver()) killNow(pid);
+        // Terminate the whole launcher process group (script, pipe cats, and any hanging descendants)
+        // even when process inspection failed and run.family is empty.
+        if (child.pid) killNow(-child.pid);
         if (cleanupError) {
           for (const familyPid of run.family.keys()) killNow(familyPid);
-          if (!isReadToTheEnd()) {
-            killNow(reader);
-            killNow(writer);
-          }
         }
         child.kill('SIGKILL');
         child.stdin.destroy(); // so that the two `cat` end
@@ -699,6 +721,9 @@ export async function makePlace(t, { odd = '', listProcesses = allProcesses } = 
             } catch {}
           }
         }
+        await childClosed;
+        if (child.pid) await groupEnds(child.pid, 'the end of the launcher process group');
+        disarmStop();
         if (state.watched.size === 0 && !state.watching && listProcesses !== allProcesses) {
           watchers.delete(listProcesses);
         }
