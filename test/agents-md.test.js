@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const AGENTS = fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
 const WITHOUT_FENCES = AGENTS.replace(/^ *```.*?^ *```/gms, '');
 
