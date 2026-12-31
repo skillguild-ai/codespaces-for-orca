@@ -28,7 +28,7 @@
 
 ## Pull requests and hygiene
 
-- Every pull request requires an independent review before merging, with a verified review record at the merged head commit and no self-approval.
+- Every pull request requires an independent cross-company review (from a reviewer using a different model provider than the author) before merging, with a verified review record at the merged head commit and no self-approval.
 - Public-PR hygiene checklist:
   - Git author and committer emails use a GitHub noreply address, never a personal or private email.
   - Keep out private paths, secrets, tokens, personal emails, and internal identifiers across code, docs, tests, issues, and pull requests.
