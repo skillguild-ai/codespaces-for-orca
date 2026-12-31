@@ -19,12 +19,14 @@ const FROM_ORCA = {
   ORCA_PANE_KEY: 'pane-made-up', ORCA_AGENT_LAUNCH_TOKEN: 'made-up', ORCA_MADE_UP_LATER: 'made-up', ORCA_USER_DATA_PATH: USER_DATA,
 };
 const before = Object.fromEntries(Object.keys(FROM_ORCA).map((name) => [name, process.env[name]]));
+const realSetTimeout = globalThis.setTimeout;
 Object.assign(process.env, FROM_ORCA);
 after(() => {
   for (const [name, value] of Object.entries(before)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
+  assert.equal(globalThis.setTimeout, realSetTimeout, 'the real setTimeout is restored after test cleanup');
 });
 
 const test = it;
@@ -578,10 +580,10 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
   const place = await makeDue(t);
   place.world.change((state) => { state.holdAt = SEND; });
   const clock = stopTimers(t);
+  const setFrozenTimeout = globalThis.setTimeout;
   let isOver = false;
   const passing = place.pass().finally(() => { isOver = true; });
   passing.catch(() => {});
-  let watchTimeout;
   const pendingTimeouts = new Set();
   try {
     await untilInRealTime(() => wasReached(place) || isOver, 'the letter to be on its way, or the pass to end');
@@ -595,8 +597,8 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
     clock.tick(59_999);
     assert.deepEqual([groupKills(), isOver], [[], false], 'it still waits');
     const extraTimeout = Promise.withResolvers();
-    const setFrozenTimeout = globalThis.setTimeout;
-    watchTimeout = t.mock.method(globalThis, 'setTimeout', (work, ms, ...args) => {
+    // Restore this observer before resetting the clock, so node:test cannot reinstall the frozen timer.
+    globalThis.setTimeout = (work, ms, ...args) => {
       const resume = () => Reflect.apply(work, timer, args);
       const timer = setFrozenTimeout(function (...values) {
         pendingTimeouts.delete(resume);
@@ -605,7 +607,7 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
       pendingTimeouts.add(resume);
       extraTimeout.resolve(ms);
       return timer;
-    });
+    };
     clock.tick(1);
     assert.deepEqual(groupKills(), [-pid], 'it kills the mail process group at 60 seconds');
     // Follow the pass through real I/O while the clock still stands. A new fake timeout would need another tick.
@@ -618,7 +620,7 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
     assert.deepEqual([told, problems.length], [['cs-one stopped person'], 1]);
     assert.ok(!problems[0].includes(place.letters()[0].text.slice(0, 60)), problems[0]);
   } finally {
-    watchTimeout?.mock.restore();
+    globalThis.setTimeout = setFrozenTimeout;
     clock.letGo();
     place.world.release(SEND);
     // Reset discards the fake timers. Let a pass held by one of them finish before test cleanup.
