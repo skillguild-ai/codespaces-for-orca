@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { everyFile } from './helpers/check-place.js';
-import { HERE, MINE, OTHER, OWN, makeSignInPlace } from './helpers/git-sign-in-place.js';
+import { HERE, MINE, OTHER, OWN, makeSignInPlace, runWith } from './helpers/git-sign-in-place.js';
 import { startPlace } from './helpers/template-ghe-place.js';
 import { assertNothingOf } from './helpers/world.js';
 
@@ -165,6 +165,30 @@ test('token state never submits a credential to an API for a different enterpris
   assert.notEqual(state.out.trim(), 'valid');
   assertNothingOf([OWN, MINE], state.out + state.err, 'credential state output');
   assert.deepEqual(urls(), [], 'no credential sent to curl');
+});
+
+test('token state rejects GITHUB_SERVER_URL=https://github.com after enterprise startup', async (t) => {
+  const place = await startPlace(t);
+  place.secrets({ GITHUB_TOKEN: OWN, GITHUB_REPOSITORY: HERE, OTHER_REPOS_TOKEN: MINE });
+  await place.start(SERVER);
+
+  const conflict = await runWith('bash', [place.helper, 'state'], {
+    cwd: place.root,
+    env: { ...place.env, GITHUB_SERVER_URL: 'https://github.com' },
+  });
+  assert.equal(conflict.code, 0, conflict.err);
+  assert.equal(conflict.out.trim(), 'not-known');
+  assertNothingOf([OWN, MINE], conflict.out + conflict.err, 'conflicting state output');
+  assert.deepEqual(place.urls(), [], 'no request sent to api.github.com');
+
+  const matching = await runWith('bash', [place.helper, 'state'], {
+    cwd: place.root,
+    env: { ...place.env, GITHUB_SERVER_URL: SERVER },
+  });
+  assert.equal(matching.code, 0, matching.err);
+  assert.equal(matching.out.trim(), 'valid');
+  assertNothingOf([OWN, MINE], matching.out + matching.err, 'matching state output');
+  assert.deepEqual(place.urls(), [`${API}/user`]);
 });
 
 test('with neither variable set, the credential helper retains the github.com hosts', async (t) => {
