@@ -201,7 +201,10 @@ const TIMEOUT = (ownerPid, stopped) => `#!/usr/bin/perl
 # timeout [-f|--foreground] [-k|--kill-after <duration>] [-p|--preserve-status] [-s|--signal <sig>] [-v|--verbose] <duration> <command...>
 use strict; use warnings;
 use POSIX qw(setpgid WNOHANG ENOENT);
-use Time::HiRes qw(time);
+use Time::HiRes ();
+my $MONO_CLOCK = eval { Time::HiRes::CLOCK_MONOTONIC() };
+my $HAS_MONO = defined($MONO_CLOCK) && defined(eval { Time::HiRes::clock_gettime($MONO_CLOCK) });
+sub now_s { return $HAS_MONO ? Time::HiRes::clock_gettime($MONO_CLOCK) : Time::HiRes::time() }
 sub parse_duration {
   my ($raw) = @_;
   return undef unless defined $raw && $raw =~ /^([0-9]+(?:\\.[0-9]+)?)([smhd])?$/;
@@ -248,15 +251,15 @@ if ($child == 0) {
   exec { $cmd[0] } @cmd;
   exit($! == ENOENT ? 127 : 126);
 }
-my $deadline = $duration > 0 ? time() + $duration : undef;
+my $deadline = $duration > 0 ? now_s() + $duration : undef;
 my ($termed, $termed_at, $timed_out, $killed, $status) = (0, undef, 0, 0, 0);
 while (1) {
   my $r = waitpid($child, WNOHANG);
   if ($r == $child) { $status = $?; last }
   if ($r == -1) { $status = 0; last }
   if (!kill(0, ${ownerPid}) || -e ${quoted(stopped)}) {
-    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
-    kill('KILL', -$$);
+    kill('KILL', $child); waitpid($child, 0);
+    kill('KILL', -$$) unless $foreground;
     exit 137;
   }
   if (defined $forwarded) {
@@ -264,19 +267,20 @@ while (1) {
     if ($foreground) { kill($sig, $child) }
     else { local $SIG{$sig} = 'IGNORE'; kill($sig, -$$) }
   }
-  my $now = time();
+  my $now = now_s();
   if (!$termed && ($alarms >= 1 || (defined $deadline && $now >= $deadline))) {
     $termed = 1; $timed_out = 1; $termed_at = $now;
     if ($foreground) { kill($signal, $child) }
     else { local $SIG{$signal} = 'IGNORE'; kill($signal, -$$) }
   } elsif ($termed && defined $grace && !$killed && ($alarms >= 2 || $now >= $termed_at + $grace)) {
     $killed = 1;
-    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
-    kill('KILL', -$$);
+    kill('KILL', $child); waitpid($child, 0);
+    kill('KILL', -$$) unless $foreground;
     exit 137;
   }
   select(undef, undef, undef, 0.01);
 }
+if ($timed_out && !$foreground) { local $SIG{$signal} = 'IGNORE'; kill($signal, -$$) }
 exit 137 if $killed;
 exit 124 if $timed_out && !$preserve;
 exit(128 + ($status & 127)) if $status & 127;

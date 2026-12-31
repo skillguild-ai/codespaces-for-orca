@@ -106,6 +106,7 @@ last=$began
 [ ! -e ${said('input')} ] || last=$(cat ${said('input')})
 [ "$last" -gt "$began" ] || last=$began
 idle=$(($(${NOW}) - last))
+[ "$idle" -ge 0 ] || idle=0
 ${doesFirst('answer')}
 echo "$idle"
 echo "$server" >> ${said('answered')}`);
