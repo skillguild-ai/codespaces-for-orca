@@ -469,7 +469,7 @@ function workFor(core) {
 
   function changed(what, settings, notices, given, run) {
     const isLonger = notices.some(({ code }) => code === 'costs-more') && ['stopAfterMinutes', 'stayOnUntil', 'programsCount'].some((one) => given[one] !== undefined);
-    return say.lines(what, say.textOf({ text: say.settingsText(settings), notices }), isLonger && say.untilWhen(settings, run));
+    return say.lines(hostLine(core.githubHost), what, say.textOf({ text: say.settingsText(settings), notices }), isLonger && say.untilWhen(settings, run));
   }
 
   async function creation(order, agreedTo) {
