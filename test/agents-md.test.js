@@ -210,7 +210,7 @@ test('OpenSpec archive order: overlapping dependent changes state plan-holds-24-
   );
 });
 
-test('PR review rule: requires independent review before merge, verified review record at merged head, and no self-approval', () => {
+test('PR review rule: requires independent cross-company/different-provider review before merge, verified review record at merged head, and no self-approval', () => {
   const reviewBlocks = BLOCKS.filter(
     (block) => /\b(?:pull\s+requests?|PRs?)\b/i.test(block) && /\breview(?:ed|s|ing|er)?\b/i.test(block),
   );
@@ -225,6 +225,11 @@ test('PR review rule: requires independent review before merge, verified review 
     text,
     /\bindependent\b|\banother\s+(?:person|reviewer|session|agent)\b|\bsomeone\s+(?:else|other)\b|\bseparate\s+(?:reviewer|session|agent)\b/i,
     'PR review rule requires an independent reviewer',
+  );
+  assert.match(
+    text,
+    /\bcross[- ](?:company|provider|vendor)\b|\b(?:different|another|distinct|separate)[- ](?:model[- ])?(?:compan(?:y|ies)|providers?|vendors?)\b|\bnot\s+(?:(?:be\s+)?from|(?:be\s+)?by|use|using|with|share)?\s*(?:the|a)\s+same\s+(?:model[- ])?(?:company|provider|vendor)\b|\b(?:company|provider|vendor)\s+other\s+than\b/i,
+    'PR review rule requires a cross-company / different-provider reviewer',
   );
   assert.match(text, /\bverif(?:y|ied|iable)\b/i, 'PR review rule requires a verified review');
   assert.match(text, /\brecord(?:ed|s)?\b/i, 'PR review rule requires a review record');
