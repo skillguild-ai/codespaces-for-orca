@@ -69,22 +69,33 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     return locked(async () => {
       await makeKey();
       await copyScript();
-      await editOwn((text) => {
-        const found = findBlock(text, blockId, sshConfig);
-        if (!found) return `${endLike(text, block)}${text ?? endLike(text, MADE_HERE)}`;
-        if (found.edited) agree(found, entryOf({ ...found, id }, ghPath), agreedTo, sshConfig);
-        else if (withLf(found.text) === block) return text;
-        return found.before + endLike(text, block) + found.after;
-      });
+      let edited = false;
       let found;
       let differences = [];
       try {
-        ({ found, differences } = await look(id));
+        await editOwn(
+          (text) => {
+            const existing = findBlock(text, blockId, sshConfig);
+            if (!existing) return `${endLike(text, block)}${text ?? endLike(text, MADE_HERE)}`;
+            if (existing.edited) agree(existing, entryOf({ ...existing, id }, ghPath), agreedTo, sshConfig);
+            else if (withLf(existing.text) === block) return text;
+            return existing.before + endLike(text, block) + existing.after;
+          },
+          {
+            also: async (after) => {
+              edited = true;
+              ({ found, differences } = await look(id, { knownNow: after }));
+            },
+          },
+        );
         if (differences.length === 0) return { host, key };
       } finally {
         // Without the block nothing can connect.
-        if (!found || differences.length > 0) {
-          await editOwn((text) => without(text, findBlock(text, blockId, sshConfig)));
+        if (edited && (!found || differences.length > 0)) {
+          await editOwn(
+            (text) => without(text, findBlock(text, blockId, sshConfig)),
+            { skip: (entry) => entry.id === id && entry.host === githubHost },
+          );
         }
       }
       throw settingsDiffer(host, asWithout(found, differences), 'The plugin took its own entry out again, so that nothing connects this way.');
@@ -124,21 +135,30 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
       await rm(fresh, { force: true });
     }
   }
+  const sumOf = (output, target) => {
+    if (!output) return undefined;
+    for (const line of output.split('\n')) {
+      const match = /^(\d+ \d+) (.*)$/.exec(line);
+      if (match && match[2] === target) return match[1];
+    }
+    return undefined;
+  };
   const markWith = (now) => `${resolve(sshConfig)}\n${now}\n`;
   const hasMark = async (file, now) => (await readFile(file, 'utf8').catch(() => null)) === markWith(now);
   const lasts = new Map();
-  async function look(id, { onlyIfChanged = false } = {}, host = githubHost) {
+  async function look(id, { onlyIfChanged = false, knownNow } = {}, host = githubHost) {
     const blockId = blockKey(host, id);
     const file = markFile(host, id);
     const last = lasts.get(blockId);
     if (onlyIfChanged && last && (await sums(last.seen.files)) === last.all && (await hasMark(file, last.now)) === last.isGood) return last.seen;
-    const now = await sum();
+    const now = knownNow !== undefined ? knownNow : await sum();
     const begun = Date.now();
     const seen = await whatHolds(blockId);
     const isGood = seen.differences.length === 0;
     if (!isGood) await unmark(file);
     else if (!now) throw noSum(sshConfig);
-    const [after, all] = await Promise.all([sum(), sums(seen.files)]);
+    const all = seen.files.length > 0 ? await sums(seen.files) : null;
+    const after = sumOf(all, sshConfig) ?? (await sum());
     // With a change meanwhile nobody knows which content ssh read. The next look tells.
     if (isGood && after === now && !(await hasMark(file, now))) await mark(file, now);
     const isOld = (file) => stat(file).then(({ ctimeMs }) => ctimeMs < begun, () => false);
@@ -149,7 +169,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
   }
 
   // Changes the file for one Codespace, and looks again at the others that were good until then.
-  async function editOwn(change) {
+  async function editOwn(change, { skip, also } = {}) {
     const before = await sum();
     const good = await Promise.all((await recordHosts(dir)).map(async (host) => {
       const files = await readdir(recordsDirectory(dir, host)).catch((error) => {
@@ -161,7 +181,18 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
       return marked.filter(Boolean);
     }));
     const left = await editFile(sshConfig, change);
-    if ((await sum()) !== before) await Promise.all(good.flat().map(({ id, host }) => look(id, {}, host).catch(() => {})));
+    const after = await sum();
+    const others = after !== before ? good.flat().filter((entry) => !skip?.(entry)) : [];
+    const checks = others.map(({ id, host }) => look(id, { knownNow: after }, host).catch(() => {}));
+    let alsoOutcome;
+    if (also) {
+      checks.push(also(after).then(
+        (value) => { alsoOutcome = { ok: true, value }; },
+        (error) => { alsoOutcome = { ok: false, error }; },
+      ));
+    }
+    if (checks.length > 0) await Promise.all(checks);
+    if (also && !alsoOutcome.ok) throw alsoOutcome.error;
     return left;
   }
 
@@ -181,8 +212,14 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     const own = ['ForwardAgent no', 'ForwardX11 no', 'GatewayPorts no', 'Tunnel no', ...lines.filter((line) => !given.test(line))];
     // Orca goes by this line, and not by the first one of the block.
     const host = lines.map((line) => /^host(?:\s*=\s*|\s+)"?([^\s"]+)/i.exec(line)?.[1]).find(Boolean) ?? found.host;
-    const alone = await readSettings(['-F', 'none', ...own.flatMap((line) => ['-o', line])], host);
-    const real = await readSettings(which, host);
+    const [aloneResult, realResult] = await Promise.allSettled([
+      readSettings(['-F', 'none', ...own.flatMap((line) => ['-o', line])], host),
+      readSettings(which, host),
+    ]);
+    if (aloneResult.status === 'rejected') throw aloneResult.reason;
+    if (realResult.status === 'rejected') throw realResult.reason;
+    const alone = aloneResult.value;
+    const real = realResult.value;
     const [first, last] = [found.before, found.before + found.text].map((part) => part.split('\n').length - 1);
     const placed = (place) => (place.file === sshConfig && place.line > first && place.line <= last ? { ...place, isOurs: true } : place);
     const differences = (await explainSettings(alone, real)).map((one) => ({ ...one, from: one.from.map(placed) }));
@@ -206,13 +243,16 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     const blockId = blockKey(githubHost, id);
     return locked(async () => {
       let removed = false;
-      const left = await editOwn(async (text) => {
-        const found = findBlock(text, blockId, sshConfig);
-        removed = found !== null;
-        // Without gh on this computer a block can still go.
-        if (found?.edited) agree(found, entryOf({ ...found, id }, await fullPath(gh).catch(() => gh)), agreedTo, sshConfig);
-        return without(text, found);
-      });
+      const left = await editOwn(
+        async (text) => {
+          const found = findBlock(text, blockId, sshConfig);
+          removed = found !== null;
+          // Without gh on this computer a block can still go.
+          if (found?.edited) agree(found, entryOf({ ...found, id }, await fullPath(gh).catch(() => gh)), agreedTo, sshConfig);
+          return without(text, found);
+        },
+        { skip: (entry) => removed && entry.id === id && entry.host === githubHost },
+      );
       await unmark(markFile(githubHost, id));
       if (!hasBlocks(left)) await Promise.all([key, `${key}.pub`, script].map((file) => rm(file, { force: true })));
       return { removed };
