@@ -1,7 +1,8 @@
 // The worker's part of the panel and of the status bar item. What the panel asks for goes to the core, with
 // the click of the person as their yes.
-import { errorOf } from './errors.js';
+import { errorOf, PluginError } from './errors.js';
 import { clean, cut, shortName } from './foreign-text.js';
+import { DEFAULT_HOST, isValidHost } from './host.js';
 
 const ITEM = 'codespaces';
 
@@ -11,13 +12,14 @@ const ITEM = 'codespaces';
 // 1024 characters out, and with it the reason of a failure.
 const TEXT_LIMIT = 1_000;
 const AS_IT_IS = ['key', 'id', 'address', 'password'];
-const OUR_LINKS = /(https:\/\/(?:github\.com\/codespaces|www\.githubstatus\.com|cli\.github\.com)(?=[.,;:)]*(?:\s|$)))/;
-const cleaned = (text) => text.split(OUR_LINKS).map((part, i) => (i % 2 ? part : clean(part))).join('');
-function forPanel(value) {
-  if (typeof value === 'string') return cut(cleaned(value), TEXT_LIMIT);
-  if (Array.isArray(value)) return value.map(forPanel);
+const ourLinks = (githubHost = DEFAULT_HOST) =>
+  new RegExp(`(https:\\/\\/(?:${RegExp.escape(githubHost)}\\/codespaces|www\\.githubstatus\\.com|cli\\.github\\.com)(?=[.,;:)]*(?:\\s|$)))`);
+const cleaned = (text, githubHost) => text.split(ourLinks(githubHost)).map((part, i) => (i % 2 ? part : clean(part))).join('');
+function forPanel(value, githubHost = DEFAULT_HOST) {
+  if (typeof value === 'string') return cut(cleaned(value, githubHost), TEXT_LIMIT);
+  if (Array.isArray(value)) return value.map((item) => forPanel(item, githubHost));
   if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([field, inner]) => [field, AS_IT_IS.includes(field) ? inner : forPanel(inner)]));
+  return Object.fromEntries(Object.entries(value).map(([field, inner]) => [field, AS_IT_IS.includes(field) ? inner : forPanel(inner, githubHost)]));
 }
 // The first of these names of which something is left.
 const nameFor = (...names) => names.map((name) => shortName(name ?? '').trim()).find(Boolean);
@@ -54,14 +56,37 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
   // What became of the last click at each Codespace. Orca closes a panel when another part of the sidebar is
   // shown, so the panel cannot keep it.
   const outcomes = new Map();
-  let shown = 0; // as in orca-plugin.json
+  let shown = { on: 0, githubHost: DEFAULT_HOST }; // as in orca-plugin.json
+  let activeHost = DEFAULT_HOST;
+  let switching = false;
   let trouble;
+
+  async function readBar() {
+    if (typeof core.withHost === 'function') {
+      return core.withHost(async (scope) => ({ on: await scope.countOn(), githubHost: scope.githubHost }));
+    }
+    const [on, githubHost] = await Promise.all([
+      core.countOn(),
+      typeof core.githubHost === 'function' ? core.githubHost() : DEFAULT_HOST,
+    ]);
+    return { on, githubHost };
+  }
+
+  async function readHost() {
+    if (typeof core.githubHost === 'function') {
+      return core.githubHost().catch(() => activeHost);
+    }
+    return activeHost;
+  }
 
   async function count() {
     try {
-      const on = await core.countOn();
-      if (on !== shown) await orca.host.call('statusBar.update', { id: ITEM, ...wordsOf(on) });
-      shown = on;
+      const { on, githubHost } = await readBar();
+      activeHost = githubHost;
+      if (on !== shown.on || githubHost !== shown.githubHost) {
+        await orca.host.call('statusBar.update', { id: ITEM, ...wordsOf(on, githubHost) });
+      }
+      shown = { on, githubHost };
       trouble = undefined;
     } catch (error) {
       // The same trouble each minute is one line.
@@ -71,18 +96,19 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
     }
   }
 
-  const post = (event, payload) => orca.panels?.post(event, forPanel(payload));
+  const post = (event, payload, githubHost = activeHost) => orca.panels?.post(event, forPanel(payload, githubHost));
 
   // It can take minutes, and Orca lets a panel wait for two at most.
   function begin({ name, what, despite }) {
-    if (!Object.hasOwn(ACTS, what) || busy.has(name)) return { begun: false };
+    if (switching || !Object.hasOwn(ACTS, what) || busy.has(name)) return { begun: false };
     busy.set(name, what);
     outcomes.delete(name);
-    const done = ({ address, ...said }) => {
+    const done = async ({ address, ...said }) => {
       busy.delete(name);
       const outcome = { what, notices: [], ...said };
       if (outcome.notices.length || said.error || said.agents) outcomes.set(name, { ...outcome, at: new Date().toISOString() });
-      post('acted', { name, ...outcome, ...(address && { address }) });
+      const host = await readHost();
+      post('acted', { name, ...outcome, ...(address && { address }) }, host);
       return count();
     };
     (async () => ACTS[what](core, { name, despite }))()
@@ -92,12 +118,87 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
     return { begun: true };
   }
 
+  async function switchHost({ githubHost: rawTarget }) {
+    const target = typeof rawTarget === 'string' ? rawTarget.toLowerCase() : '';
+    if (!isValidHost(target)) {
+      throw new PluginError('bad-host', {
+        what: 'The GitHub host is invalid.',
+        state: 'The GitHub host was not changed.',
+        next: 'Choose github.com or a host of the form <name>.ghe.com.',
+      });
+    }
+    if (switching) {
+      throw new PluginError('switch-busy', {
+        what: 'A GitHub host switch is already under way.',
+        state: 'The GitHub host was not changed.',
+        next: 'Wait a moment and try again.',
+      });
+    }
+    switching = true;
+    try {
+      const readCurrent = async (scope) => {
+        const currentHost = typeof scope.githubHost === 'string'
+          ? scope.githubHost
+          : ((await scope.githubHost?.()) ?? activeHost);
+        if (target === currentHost) return { currentHost, same: true };
+        if (busy.size > 0) {
+          const names = [...busy.keys()];
+          throw new PluginError('switch-busy', {
+            what: `Cannot switch GitHub host while work is under way for ${names.join(', ')}.`,
+            state: `The GitHub host stayed ${currentHost}.`,
+            next: 'Wait for the action to finish in the panel, then try switching again.',
+          });
+        }
+        const [list, records] = await Promise.all([
+          scope.overview().catch(() => null),
+          scope.hostRecords ? scope.hostRecords() : [],
+        ]);
+        return { currentHost, same: false, list, records };
+      };
+      const check = typeof core.withHost === 'function'
+        ? await core.withHost(readCurrent)
+        : await readCurrent(core);
+      if (check.same) return { githubHost: check.currentHost };
+
+      const blocking = new Set();
+      for (const cs of check.list?.codespaces ?? []) {
+        if (cs.state !== 'off') blocking.add(cs.name);
+      }
+      for (const rec of check.records ?? []) {
+        if (rec.status !== 'ok' || rec.power !== 'off' || Boolean(rec.order)) {
+          blocking.add(rec.name ?? String(rec.id));
+        }
+      }
+      if (blocking.size > 0) {
+        const names = [...blocking];
+        const verb = names.length === 1 ? 'is' : 'are';
+        throw new PluginError('switch-blocked', {
+          what: `Cannot switch GitHub host while ${names.join(', ')} ${verb} on, starting, stopping, or not known on ${check.currentHost}.`,
+          state: `The GitHub host stayed ${check.currentHost}.`,
+          next: 'Stop them first in the panel (or wait for any start or stop to finish), then try switching again.',
+        });
+      }
+      await core.closeDesktops();
+      const switched = await core.setHost(target);
+      outcomes.clear();
+      activeHost = switched;
+      await count();
+      return { githubHost: switched };
+    } finally {
+      switching = false;
+    }
+  }
+
   const handle = (name, work) =>
     orca.panels?.handle(name, async (input) => {
       try {
-        return forPanel(await work(input ?? {}));
+        const answer = await work(input ?? {});
+        const host = typeof answer?.githubHost === 'string' ? answer.githubHost : await readHost();
+        activeHost = host;
+        return forPanel(answer, host);
       } catch (error) {
-        return forPanel({ error: forPerson(error) });
+        const host = await readHost();
+        return forPanel({ error: forPerson(error) }, host);
       }
     });
   handle('overview', async () => {
@@ -118,6 +219,8 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
   handle('yeses', async () => ({ yeses: await core.yeses() }));
   handle('bots', async () => ({ bots: (await core.bots()).filter(({ server }) => !server).map(({ id, name }) => ({ id, name: nameFor(name, id) })) }));
   handle('tools', ({ bot, what }) => TOOLS[what](core, bot));
+  handle('hosts', () => core.hosts());
+  handle('switch-host', switchHost);
   core.onDesktopEnd(({ name }) => {
     try {
       post('desktop-ended', { name });
@@ -151,7 +254,9 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
 const failed = (error) =>
   error.code === 'agents-at-work' ? { agents: error.agents.map(({ key, name, tool }) => ({ key, name: nameFor(name, tool, 'an agent') })) } : { error: forPerson(error) };
 
-function wordsOf(on) {
+function wordsOf(on, githubHost = DEFAULT_HOST) {
   const what = on === 0 ? 'No Codespace' : `${on} Codespace${on === 1 ? '' : 's'}`;
-  return { text: `${what} on`, tooltip: `Codespaces for Orca: ${on === 0 ? 'no Codespace is' : `${what} ${on === 1 ? 'is' : 'are'}`} on` };
+  const verb = on === 0 ? 'no Codespace is' : `${what} ${on === 1 ? 'is' : 'are'}`;
+  if (githubHost === DEFAULT_HOST) return { text: `${what} on`, tooltip: `Codespaces for Orca: ${verb} on` };
+  return { text: `${what} on · ${githubHost}`, tooltip: `Codespaces for Orca (${githubHost}): ${verb} on` };
 }

@@ -3,12 +3,54 @@
 // command that connects to it (ssh, ports, logs, cp ...).
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
-import { DEFAULT_HOST } from './host.js';
+import { DEFAULT_HOST, isValidHost } from './host.js';
 
 const CREATE_LIMIT_MS = 180_000; // gh itself waits up to 2 minutes for a creation in the background
 const LIST_LIMIT_MS = 60_000;
 const WRITE_LIMIT_MS = 45_000;
+const AUTH_STATUS_LIMIT_MS = 30_000;
 const PORTS_LIMIT_MS = 20_000; // a stop from elsewhere takes longer, and gh would start the Codespace after it
+
+const noRefreshSupport = new Map();
+
+export async function signedInHosts(command = 'gh', { now = () => new Date(), githubHost = DEFAULT_HOST } = {}) {
+  const what = 'The signed-in GitHub hosts could not be read.';
+  const env = authStatusEnvironment();
+  let stdout;
+  try {
+    const noRefresh = await supportsNoRefresh(command, env);
+    const args = ['auth', 'status', '--active', '--json', 'hosts', ...(noRefresh ? ['--no-refresh'] : [])];
+    ({ stdout } = await runCommand(command, args, { timeoutMs: AUTH_STATUS_LIMIT_MS, env }));
+  } catch (error) {
+    if (error instanceof PluginError && error.code === 'command-failed' && /unknown flag:.*--json|flag.*--json|--json.*not/i.test(error.stderr ?? '')) {
+      throw new PluginError('gh-too-old', {
+        what: 'The installed gh is too old to list signed-in GitHub hosts (gh 2.81 or newer is needed).',
+        state: NOTHING_CHANGED,
+        next: 'Update gh to 2.81 or newer (https://cli.github.com), then try again.',
+      });
+    }
+    throw explain(error, what, githubHost);
+  }
+
+  const answer = parse(what, stdout);
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw badAnswer(what);
+  const { hosts } = answer;
+  if (!hosts || typeof hosts !== 'object' || Array.isArray(hosts)) throw badAnswer(what);
+
+  const nowMs = now().getTime();
+  const byHost = new Map();
+  for (const [rawHost, entries] of Object.entries(hosts)) {
+    const host = rawHost.toLowerCase();
+    if (!isValidHost(host) || !Array.isArray(entries) || entries.length === 0) continue;
+    const entry = entries.find((one) => one?.active === true) ?? entries[0];
+    if (!entry || typeof entry !== 'object') continue;
+    const state = typeof entry.state === 'string' ? entry.state : 'error';
+    const signedIn = isSignedInEntry(entry, nowMs);
+    const previous = byHost.get(host);
+    if (!previous || (!previous.signedIn && signedIn)) byHost.set(host, { host, signedIn, state });
+  }
+  return [...byHost.values()].sort(compareHosts);
+}
 
 export function openGh(command, githubHost = DEFAULT_HOST) {
   const apiPrefix = ['api', '--hostname', githubHost];
@@ -65,6 +107,8 @@ export function openGh(command, githubHost = DEFAULT_HOST) {
   }
 
   return {
+    signedInHosts: (options) => signedInHosts(command, { githubHost, ...options }),
+
     // The login of the signed-in account, once it is clear that it may use Codespaces.
     async account() {
       const what = 'The signed-in GitHub account could not be read.';
@@ -308,6 +352,43 @@ function environment(githubHost) {
   const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1', GH_HOST: githubHost };
   for (const name of NOT_FOR_GH) delete env[name];
   return env;
+}
+
+function authStatusEnvironment() {
+  const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' };
+  delete env.GH_HOST;
+  for (const name of NOT_FOR_GH) delete env[name];
+  return env;
+}
+
+async function supportsNoRefresh(command, env) {
+  if (noRefreshSupport.has(command)) return noRefreshSupport.get(command);
+  try {
+    const { stdout, stderr } = await runCommand(command, ['auth', 'status', '--help'], { timeoutMs: 10_000, env });
+    const supported = /--no-refresh\b/.test(`${stdout}\n${stderr}`);
+    noRefreshSupport.set(command, supported);
+    return supported;
+  } catch (error) {
+    if (error?.code === 'command-missing') throw error;
+    return false;
+  }
+}
+
+function isSignedInEntry(entry, nowMs) {
+  if (entry.state === 'success') return true;
+  if (entry.state !== 'error' || entry.refreshable !== true) return false;
+  const tokenExpiresAt = typeof entry.tokenExpiresAt === 'string' ? Date.parse(entry.tokenExpiresAt) : NaN;
+  if (!Number.isFinite(tokenExpiresAt) || tokenExpiresAt > nowMs) return false;
+  if (entry.refreshTokenExpiresAt === undefined || entry.refreshTokenExpiresAt === null || entry.refreshTokenExpiresAt === '') return true;
+  const refreshExpiresAt = typeof entry.refreshTokenExpiresAt === 'string' ? Date.parse(entry.refreshTokenExpiresAt) : NaN;
+  return Number.isFinite(refreshExpiresAt) && refreshExpiresAt > nowMs;
+}
+
+function compareHosts(a, b) {
+  if (a.host === b.host) return 0;
+  if (a.host === DEFAULT_HOST) return -1;
+  if (b.host === DEFAULT_HOST) return 1;
+  return a.host < b.host ? -1 : 1;
 }
 
 const NOTHING_CHANGED = 'Nothing was changed by this.';

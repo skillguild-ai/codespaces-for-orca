@@ -1,10 +1,12 @@
 // The panel: a look at the Codespaces, and a few clicks. What costs or destroys is left to the talk with a bot.
 // Orca loads this file as it is. All that it shows comes from the worker (core/panel.js).
 import {
-  atom, Badge, Box, Button, Callout, EmptyState, env, Heading, IconButton, Input, KeyValue, Link, plugin, Progress, read, Row, Select, set,
+  atom, Badge, Box, Button, Callout, Code, EmptyState, env, Heading, IconButton, Input, KeyValue, Link, plugin, Progress, read, Row, Select, set,
   shell, Spinner, Stack, Text, Textarea, update, type OrcaNode, type PanelContext,
 } from 'orca';
 import { long } from './core/use.js';
+
+const DEFAULT_HOST = 'github.com';
 
 type What = 'start' | 'stop' | 'open' | 'desktop';
 type Trouble = { what: string; state: string; next: string };
@@ -16,11 +18,13 @@ type Codespace = {
   hasDesktop: boolean | null; desktop: { address: string } | null;
   problems: { code: string; text: string; next: string }[]; outcome: Note | null;
 };
-type Overview = { at: string; pricesReadOn: string; storagePerGbMonth: number; codespaces: Codespace[]; others: { name: string; state: State }[]; busy: Record<string, What> };
+type Overview = { at: string; githubHost?: string; pricesReadOn: string; storagePerGbMonth: number; codespaces: Codespace[]; others: { name: string; state: State }[]; busy: Record<string, What> };
 type Agent = { key: string; name: string };
 type Note = { at: string; notices?: string[]; error?: Trouble; agents?: Agent[] };
 type Yes = { what: string; name: string; words: string; at: string };
 type Tools = { hasTools: boolean; isOwn: boolean; trouble?: Trouble };
+type HostEntry = { host: string; signedIn: boolean; state: string };
+type Hosts = { githubHost: string; hosts: HostEntry[] };
 
 const SECOND_MS = 1_000;
 const MINUTE_MS = 60_000;
@@ -49,6 +53,10 @@ const troubles = atom<Record<string, Trouble | undefined>>({});
 // Only here, and for one minute.
 const password = atom<{ name: string; value: string } | null>(null);
 const isInSettings = atom(false);
+const activeHost = atom(DEFAULT_HOST);
+const hostInfo = atom<Hosts | null>(null);
+const hostSwitching = atom(false);
+const hostSwitchError = atom<Trouble | null>(null);
 const yeses = atom<Yes[] | null>(null);
 const bots = atom<{ id: string; name: string }[] | null>(null);
 const bot = atom<string | null>(null);
@@ -92,6 +100,7 @@ async function look() {
   if (answer.error) return;
   shownAt = at;
   begunBefore = looks;
+  if (answer.githubHost) set(activeHost, answer.githubHost);
   set(overview, answer);
 }
 
@@ -141,6 +150,16 @@ const setPart = (part: string, error?: Trouble) =>
   update(partTrouble, ({ [part]: before, ...others }) => (error ? { ...others, [part]: error } : others));
 
 let openings = 0; // an answer that an earlier opening of Settings asked for counts no more
+async function loadHosts() {
+  const mine = openings;
+  const answer = await ask<Hosts>('hosts');
+  if (mine !== openings) return;
+  setPart('hosts', answer.error);
+  if (!answer.error) {
+    set(activeHost, answer.githubHost);
+    set(hostInfo, answer);
+  }
+}
 async function loadYeses() {
   const mine = openings;
   const { yeses: list, error } = await ask<{ yeses: Yes[] }>('yeses');
@@ -154,6 +173,34 @@ async function loadBots() {
   if (mine !== openings) return;
   setPart('tools', error);
   if (!error) set(bots, list);
+}
+let hostSwitches = 0;
+async function switchHost(nextHost: string) {
+  const current = read(hostInfo)?.githubHost ?? read(overview)?.githubHost ?? read(activeHost);
+  if (nextHost === current) return;
+  const openedAt = openings;
+  const mine = ++hostSwitches;
+  set(hostSwitching, true);
+  set(hostSwitchError, null);
+  const answer = await ask<{ githubHost: string }>('switch-host', { githubHost: nextHost });
+  if (mine === hostSwitches && openedAt === openings) set(hostSwitching, false);
+  if (answer.error) {
+    if (mine === hostSwitches && openedAt === openings) set(hostSwitchError, answer.error);
+    return;
+  }
+  fenceOff();
+  hide();
+  set(activeHost, answer.githubHost);
+  set(overview, null);
+  set(trouble, null);
+  set(troubles, {});
+  if (openedAt === openings) {
+    update(hostInfo, (info) => info && { ...info, githubHost: answer.githubHost });
+    set(yeses, null);
+    setPart('yeses');
+    void loadYeses();
+  }
+  void look();
 }
 let toolAsks = 0;
 async function askTools(id: string, what: 'look' | 'give' | 'take') {
@@ -170,11 +217,15 @@ async function askTools(id: string, what: 'look' | 'give' | 'take') {
 function openSettings() {
   openings += 1;
   toolAsks += 1;
+  set(hostInfo, null);
+  set(hostSwitching, false);
+  set(hostSwitchError, null);
   set(yeses, null);
   set(bots, null);
   set(bot, null);
   set(partTrouble, {});
   set(isInSettings, true);
+  void loadHosts();
   void loadBots();
   void loadYeses();
 }
@@ -392,18 +443,98 @@ function BotTools() {
   );
 }
 
+const CurrentHost = ({ host, signedIn }: { host: string; signedIn: boolean }) => (
+  <Row gap="xs" align="center" wrap>
+    <Text muted size="sm">Current host:</Text>
+    <Text weight="semibold" size="sm">{host}</Text>
+    {signedIn ? null : <Text tone="warning" size="sm">(not signed in)</Text>}
+  </Row>
+);
+
+function GitHubHost() {
+  const info = read(hostInfo);
+  const error = read(partTrouble).hosts;
+  const switchError = read(hostSwitchError);
+  const isSwitching = read(hostSwitching);
+  const current = info?.githubHost ?? read(overview)?.githubHost ?? read(activeHost);
+  const signedIn = info?.hosts.filter((one) => one.signedIn) ?? [];
+  const notSignedIn = info?.hosts.filter((one) => !one.signedIn) ?? [];
+  const activeIsSignedIn = signedIn.some((one) => one.host === current);
+  const activeInNotSignedIn = notSignedIn.some((one) => one.host === current);
+  const showCurrentRow = signedIn.length < 2 || !activeIsSignedIn;
+  const directTarget = signedIn.length === 1 && signedIn[0].host !== current ? signedIn[0].host : null;
+  return (
+    <Section title="GitHub host">
+      {error ? <Failure error={error} /> : null}
+      {!info && !error ? <Spinner label="Checking signed-in hosts" /> : null}
+      {info ? (
+        <>
+          {showCurrentRow ? <CurrentHost host={current} signedIn={activeIsSignedIn} /> : null}
+          {signedIn.length >= 2 ? (
+            <Select
+              label="GitHub host"
+              placeholder="Choose a GitHub host"
+              value={activeIsSignedIn ? current : undefined}
+              options={signedIn.map(({ host }) => ({ value: host, label: host }))}
+              disabled={isSwitching}
+              onChange={(next) => void switchHost(next)}
+            />
+          ) : null}
+          {directTarget ? (
+            <Row>
+              <Button size="sm" variant="solid" tone="accent" disabled={isSwitching} onPress={() => void switchHost(directTarget)}>
+                {`Switch to ${directTarget}`}
+              </Button>
+            </Row>
+          ) : null}
+          {isSwitching ? <Spinner label="Switching host" /> : null}
+          {switchError ? <Failure error={switchError} /> : null}
+          {notSignedIn.map(({ host, state }) => (
+            <Stack key={host} gap="xs">
+              <Text muted size="xs">
+                {state === 'timeout'
+                  ? `${host} is not reachable now. To sign in, run:`
+                  : `${host} is not signed in. To sign in, run:`}
+              </Text>
+              <Code block>{`gh auth login -h ${host} -s codespace`}</Code>
+            </Stack>
+          ))}
+          {activeIsSignedIn ? (
+            <Stack gap="xs">
+              <Text muted size="xs">To use another GitHub host, sign in first:</Text>
+              <Code block>{'gh auth login -h <name>.ghe.com -s codespace'}</Code>
+            </Stack>
+          ) : !activeInNotSignedIn ? (
+            <Stack gap="xs">
+              <Text muted size="xs">{`To sign in to ${current}, run:`}</Text>
+              <Code block>{`gh auth login -h ${current} -s codespace`}</Code>
+            </Stack>
+          ) : null}
+        </>
+      ) : null}
+    </Section>
+  );
+}
+
 function Settings() {
   const all = read(overview);
+  const current = all?.githubHost ?? read(activeHost);
+  const isEnterprise = current !== DEFAULT_HOST;
   return (
     <>
       <Row justify="between">
         <Heading>Settings</Heading>
         <Button size="sm" variant="outline" onPress={() => set(isInSettings, false)}>Back</Button>
       </Row>
+      <GitHubHost />
       <BotTools />
       <Yeses />
       {all ? (
-        <Text muted size="xs">{`Estimates at GitHub's prices of ${date(`${all.pricesReadOn}T12:00:00`)}, before free hours. Storage: $${all.storagePerGbMonth} a month for each GB, also while off.`}</Text>
+        <Text muted size="xs">
+          {isEnterprise
+            ? `Estimates at GitHub's prices of ${date(`${all.pricesReadOn}T12:00:00`)}. Organizations and enterprises have no free hours. Storage: $${all.storagePerGbMonth} a month for each GB, also while off.`
+            : `Estimates at GitHub's prices of ${date(`${all.pricesReadOn}T12:00:00`)}, before free hours. Storage: $${all.storagePerGbMonth} a month for each GB, also while off.`}
+        </Text>
       ) : null}
     </>
   );
@@ -412,17 +543,22 @@ function Settings() {
 function Everyday() {
   const all = read(overview);
   const error = read(trouble);
+  const current = all?.githubHost ?? read(activeHost);
+  const isEnterprise = current !== DEFAULT_HOST;
   // Of those made elsewhere only what is on, starts or stops, because that costs money.
   const elsewhere = all?.others.filter(({ state }) => ['on', 'starting', 'stopping'].includes(state)) ?? [];
   return (
     <>
-      <Row justify="between">
-        <Heading>Codespaces</Heading>
-        <Row gap="xs">
-          <IconButton icon="refresh" label="Look again" onPress={look} />
-          <IconButton icon="settings" label="Settings" onPress={openSettings} />
+      <Stack gap="none">
+        <Row justify="between">
+          <Heading>Codespaces</Heading>
+          <Row gap="xs">
+            <IconButton icon="refresh" label="Look again" onPress={look} />
+            <IconButton icon="settings" label="Settings" onPress={openSettings} />
+          </Row>
         </Row>
-      </Row>
+        {isEnterprise ? <Text muted size="xs">{current}</Text> : null}
+      </Stack>
       {error ? <Failure error={error} /> : null}
       {!all && !error ? <Spinner label="Asking GitHub" /> : null}
       {all?.codespaces.length === 0 ? (
@@ -436,7 +572,11 @@ function Everyday() {
       {all?.codespaces.map((it) => <Item key={it.name} it={it} now={all.at} what={all.busy[it.name]} />)}
       {elsewhere.map(({ name, state }, i) => <Frame key={i}><Top name={name} state={state} below="Not made by this plugin" /></Frame>)}
       {all?.codespaces.length ? (
-        <Text muted size="xs">Estimates, before free hours. <Link href="https://github.com/settings/billing">Your real bill</Link></Text>
+        isEnterprise ? (
+          <Text muted size="xs">Estimates at GitHub's list prices. Billed to your organization or enterprise.</Text>
+        ) : (
+          <Text muted size="xs">Estimates, before free hours. <Link href="https://github.com/settings/billing">Your real bill</Link></Text>
+        )
       ) : null}
     </>
   );

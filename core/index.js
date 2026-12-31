@@ -16,14 +16,14 @@ import { deleteCodespace, planDelete } from './delete.js';
 import { desktopPassword, openDesktop, showPassword } from './desktop.js';
 import { PluginError } from './errors.js';
 import { openForwards } from './forward.js';
-import { openGh } from './gh.js';
+import { openGh, signedInHosts } from './gh.js';
 import { DEFAULT_HOST, openHost } from './host.js';
 import { openNews, openUnreadable } from './news.js';
 import { newConnections } from './notice.js';
 import { isStopped, noteState, onTime, sizesOf } from './on-time.js';
 import { openProject } from './open-project.js';
 import { openOrca } from './orca.js';
-import { countOn, overview, yeses } from './overview.js';
+import { countOn, hostRecords, overview, yeses } from './overview.js';
 import { draftPlan, planHost } from './plan.js';
 import { checkPorts, closePorts } from './ports.js';
 import { goOn, keepUp, startCodespace, stopCodespace } from './power.js';
@@ -81,6 +81,12 @@ export function createCore({
     keepLauncher: (options) => keepLauncher(recordsDir, options),
     // Every host shares the installed copy of the script.
     renewConnectionScript: () => forHost(DEFAULT_HOST).connection.renew(),
+    githubHost: () => hostSetting.read(),
+    setHost: (githubHost) => hostSetting.write(githubHost),
+    hosts: () => withHost(async (scope) => ({
+      githubHost: scope.githubHost,
+      hosts: await signedInHosts(command, { now, githubHost: scope.githubHost }),
+    })),
   };
 
   // The tool server and the watch loop can make several calls as one operation.
@@ -299,6 +305,7 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
     desktopPassword: (name, options) => desktopPassword(core, name, options),
     showPassword: (name) => showPassword(core, name),
     countOn: () => countOn(core),
+    hostRecords: () => hostRecords(core),
     botTools: (id) => botTools(core, id),
     giveTools: (id) => giveTools(core, id),
     takeTools: (id) => takeTools(core, id),

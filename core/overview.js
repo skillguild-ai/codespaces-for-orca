@@ -43,6 +43,7 @@ export async function overview(core, outcomes = {}) {
   const isOff = ({ state }) => state === 'off';
   return {
     at: now.toISOString(),
+    githubHost: core.githubHost,
     pricesReadOn: PRICES_READ_ON,
     storagePerGbMonth: STORAGE_PER_GB_MONTH,
     codespaces: own.sort((a, b) => isOff(a) - isOff(b) || a.title.localeCompare(b.title)),
@@ -53,7 +54,7 @@ export async function overview(core, outcomes = {}) {
 // One that was used once is there, also when it is just starting. Null: not known.
 const hasDesktop = (desktop) => (desktop ? desktop.on || desktop.lastInputAt !== null : null);
 
-function stateOf(state, record) {
+export function stateOf(state, record) {
   const order = record && orderOf(record);
   if (order) return order.want === 'stop' ? 'stopping' : 'starting';
   if (isStopped(state)) return 'off';
@@ -139,6 +140,19 @@ function problemsOf(facts) {
 export async function countOn({ records }) {
   const read = await Promise.all((await records.ids()).map((id) => records.read(id)));
   return read.filter(({ record }) => record?.power === 'on').length;
+}
+
+export async function hostRecords({ records }) {
+  const ids = await records.ids();
+  const entries = await Promise.all(
+    ids.map(async (id) => {
+      const { status, record } = await records.read(id);
+      if (status === 'missing') return null;
+      if (status === 'unreadable') return { id: String(id), status, name: String(id), power: null, order: null };
+      return { id: String(id), status, name: record.name ?? String(id), power: record.power, order: record.order ?? null };
+    }),
+  );
+  return entries.filter(Boolean);
 }
 
 const WHAT = {
