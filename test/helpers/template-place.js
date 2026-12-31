@@ -398,10 +398,10 @@ export async function makeTemplatePlace(t, { callPort, systemPath = SYSTEM } = {
   // atEnd runs last-first: releaseGuard runs after endPlace (and before temporaryFolder removes root).
   atEnd(t, releaseGuard);
 
-  const processes = async () => {
+  const processes = async (listProcesses = everyProcess) => {
     const known = new Set([...started, ...validPids(pids), ...trackedSingles()]);
     return withChildren(
-      await everyProcess(root),
+      await listProcesses(root),
       (each) => each.pid !== process.pid && each.pid !== placeGuard?.pid && (each.marked || known.has(each.pid) || known.has(each.group)),
     );
   };
@@ -419,7 +419,7 @@ export async function makeTemplatePlace(t, { callPort, systemPath = SYSTEM } = {
       return all.length === 1 && all[0];
     }, 'exactly one keeper to run');
   /** As when the Codespace stops: every process is gone at once. */
-  const stop = async () => {
+  const stop = async ({ listProcesses = everyProcess } = {}) => {
     await waitFor(() => {
       killTracked();
       return !trackedLives();
@@ -428,7 +428,7 @@ export async function makeTemplatePlace(t, { callPort, systemPath = SYSTEM } = {
     started.clear();
     if (fs.existsSync(pids)) fs.writeFileSync(pids, '');
     await waitFor(async () => {
-      const left = await processes();
+      const left = await processes(listProcesses);
       for (const { pid } of left) {
         try {
           process.kill(pid, 'SIGKILL');
