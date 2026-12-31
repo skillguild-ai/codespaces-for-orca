@@ -36,6 +36,12 @@ It stops once and shows the command that says yes. The plugin is also in [Orca's
   gh auth refresh -h github.com -s codespace
   ```
 
+  For GitHub Enterprise Cloud with data residency (`<name>.ghe.com`), use `gh` 2.81 or newer (needed to list signed-in hosts in panel Settings) and sign in to your enterprise host with your own subdomain in place of `<name>`:
+
+  ```
+  gh auth login -h <name>.ghe.com -s codespace
+  ```
+
 - **An account of an agent tool**, the program that does the work: Claude Code, Codex, Antigravity or GitHub Copilot. At least one agent tool must be installed and signed in on your Mac, because the bot of step 2 runs there.
 - **A repository on GitHub** that you may write to. A repository is a project's folder with its history. It needs at least one commit, because an empty repository fails.
 
@@ -94,7 +100,9 @@ Your bot starts a worker there, and tells you when it is done.
 
 With more than one Codespace, say which one. Its name is in the panel.
 
-**The panel** starts and stops a Codespace, and opens its project in Orca. Behind **Settings**, the gear at the top, you choose which bots may use the plugin, and find under **Your approvals** the words of your most recent approvals of making, resizing and deleting, 20 at most, and the prices behind the estimates. The line at the bottom of Orca says how many of those that the plugin made are on. When an agent is at work, **Stop** names it and asks again.
+**The panel** starts and stops a Codespace, and opens its project in Orca. Behind **Settings**, the gear at the top, you choose the **GitHub host** and which bots may use the plugin, and find under **Your approvals** the words of your most recent approvals of making, resizing and deleting, 20 at most, and the prices behind the estimates. The line at the bottom of Orca says how many of those that the plugin made are on. When an agent is at work, **Stop** names it and asks again.
+
+**GitHub host.** The plugin defaults to `github.com` and uses one GitHub host at a time. To work on GitHub Enterprise Cloud (`<name>.ghe.com`), sign in to it with `gh` 2.81 or newer, then switch under **Settings → GitHub host** — only hosts signed in with `gh` are offered. Stop any running Codespaces on the current host in the panel before switching away. When the active host is not `github.com`, both the panel's Everyday view and the status bar at the bottom of Orca show the host name.
 
 **The desktop**, if you chose one, shows you the browser and the windows there. **Show password** shows its password for one minute. **Open desktop** makes the way there, then **Open in the browser** opens it.
 
@@ -156,6 +164,7 @@ Whatever you set, GitHub stops a Codespace after 12 hours.
 - **Free each month:** 120 core hours and 15 GB of storage with GitHub Free, 180 and 20 with GitHub Pro. A core hour is one core for one hour, so 120 are 60 hours with 2 cores. Organizations get none.
 - **Who pays:** usually you. For a repository of an organization it can be the organization. The plan says who, before your yes.
 - **Set a limit.** The plugin only estimates, and what it did not see, it does not count. The real bill is at [github.com/settings/billing](https://github.com/settings/billing). There, under **Budgets and alerts → New budget**, choose the budget for a product, then Codespaces, and switch on **Stop usage when budget limit is reached**. Without that switch GitHub only sends you a mail.
+- **On GitHub Enterprise Cloud (`<name>.ghe.com`):** Codespaces are billed to your organization or enterprise, with no personal free hours. Estimates still use GitHub's public list prices above and do not include negotiated enterprise discounts; check your organization or enterprise billing settings for actual charges.
 
 ## Safety
 
@@ -192,6 +201,7 @@ These are built, but nobody has tried them yet the way this page says it:
 - news while a bot's Home Chat is really closed. One that was open but not on screen got its letter once
 - the buttons for the desktop inside the real Orca, and the desktop in Safari or Firefox. The way to it was tried with Chrome, up to the page that asks for the password
 - an agent that uses Chrome there. Chrome was started by hand
+- a real GitHub Enterprise Cloud (`<name>.ghe.com`) host. No real GHE.com host has been tried live yet: all checks used simulated stand-ins, and live validation awaits real enterprise users
 
 ## Take it off again
 
@@ -202,9 +212,9 @@ In this order, because without the plugin only GitHub's own limits stop a Codesp
 3. **The plugin.** In **Settings → Plugins → Installed**, open **⋯** at the plugin, then **Remove…**.
 4. **Its notes.** In the Finder, choose **Go → Home**. Press ⌘⇧. (Command, Shift and the full stop) to show hidden folders, and drag the folder `.codespaces-for-orca` to the Bin. The same keys hide them again.
 5. **In your repositories.** Delete the folder `.devcontainer/orca`, if you do not want it any more.
-6. **On GitHub**, if you made a token: delete the secret `OTHER_REPOS_TOKEN` in [your settings for Codespaces](https://github.com/settings/codespaces), and the token itself. A Codespace that is on can keep the deleted secret until its next start. It is in the list of [fine-grained tokens](https://github.com/settings/personal-access-tokens) or of [classic tokens](https://github.com/settings/tokens).
+6. **On GitHub**, if you made a token: delete the secret `OTHER_REPOS_TOKEN` in [your settings for Codespaces](https://github.com/settings/codespaces), and the token itself. A Codespace that is on can keep the deleted secret until its next start. It is in the list of [fine-grained tokens](https://github.com/settings/personal-access-tokens) or of [classic tokens](https://github.com/settings/tokens). For a GHE.com host, open the same pages on your enterprise host: `https://<name>.ghe.com/settings/codespaces`, `https://<name>.ghe.com/settings/personal-access-tokens`, or `https://<name>.ghe.com/settings/tokens`.
 
-**To see that nothing is left:** [github.com/codespaces](https://github.com/codespaces) shows no Codespace that you do not want, and Orca's **Settings → Remote hosts** has no name that starts with `codespace-`.
+**To see that nothing is left:** [github.com/codespaces](https://github.com/codespaces) (and `https://<name>.ghe.com/codespaces` if you used GHE.com) shows no Codespace that you do not want, and Orca's **Settings → Remote hosts** has no name that starts with `codespace-`.
 
 ## For those who want to build along
 
