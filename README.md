@@ -24,7 +24,7 @@ It stops once and shows the command that says yes. The plugin is also in [Orca's
 
 - **A Mac.** On Windows and Linux nobody has tried it. `git` must be installed on your Mac.
 - **[Orca](https://orca.dev/docs/install)** 1.4.319 or newer. It was tested with 1.4.319 and 1.4.320, and the names of Orca's buttons, menus and settings here were checked against 1.4.319, 1.4.320 and 1.4.321. Another version can call them something else. In **Settings → General → Command line**, switch on **`orca` in other terminals**.
-- **A GitHub account**, and GitHub's command `gh` on your Mac. First [install it](https://cli.github.com). Then sign it in with the right to use Codespaces: open the app Terminal and type:
+- **A GitHub account**, and GitHub's command `gh` 2.81 or newer on your Mac (needed to list signed-in hosts in panel Settings, including on `github.com`). First [install it](https://cli.github.com). Then sign it in with the right to use Codespaces: open the app Terminal and type:
 
   ```
   gh auth login -h github.com -s codespace
@@ -36,7 +36,7 @@ It stops once and shows the command that says yes. The plugin is also in [Orca's
   gh auth refresh -h github.com -s codespace
   ```
 
-  For GitHub Enterprise Cloud with data residency (`<name>.ghe.com`), use `gh` 2.81 or newer (needed to list signed-in hosts in panel Settings) and sign in to your enterprise host with your own subdomain in place of `<name>`:
+  For GitHub Enterprise Cloud with data residency (`<name>.ghe.com`), sign in to your enterprise host with your own subdomain in place of `<name>`:
 
   ```
   gh auth login -h <name>.ghe.com -s codespace
@@ -102,7 +102,7 @@ With more than one Codespace, say which one. Its name is in the panel.
 
 **The panel** starts and stops a Codespace, and opens its project in Orca. Behind **Settings**, the gear at the top, you choose the **GitHub host** and which bots may use the plugin, and find under **Your approvals** the words of your most recent approvals of making, resizing and deleting, 20 at most, and the prices behind the estimates. The line at the bottom of Orca says how many of those that the plugin made are on. When an agent is at work, **Stop** names it and asks again.
 
-**GitHub host.** The plugin defaults to `github.com` and uses one GitHub host at a time. To work on GitHub Enterprise Cloud (`<name>.ghe.com`), sign in to it with `gh` 2.81 or newer, then switch under **Settings → GitHub host** — only hosts signed in with `gh` are offered. Stop any running Codespaces on the current host in the panel before switching away. When the active host is not `github.com`, both the panel's Everyday view and the status bar at the bottom of Orca show the host name.
+**GitHub host.** The plugin defaults to `github.com` and uses one GitHub host at a time. To work on GitHub Enterprise Cloud (`<name>.ghe.com`), sign in to it with `gh`, then switch under **Settings → GitHub host** — only hosts signed in with `gh` are offered. Stop any running Codespaces on the current host in the panel before switching away. When the active host is not `github.com`, both the panel and the status bar at the bottom of Orca show the host name.
 
 **The desktop**, if you chose one, shows you the browser and the windows there. **Show password** shows its password for one minute. **Open desktop** makes the way there, then **Open in the browser** opens it.
 
@@ -207,7 +207,7 @@ These are built, but nobody has tried them yet the way this page says it:
 
 In this order, because without the plugin only GitHub's own limits stop a Codespace:
 
-1. **The Codespaces.** Say to your bot: "Delete my Codespace, and tell me first what is only there." Do this for each one.
+1. **The Codespaces.** Say to your bot: "Delete my Codespace, and tell me first what is only there." Do this for each one. If you used more than one GitHub host, switch under **Settings → GitHub host** and repeat step 1 on each host.
 2. **The tools of your bots.** In the panel, choose **Settings**, the gear at the top. Under **Which bots may use the plugin** choose each bot, then **Take them back**.
 3. **The plugin.** In **Settings → Plugins → Installed**, open **⋯** at the plugin, then **Remove…**.
 4. **Its notes.** In the Finder, choose **Go → Home**. Press ⌘⇧. (Command, Shift and the full stop) to show hidden folders, and drag the folder `.codespaces-for-orca` to the Bin. The same keys hide them again.
