@@ -578,10 +578,12 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
   const place = await makeDue(t);
   place.world.change((state) => { state.holdAt = SEND; });
   const clock = stopTimers(t);
+  let isOver = false;
+  const passing = place.pass().finally(() => { isOver = true; });
+  passing.catch(() => {});
+  let watchTimeout;
+  const pendingTimeouts = new Set();
   try {
-    let isOver = false;
-    const passing = place.pass().finally(() => { isOver = true; });
-    passing.catch(() => {});
     await untilInRealTime(() => wasReached(place) || isOver, 'the letter to be on its way, or the pass to end');
     assert.ok(wasReached(place), 'the letter is on its way');
     const { pid } = place.world.journal().find(({ command }) => command === 'orchestration send');
@@ -592,16 +594,36 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
       .map(({ arguments: [target] }) => target);
     clock.tick(59_999);
     assert.deepEqual([groupKills(), isOver], [[], false], 'it still waits');
+    const extraTimeout = Promise.withResolvers();
+    const setFrozenTimeout = globalThis.setTimeout;
+    watchTimeout = t.mock.method(globalThis, 'setTimeout', (work, ms, ...args) => {
+      const resume = () => Reflect.apply(work, timer, args);
+      const timer = setFrozenTimeout(function (...values) {
+        pendingTimeouts.delete(resume);
+        return Reflect.apply(work, this, values);
+      }, ms, ...args);
+      pendingTimeouts.add(resume);
+      extraTimeout.resolve(ms);
+      return timer;
+    });
     clock.tick(1);
     assert.deepEqual(groupKills(), [-pid], 'it kills the mail process group at 60 seconds');
-    // Wait for the pass itself while the clock still stands. File work can outlast an idle check.
-    const { told, problems } = await noted(passing, 'the mail pass to end after the kill without another tick');
+    // Follow the pass through real I/O while the clock still stands. A new fake timeout would need another tick.
+    const completion = Promise.race([
+      passing,
+      extraTimeout.promise.then((ms) => assert.fail(`the mail pass requested another timeout after the deadline (${ms} ms)`)),
+    ]);
+    const { told, problems } = await noted(completion, 'the mail pass to end after the kill without another tick');
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' }, 'the mail process group is gone when the pass ends');
     assert.deepEqual([told, problems.length], [['cs-one stopped person'], 1]);
     assert.ok(!problems[0].includes(place.letters()[0].text.slice(0, 60)), problems[0]);
   } finally {
+    watchTimeout?.mock.restore();
     clock.letGo();
     place.world.release(SEND);
+    // Reset discards the fake timers. Let a pass held by one of them finish before test cleanup.
+    for (const resume of pendingTimeouts) resume();
+    await passing.catch(() => {});
   }
   await assertPersonHasIt(place);
 });
