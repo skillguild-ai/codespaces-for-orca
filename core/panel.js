@@ -23,6 +23,7 @@ function forPanel(value, githubHost = DEFAULT_HOST) {
 }
 // The first of these names of which something is left.
 const nameFor = (...names) => names.map((name) => shortName(name ?? '').trim()).find(Boolean);
+const displayOf = (...names) => names.map((name) => (typeof name === 'string' ? clean(name).trim() : '')).find(Boolean);
 
 // The core names the tools of the bots in its texts. A person in the panel has buttons.
 const TOOL = /codespaces?_[a-z_]+/;
@@ -56,10 +57,21 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
   // What became of the last click at each Codespace. Orca closes a panel when another part of the sidebar is
   // shown, so the panel cannot keep it.
   const outcomes = new Map();
+  // Display titles seen in overview for the active host, so busy-switch refusals match panel cards.
+  const titles = new Map();
   let shown = { on: 0, githubHost: DEFAULT_HOST }; // as in orca-plugin.json
   let activeHost = DEFAULT_HOST;
+  let hostGeneration = 0;
   let switching = false;
   let trouble;
+
+  function rememberTitles(codespaces = []) {
+    for (const { name, title } of codespaces) {
+      const label = displayOf(title);
+      if (label) titles.set(name, label);
+      else titles.delete(name);
+    }
+  }
 
   async function readBar() {
     if (typeof core.withHost === 'function') {
@@ -142,7 +154,9 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
           : ((await scope.githubHost?.()) ?? activeHost);
         if (target === currentHost) return { currentHost, same: true };
         if (busy.size > 0) {
-          const names = [...busy.keys()];
+          const records = scope.hostRecords ? await scope.hostRecords().catch(() => []) : [];
+          const recordTitles = new Map(records.map((rec) => [rec.name, rec.displayName]));
+          const names = [...new Set([...busy.keys()].map((name) => displayOf(titles.get(name), recordTitles.get(name), name)))];
           throw new PluginError('switch-busy', {
             what: `Cannot switch GitHub host while work is under way for ${names.join(', ')}.`,
             state: `The GitHub host stayed ${currentHost}.`,
@@ -160,17 +174,21 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
         : await readCurrent(core);
       if (check.same) return { githubHost: check.currentHost };
 
-      const blocking = new Set();
+      const liveTitles = new Map((check.list?.codespaces ?? []).map((cs) => [cs.name, cs.title]));
+      const blocking = new Map();
       for (const cs of check.list?.codespaces ?? []) {
-        if (cs.state !== 'off') blocking.add(cs.name);
+        if (cs.state !== 'off') blocking.set(cs.name, displayOf(cs.title, cs.name));
       }
       for (const rec of check.records ?? []) {
         if (rec.status !== 'ok' || rec.power !== 'off' || Boolean(rec.order)) {
-          blocking.add(rec.name ?? String(rec.id));
+          const key = rec.name || String(rec.id);
+          if (!blocking.has(key)) {
+            blocking.set(key, displayOf(liveTitles.get(key), rec.displayName, rec.name, String(rec.id)));
+          }
         }
       }
       if (blocking.size > 0) {
-        const names = [...blocking];
+        const names = [...new Set(blocking.values())];
         const verb = names.length === 1 ? 'is' : 'are';
         throw new PluginError('switch-blocked', {
           what: `Cannot switch GitHub host while ${names.join(', ')} ${verb} on, starting, stopping, or not known on ${check.currentHost}.`,
@@ -181,6 +199,8 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
       await core.closeDesktops();
       const switched = await core.setHost(target);
       outcomes.clear();
+      titles.clear();
+      hostGeneration += 1;
       activeHost = switched;
       await count();
       return { githubHost: switched };
@@ -203,7 +223,9 @@ export function startPanel({ core, orca, log, everyMs = 60_000 }) {
     });
   handle('overview', async () => {
     const asked = Object.fromEntries(outcomes);
+    const generation = hostGeneration;
     const answer = await core.overview(asked);
+    if (generation === hostGeneration) rememberTitles(answer.codespaces);
     for (const { name, outcome } of answer.codespaces) {
       // Not one that came meanwhile.
       if (!outcome && outcomes.get(name) === asked[name]) outcomes.delete(name);

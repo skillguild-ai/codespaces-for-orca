@@ -149,7 +149,15 @@ export async function hostRecords({ records }) {
       const { status, record } = await records.read(id);
       if (status === 'missing') return null;
       if (status === 'unreadable') return { id: String(id), status, name: String(id), power: null, order: null };
-      return { id: String(id), status, name: record.name ?? String(id), power: record.power, order: record.order ?? null };
+      const displayName = typeof record.displayName === 'string' ? short(record.displayName).trim() : '';
+      return {
+        id: String(id),
+        status,
+        name: record.name ?? String(id),
+        ...(displayName && { displayName }),
+        power: record.power,
+        order: record.order ?? null,
+      };
     }),
   );
   return entries.filter(Boolean);
