@@ -1096,7 +1096,9 @@ exec "$target" "$@"
     // Refused while pub-one is on (both GitHub Available and record power: on).
     const onRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
     isThreeParts(onRefusal.error, 'real core refusal while on');
-    assert.match(`${onRefusal.error.what} ${onRefusal.error.state} ${onRefusal.error.next}`, /pub-one/);
+    const onText = `${onRefusal.error.what} ${onRefusal.error.state} ${onRefusal.error.next}`;
+    assert.match(onText, /Public One/);
+    assert.doesNotMatch(onText, /pub-one/);
     assert.equal(await core.githubHost(), 'github.com');
 
     // Record says off, but GitHub says Unknown (stateOf -> 'not-known'): still refused while list is read!
@@ -1104,7 +1106,9 @@ exec "$target" "$@"
     world.setCodespace('pub-one', { state: 'Unknown' });
     const unknownRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
     isThreeParts(unknownRefusal.error, 'real core refusal while not-known');
-    assert.match(`${unknownRefusal.error.what} ${unknownRefusal.error.state} ${unknownRefusal.error.next}`, /pub-one/);
+    const unknownText = `${unknownRefusal.error.what} ${unknownRefusal.error.state} ${unknownRefusal.error.next}`;
+    assert.match(unknownText, /Public One/);
+    assert.doesNotMatch(unknownText, /pub-one/);
     assert.equal(await core.githubHost(), 'github.com');
 
     // Unreachable GitHub + record power: on -> refused; record power: off -> allowed!
@@ -1112,6 +1116,9 @@ exec "$target" "$@"
     await pubRecords.change(csOn.id, (rec) => ({ ...rec, power: 'on' }));
     const offlineRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
     isThreeParts(offlineRefusal.error, 'real core offline refusal');
+    const offlineText = `${offlineRefusal.error.what} ${offlineRefusal.error.state} ${offlineRefusal.error.next}`;
+    assert.match(offlineText, /Public One/);
+    assert.doesNotMatch(offlineText, /pub-one/);
     assert.equal(await core.githubHost(), 'github.com');
 
     await pubRecords.change(csOn.id, (rec) => ({ ...rec, power: 'off' }));
@@ -1128,5 +1135,441 @@ exec "$target" "$@"
     assert.deepEqual((await core.hostRecords()).map(({ id, name, power }) => ({ id, name, power })), [{ id: String(csOn.id), name: 'pub-one', power: 'off' }]);
     const routed = fs.readFileSync(journal, 'utf8').trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
     assert.ok(routed.some(([host, cmd, flag, hostname]) => host === 'example.ghe.com' && cmd === 'api' && flag === '--hostname' && hostname === 'example.ghe.com'), 'queried example.ghe.com before switching back');
+  });
+
+  // Issue 62, Part 1: click guard during in-progress switch-host.
+  test('act returns { begun: false } without invoking core actions, adding to busy, or posting acted while switch-host is in progress, and works normally afterward', async (t) => {
+    // Case A: switch-host held open in overview(), then refuses.
+    {
+      const overviewStarted = Promise.withResolvers();
+      const overviewGate = Promise.withResolvers();
+      let holdOverview = true;
+      const worker = begin(t, {
+        core: {
+          overview: () => {
+            if (holdOverview) {
+              holdOverview = false;
+              overviewStarted.resolve();
+              return overviewGate.promise;
+            }
+            return Promise.resolve({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'on' }] });
+          },
+        },
+      });
+
+      const switching = worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      await overviewStarted.promise;
+
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: false }, 'start blocked while switching');
+      assert.deepEqual(await worker.request('act', { name: TWO, what: 'stop' }), { begun: false }, 'stop blocked while switching');
+      await settle();
+      assert.deepEqual(worker.calls.filter(([method]) => ['startWithEntry', 'stop'].includes(method)), [], 'no core action invoked during switch');
+      assert.deepEqual(worker.posts, [], 'no acted event posted during switch');
+      assert.deepEqual((await worker.request('overview', {})).busy, {}, 'nothing added to busy during switch');
+
+      overviewGate.resolve({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'on' }] });
+      const refusedSwitch = await switching;
+      isThreeParts(refusedSwitch.error, 'refused switch');
+
+      // Positive contrast: once switch-host refuses, act works as normal.
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true }, 'act allowed after switch refusal');
+      const [post] = await worker.acted(1);
+      assert.equal(post.name, ONE);
+      assert.equal(post.what, 'stop');
+      assert.deepEqual(worker.calls.filter(([method]) => method === 'stop').map(([, name]) => name), [ONE]);
+    }
+
+    // Case B: switch-host held open in hostRecords(), then completes.
+    {
+      let activeHost = 'github.com';
+      const recordsStarted = Promise.withResolvers();
+      const recordsGate = Promise.withResolvers();
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: activeHost, pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'off' }] }),
+          hostRecords: () => {
+            recordsStarted.resolve();
+            return recordsGate.promise;
+          },
+        },
+      });
+
+      const switching = worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      await recordsStarted.promise;
+
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: false }, 'start blocked while awaiting hostRecords');
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: false }, 'stop blocked while awaiting hostRecords');
+      await settle();
+      assert.deepEqual((await worker.request('overview', {})).busy, {}, 'busy remains empty while awaiting hostRecords');
+      assert.deepEqual(worker.calls.filter(([method]) => ['startWithEntry', 'stop'].includes(method)), [], 'no core action invoked');
+      assert.deepEqual(worker.posts, [], 'no acted post');
+
+      recordsGate.resolve([]);
+      assert.deepEqual(await switching, { githubHost: 'example.ghe.com' });
+
+      // Positive contrast: once switch-host completes, act works as normal.
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'start' }), { begun: true }, 'act allowed after switch completion');
+      const [post] = await worker.acted(1);
+      assert.equal(post.name, ONE);
+      assert.equal(post.what, 'start');
+      assert.deepEqual(worker.calls.filter(([method]) => method === 'startWithEntry').map(([, name]) => name), [ONE]);
+    }
+  });
+
+  // Issue 62, Part 2b: busy refusal names display titles from prior overview and/or hostRecords, with fallback.
+  test('switch-host busy refusal names display titles from prior overview and hostRecords, falling back to machine name when absent or blank', async (t) => {
+    // Subcase 1: title cached from prior overview(); blank title falls back to machine name.
+    {
+      const waitOne = Promise.withResolvers();
+      const waitTwo = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [
+              { name: ONE, title: 'Alpha Workspace', state: 'on' },
+              { name: TWO, title: '   ', state: 'on' },
+            ],
+          }),
+          hostRecords: async () => [],
+          stop: (name) => (name === ONE ? waitOne.promise : waitTwo.promise),
+        },
+      });
+
+      await worker.request('overview', {});
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      assert.deepEqual(await worker.request('act', { name: TWO, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, 'busy refusal from prior overview');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.match(whole, /Alpha Workspace/, 'uses panel display title from prior overview');
+      assert.doesNotMatch(whole, new RegExp(ONE), 'omits raw machine name when display title is known');
+      assert.match(whole, new RegExp(TWO), 'falls back to machine name when title is blank');
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+
+      waitOne.resolve({ notices: [] });
+      waitTwo.resolve({ notices: [] });
+      await worker.acted(2);
+    }
+
+    // Subcase 2: no prior overview(); display title comes from hostRecords() displayName.
+    {
+      const waiting = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          hostRecords: async () => [{ id: '2', status: 'ok', name: TWO, displayName: 'Disk Backend', power: 'on', order: null }],
+          stop: () => waiting.promise,
+        },
+      });
+
+      assert.deepEqual(await worker.request('act', { name: TWO, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, 'busy refusal from hostRecords');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.match(whole, /Disk Backend/, 'uses displayName from hostRecords when no prior overview ran');
+      assert.doesNotMatch(whole, new RegExp(TWO), 'omits raw machine name when hostRecords has displayName');
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+
+      waiting.resolve({ notices: [] });
+      await worker.acted(1);
+    }
+  });
+
+  // Issue 62, Part 2c: live overview refusal uses cs.title and deduplicates against active hostRecords.
+  test('switch-host live overview refusal uses cs.title and deduplicates against active hostRecords without leaking machine name or stale disk title', async (t) => {
+    for (const state of ['on', 'starting', 'stopping', 'not-known']) {
+      for (const [label, record] of [
+        ['record without displayName', { id: '1', status: 'ok', name: ONE, power: 'on', order: null }],
+        ['record with different displayName', { id: '1', status: 'ok', name: ONE, displayName: 'Stale Disk Title', power: 'on', order: null }],
+      ]) {
+        let activeHost = 'github.com';
+        const worker = begin(t, {
+          core: {
+            githubHost: async () => activeHost,
+            setHost: async (host) => { activeHost = host; return host; },
+            overview: async () => ({
+              at: '2026-12-23T12:00:00.000Z',
+              githubHost: activeHost,
+              pricesReadOn: '2026-12-22',
+              others: [],
+              codespaces: [
+                { name: ONE, title: 'Live Panel Title', state },
+                { name: TWO, title: 'Quiet Off Box', state: 'off' },
+              ],
+            }),
+            hostRecords: async () => [
+              record,
+              { id: '2', status: 'ok', name: TWO, displayName: 'Quiet Off Box', power: 'off', order: null },
+            ],
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        isThreeParts(error, `${state} / ${label}`);
+        const whole = `${error.what} ${error.state} ${error.next}`;
+        assert.equal(whole.split('Live Panel Title').length - 1, 1, `shows live title once (${state}, ${label}): ${whole}`);
+        assert.doesNotMatch(whole, new RegExp(ONE), `omits machine name (${state}, ${label})`);
+        assert.doesNotMatch(whole, /Stale Disk Title/, `does not duplicate stale disk title (${state}, ${label})`);
+        assert.doesNotMatch(whole, /Quiet Off Box/, `omits off Codespace title (${state}, ${label})`);
+        assert.doesNotMatch(whole, new RegExp(TWO), `omits off Codespace name (${state}, ${label})`);
+        assert.equal(activeHost, 'github.com');
+        assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+      }
+    }
+  });
+
+  // Issue 62, Part 2d: record-only and offline fallback refusal title precedence and fallbacks.
+  test('switch-host record-only and offline refusals prefer live cs.title, then record displayName, then machine name, then record id', async (t) => {
+    const overviewFails = async () => { throw refused('gh-failed'); };
+
+    for (const [label, overview, records, expected, forbidden] of [
+      [
+        'overview off with live title + active record with different displayName',
+        async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: 'Live Off Title', state: 'off' }] }),
+        [{ id: '1', status: 'ok', name: ONE, displayName: 'Disk Title', power: 'on', order: null }],
+        'Live Off Title',
+        [ONE, 'Disk Title'],
+      ],
+      [
+        'overview off with live title + record with active order',
+        async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: 'Live Order Title', state: 'off' }] }),
+        [{ id: '1', status: 'ok', name: ONE, power: 'off', order: activeOrder }],
+        'Live Order Title',
+        [ONE],
+      ],
+      [
+        'overview missing Codespace + record-only displayName',
+        async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [] }),
+        [{ id: '1', status: 'ok', name: ONE, displayName: 'Disk Only Box', power: 'stopping', order: null }],
+        'Disk Only Box',
+        [ONE],
+      ],
+      [
+        'offline overview + record power on with displayName',
+        overviewFails,
+        [{ id: '1', status: 'ok', name: ONE, displayName: 'Offline On Box', power: 'on', order: null }],
+        'Offline On Box',
+        [ONE],
+      ],
+      [
+        'offline overview + record power stopping with displayName',
+        overviewFails,
+        [{ id: '1', status: 'ok', name: ONE, displayName: 'Offline Stopping Box', power: 'stopping', order: null }],
+        'Offline Stopping Box',
+        [ONE],
+      ],
+      [
+        'offline overview + record active order with displayName',
+        overviewFails,
+        [{ id: '1', status: 'ok', name: ONE, displayName: 'Offline Ordered Box', power: 'off', order: activeOrder }],
+        'Offline Ordered Box',
+        [ONE],
+      ],
+      [
+        'offline overview + record without displayName falls back to name',
+        overviewFails,
+        [{ id: '1', status: 'ok', name: ONE, power: 'on', order: null }],
+        ONE,
+        [],
+      ],
+      [
+        'offline overview + record without displayName or name falls back to id',
+        overviewFails,
+        [{ id: '42', status: 'ok', name: '', power: 'on', order: null }],
+        '42',
+        [],
+      ],
+      [
+        'offline overview + unreadable record falls back to id',
+        overviewFails,
+        [{ id: '9', status: 'unreadable', name: '9', power: null, order: null }],
+        '9',
+        [],
+      ],
+    ]) {
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview,
+          hostRecords: async () => records,
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, label);
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.ok(whole.includes(expected), `${label}: expected "${expected}" in "${whole}"`);
+      for (const bad of forbidden) {
+        assert.ok(!whole.includes(bad), `${label}: did not expect "${bad}" in "${whole}"`);
+      }
+      assert.equal(activeHost, 'github.com', label);
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), [], label);
+    }
+  });
+
+  // Issue 62, Part 2e: fallback on blank/control-only titles and sanitization of unsafe text in refusal messages.
+  test('switch-host falls back on blank or control-only titles and sanitizes foreign text in refusal titles', async (t) => {
+    const overviewFails = async () => { throw refused('gh-failed'); };
+
+    for (const blank of ['', '   ', '\t\n', '\u202e\n\u0007']) {
+      // Live overview with blank/control-only title falls back to machine name.
+      {
+        const worker = begin(t, {
+          core: {
+            overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: blank, state: 'on' }] }),
+            hostRecords: async () => [],
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        isThreeParts(error, `live blank ${inspect(blank)}`);
+        assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(ONE), `live blank ${inspect(blank)}`);
+      }
+
+      // Offline hostRecords with blank/control-only displayName falls back to machine name, or to id when name is empty.
+      for (const [record, expected] of [
+        [{ id: '1', status: 'ok', name: ONE, displayName: blank, power: 'on', order: null }, ONE],
+        [{ id: '42', status: 'ok', name: '', displayName: blank, power: 'on', order: null }, '42'],
+      ]) {
+        const worker = begin(t, {
+          core: {
+            overview: overviewFails,
+            hostRecords: async () => [record],
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        isThreeParts(error, `offline blank ${inspect(blank)} -> ${expected}`);
+        assert.ok(`${error.what} ${error.state} ${error.next}`.includes(expected), `offline blank ${inspect(blank)} -> ${expected}`);
+      }
+    }
+
+    // Foreign/unsafe text in titles is sanitized in live, offline, and busy refusal messages.
+    const unsafe = `Dev\nBox\u202e \u001b[31mred\u001b[0m ${madeUpToken('gho_')} https://evil.example/a?b=1 somebody@private.example`;
+    const checkSanitized = (error, label) => {
+      isThreeParts(error, label);
+      assert.match(error.what, /Dev\s+Box/, `${label}: keeps safe title text`);
+      assert.doesNotMatch(error.what, new RegExp(ONE), `${label}: omits raw machine name`);
+      assert.doesNotMatch(error.what, /[\p{C}\u2028\u2029]/u, `${label}: no control chars`);
+      assert.doesNotMatch(error.what, /evil\.example|private\.example/i, `${label}: strips links and addresses`);
+      assert.ok(error.what.length <= 1_000, `${label}: bounded length`);
+    };
+
+    // Live overview refusal
+    {
+      const worker = begin(t, {
+        core: {
+          overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
+          hostRecords: async () => [],
+        },
+      });
+      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'live unsafe title');
+    }
+
+    // Offline hostRecords refusal
+    {
+      const worker = begin(t, {
+        core: {
+          overview: overviewFails,
+          hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, displayName: unsafe, power: 'on', order: null }],
+        },
+      });
+      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'offline unsafe title');
+    }
+
+    // Busy refusal with cached unsafe title
+    {
+      const waiting = Promise.withResolvers();
+      const worker = begin(t, {
+        core: {
+          overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
+          hostRecords: async () => [],
+          stop: () => waiting.promise,
+        },
+      });
+      await worker.request('overview', {});
+      await worker.request('act', { name: ONE, what: 'stop' });
+      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'busy unsafe title');
+      waiting.resolve({ notices: [] });
+      await worker.acted(1);
+    }
+  });
+
+  // Issue 62, Part 2f: host switch clears cached titles so previous host titles do not leak across hosts.
+  test('switch-host clears cached titles so previous host titles do not leak to a Codespace with the same machine name on the new host', async (t) => {
+    let activeHost = 'github.com';
+    let overviewDown = false;
+    let currentRecords = [];
+    let currentStop = Promise.withResolvers();
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        overview: async () => {
+          if (overviewDown) throw refused('gh-failed');
+          return {
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: activeHost === 'github.com' ? [{ name: ONE, title: 'Old Public Title', state: 'off' }] : [],
+          };
+        },
+        hostRecords: async () => currentRecords,
+        stop: () => currentStop.promise,
+      },
+    });
+
+    // Populate title cache on github.com and confirm it is used before switching.
+    await worker.request('overview', {});
+    assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+    const beforeSwitch = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+    isThreeParts(beforeSwitch.error, 'busy refusal before host switch');
+    const beforeText = `${beforeSwitch.error.what} ${beforeSwitch.error.state} ${beforeSwitch.error.next}`;
+    assert.match(beforeText, /Old Public Title/, 'cached title used on github.com before switch');
+    assert.doesNotMatch(beforeText, new RegExp(ONE));
+
+    currentStop.resolve({ notices: [] });
+    await worker.acted(1);
+
+    // Switch to example.ghe.com succeeds.
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'example.ghe.com' }), { githubHost: 'example.ghe.com' });
+    assert.equal(activeHost, 'example.ghe.com');
+
+    // On example.ghe.com, a Codespace with the same machine name ONE has no overview/displayName yet: old title must not leak on busy refusal.
+    currentStop = Promise.withResolvers();
+    assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+    const afterBusy = await worker.request('switch-host', { githubHost: 'github.com' });
+    isThreeParts(afterBusy.error, 'busy refusal on new host');
+    const afterBusyText = `${afterBusy.error.what} ${afterBusy.error.state} ${afterBusy.error.next}`;
+    assert.doesNotMatch(afterBusyText, /Old Public Title/, 'previous host title does not leak into busy refusal on new host');
+    assert.match(afterBusyText, new RegExp(ONE), 'falls back to machine name on new host');
+
+    currentStop.resolve({ notices: [] });
+    await worker.acted(2);
+
+    // Also verify offline record-only refusal on new host does not leak previous host title.
+    overviewDown = true;
+    currentRecords = [{ id: '99', status: 'ok', name: ONE, power: 'on', order: null }];
+    const afterOffline = await worker.request('switch-host', { githubHost: 'github.com' });
+    isThreeParts(afterOffline.error, 'offline refusal on new host');
+    const afterOfflineText = `${afterOffline.error.what} ${afterOffline.error.state} ${afterOffline.error.next}`;
+    assert.doesNotMatch(afterOfflineText, /Old Public Title/, 'previous host title does not leak into offline refusal on new host');
+    assert.match(afterOfflineText, new RegExp(ONE), 'falls back to machine name in offline refusal on new host');
   });
 });
