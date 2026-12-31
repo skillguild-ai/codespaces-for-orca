@@ -486,8 +486,9 @@ test('AC4: startOwned() closes fd 3 before execing the target', async (t) => {
   fs.writeFileSync(
     checkFd,
     `#!/bin/sh
-if { : <&1; } 2>/dev/null; then fd1=open; else fd1=closed; fi
-if { : <&3; } 2>/dev/null; then fd3=open; else fd3=closed; fi
+# Subshell keeps a bad-fd redirection error on special built-in ':' from aborting POSIX dash.
+if (: <&1) 2>/dev/null; then fd1=open; else fd1=closed; fi
+if (: <&3) 2>/dev/null; then fd3=open; else fd3=closed; fi
 printf 'fd1=%s\\nfd3=%s\\n' "$fd1" "$fd3" > ${shQuote(outFile)}
 `,
     { mode: 0o755 },
