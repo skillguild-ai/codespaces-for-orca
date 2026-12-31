@@ -69,12 +69,21 @@ home() {
   if [ -z "$said" ]; then done_with home; else note home failed "$said"; fi
 }
 
-# Git's sign-in for github.com, in a file of its own that your settings include: first our helper, then GitHub's
-# own from the settings of the system, then the ones that you set for all addresses. The empty entry clears git's
-# list, in which GitHub's stands first. When you have a sign-in of your own for github.com, or took GitHub's
-# away with an empty entry, nothing of this is there.
+# Git's sign-in for the Codespace's GitHub host, in a file of its own that your settings include: first our
+# helper, then GitHub's own from the settings of the system, then the ones that you set for all addresses.
+# The empty entry clears git's list, in which GitHub's stands first. A sign-in of your own for that host
+# or an empty entry that removes GitHub's helper takes precedence.
 sign_in() (
-  key=credential.https://github.com ours=$image/git-sign-in.sh list=$HOME/.local/state/orca-template/git-sign-in
+  export LC_ALL=C
+  local server host host_pattern
+  local valid_host='^(github\.com|[a-z0-9]([a-z0-9-]*[a-z0-9])?\.ghe\.com)$'
+  server=$(printf '%s' "${GITHUB_SERVER_URL:-https://github.com}" | tr '[:upper:]' '[:lower:]')
+  [[ $server == https://* ]] || exit
+  host=${server#https://}
+  host=${host%/}
+  [[ $host =~ $valid_host ]] || exit
+  host_pattern=${host//./\\.}
+  key=credential.https://$host ours=$image/git-sign-in.sh list=$HOME/.local/state/orca-template/git-sign-in
   files=("${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "$HOME/.gitconfig") # as git reads them
   [ -x "$ours" ] || exit
   exec 9>"$state/sign-in.lock"
@@ -88,7 +97,7 @@ sign_in() (
       [ ! -e "$file" ] || git config --file "$file" --fixed-value --unset-all include.path "$list"
     done
   }
-  if settings '^credential\.(https://)?([^/]*@)?github\.com(/.*)?\.helper$' | grep -vF "$list"$'\t' ||
+  if settings "^credential\.(https://)?([^/]*@)?$host_pattern(/.*)?\.helper$" | grep -vF "$list"$'\t' ||
     settings '^credential\.helper$' | grep 'credential\.helper *$'; then
     leave_out
     rm -f "$list"
@@ -107,7 +116,7 @@ sign_in() (
 
   # Our line comes after your helpers, or git asks those itself too, and gives them our token to keep. So it is
   # written at the end of the file: git would put it under the first [include] that is there.
-  [[ $(settings '^credential\.(https://github\.com\.)?helper$' | tail -n 1) != "$list"$'\t'* ]] || exit
+  [[ $(settings "^credential\.(https://$host_pattern\.)?helper$" | tail -n 1) != "$list"$'\t'* ]] || exit
   leave_out
   file=${files[1]}
   [ -e "$file" ] || [ ! -e "${files[0]}" ] || file=${files[0]}

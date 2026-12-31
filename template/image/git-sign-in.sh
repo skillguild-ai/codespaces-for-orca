@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gives git a sign-in for other repositories on github.com than the Codespace's own.
+# Gives git a sign-in for other repositories on the Codespace's GitHub host.
 #
 # GitHub's own helper on a Codespace gives git the Codespace's token for every repository, also for those
 # that this token does not reach. If you stored a token of your own as the Codespaces secret
@@ -46,7 +46,7 @@ may() {
   [ -n "$1" ] || return
   [ "$2" = read ] || service=git-receive-pack
   basic=$(printf '%s:%s' "$name" "$1" | base64 | tr -d '\n')
-  [ "$(answer "Basic $basic" "https://github.com/$path.git/info/refs?service=$service")" = 200 ]
+  [ "$(answer "Basic $basic" "https://$github_host/$path.git/info/refs?service=$service")" = 200 ]
 }
 
 give() { [ -z "$1" ] || printf 'username=%s\npassword=%s\n' "$name" "$1"; }
@@ -57,6 +57,20 @@ give_own() { github_answers || give "$own"; }
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
+read_github_origin() {
+  local server expected
+  local valid_host='^(github\.com|[a-z0-9]([a-z0-9-]*[a-z0-9])?\.ghe\.com)$'
+  server=$(lower "${GITHUB_SERVER_URL:-https://github.com}")
+  [[ $server == https://* ]] || return 1
+  github_host=${server#https://}
+  github_host=${github_host%/}
+  [[ $github_host =~ $valid_host ]] || return 1
+  expected=https://api.$github_host
+  github_api=$(lower "${GITHUB_API_URL:-$expected}")
+  github_api=${github_api%/}
+  [ "$github_api" = "$expected" ]
+}
+
 get() {
   local line protocol='' host='' path='' whole repository
   while IFS= read -r line && [ -n "$line" ]; do
@@ -66,7 +80,7 @@ get() {
       path=*) path=$(lower "${line#*=}") ;;
     esac
   done
-  [ "$protocol" = https ] && [ "$host" = github.com ] || return
+  [ "$protocol" = https ] && [ "$host" = "$github_host" ] || return
   whole=${path#/}
   [[ $whole =~ ^([a-z0-9._-]+)/([a-z0-9._-]+)(/.*)?$ ]] || return # after the name, git-lfs has more
   path=${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}
@@ -88,7 +102,7 @@ get() {
 state() {
   [ -n "$yours" ] || { echo no-token && return; }
   [[ $yours =~ ^[A-Za-z0-9_]+$ ]] || { echo not-valid && return; } # no token of GitHub, and no text for curl
-  case $(answer "Bearer $yours" https://api.github.com/user) in
+  case $(answer "Bearer $yours" "$github_api/user") in
     200) echo valid ;;
     401) echo not-valid ;;
     *) echo not-known ;;
@@ -118,6 +132,10 @@ case ${1:-} in
     ;;
   *) exit 0 ;;
 esac
+if ! read_github_origin; then
+  [ "$1" != state ] || echo not-known
+  exit 0
+fi
 yours=$(secret OTHER_REPOS_TOKEN)
 yours=${yours:-$(secret GH_TOKEN)}
 own=${GITHUB_TOKEN:-$(secret GITHUB_TOKEN)}
