@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { inspect } from 'node:util';
-import { assertNothingOf, elsewhere, failsWith, gitHubTime, HOUR, madeUpToken, makeWorld, MINUTE, RANGER, SECOND, START } from './helpers/world.js';
+import { createCore } from '../core/index.js';
+import * as overviewModule from '../core/overview.js';
+import { openRecords, recordsDirectory } from '../core/records.js';
+import { assertNothingOf, elsewhere, failsWith, gitHubTime, HOUR, madeUpToken, makeWorld, MINUTE, RANGER, SECOND, START, temporaryFolder } from './helpers/world.js';
 
 // Here a month begins 13 hours earlier than in UTC, so that a month by the time of the computer shows.
 process.env.TZ = 'Pacific/Auckland';
@@ -78,8 +81,8 @@ describe('overview', { concurrency: 6 }, () => {
       'not-ours-3': { record: null },
       'not-ours-4': { state: 'Shutdown', record: null },
     });
-    const { at, pricesReadOn, storagePerGbMonth, others, codespaces, ...rest } = await world.core().overview();
-    assert.deepEqual([at, pricesReadOn, storagePerGbMonth, rest], [START, '2026-12-22', 0.07, {}]);
+    const { at, githubHost, pricesReadOn, storagePerGbMonth, others, codespaces, ...rest } = await world.core().overview();
+    assert.deepEqual([at, githubHost, pricesReadOn, storagePerGbMonth, rest], [START, 'github.com', '2026-12-22', 0.07, {}]);
     assert.deepEqual(others.toSorted((one, other) => one.name.localeCompare(other.name)), [{ name: 'not-ours-3', state: 'on' }, { name: 'not-ours-4', state: 'off' }]);
     const none = { hasDesktop: null, desktop: null, problems: [], outcome: null };
     const [works, { isEstimate, ...sleeps }, ...more] = codespaces;
@@ -99,8 +102,11 @@ describe('overview', { concurrency: 6 }, () => {
 
   test('no Codespace at all: the date of the prices and the price of storage are there all the same, for the first one', async (t) => {
     const { world } = await make(t, {});
-    const { at, pricesReadOn, storagePerGbMonth, codespaces, others } = await world.core().overview();
-    assert.deepEqual({ at, pricesReadOn, storagePerGbMonth, codespaces, others }, { at: START, pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, codespaces: [], others: [] });
+    const { at, githubHost, pricesReadOn, storagePerGbMonth, codespaces, others } = await world.core().overview();
+    assert.deepEqual(
+      { at, githubHost, pricesReadOn, storagePerGbMonth, codespaces, others },
+      { at: START, githubHost: 'github.com', pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, codespaces: [], others: [] },
+    );
   });
 
   test('the state: an order that is not finished comes first, then what GitHub says; the same words for one made elsewhere', async (t) => {
@@ -379,5 +385,150 @@ describe('the problems in the overview', { concurrency: 6 }, () => {
     const words = JSON.stringify([of('on').problems, of('stuck').problems]);
     assertNothingOf(token, words, 'the problems');
     assert.doesNotMatch(words, /private\.example|sign-in\.example/);
+  });
+});
+
+describe('Group 5: githubHost in overview, hostRecords, stateOf, and core host methods', { concurrency: 4 }, () => {
+  const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
+
+  async function fakeGhForHosts(t, payload) {
+    const root = await temporaryFolder(t);
+    const command = path.join(root, 'gh');
+    const script = path.join(root, 'gh.cjs');
+    fs.writeFileSync(command, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(script, String.raw`
+const argv = process.argv.slice(2);
+if (argv.includes('--help')) {
+  process.stdout.write('--no-refresh\n--json\n--active\n');
+} else if (argv[0] === 'auth' && argv[1] === 'status') {
+  process.stdout.write(${JSON.stringify(JSON.stringify({ hosts: payload }))});
+} else {
+  process.stderr.write('unexpected gh call: ' + argv.join(' ') + '\n');
+  process.exitCode = 2;
+}
+`);
+    return command;
+  }
+
+  test('overview returns the active GHE.com githubHost and reads only that host’s records', async (t) => {
+    const cs = elsewhere(11, { name: 'enterprise-one', displayName: 'Enterprise One', state: 'Available' });
+    const world = await makeWorld(t, { codespaces: [cs], allows: [] });
+    const gh = path.join(world.root, 'route-gh');
+    const journal = path.join(world.root, 'routing.tsv');
+    fs.writeFileSync(journal, '');
+    fs.writeFileSync(gh, `#!/bin/sh
+printf '%s\t%s\t%s\t%s\n' "$GH_HOST" "$1" "$2" "$3" >> ${quote(journal)}
+if [ "$GH_HOST" != "example.ghe.com" ]; then
+  echo "Unexpected GH_HOST: $GH_HOST" >&2
+  exit 1
+fi
+if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = example.ghe.com ]; then
+  shift 3
+  exec ${quote(world.gh)} api --hostname github.com "$@"
+fi
+exec ${quote(world.gh)} "$@"
+`, { mode: 0o755 });
+    const core = world.core({ gh });
+    assert.equal(await core.githubHost(), 'github.com');
+    assert.equal(await core.setHost('Example.GHE.COM'), 'example.ghe.com');
+    assert.equal(await core.githubHost(), 'example.ghe.com');
+
+    const gheDir = recordsDirectory(world.recordsDir, 'example.ghe.com');
+    fs.mkdirSync(gheDir, { recursive: true });
+    fs.writeFileSync(path.join(gheDir, `${cs.id}.json`), JSON.stringify(recordOf(cs, { githubHost: 'example.ghe.com' })));
+    // A github.com record with the same ID must not interfere with example.ghe.com.
+    fs.mkdirSync(world.recordsDir, { recursive: true });
+    fs.writeFileSync(path.join(world.recordsDir, `${cs.id}.json`), JSON.stringify(recordOf({ ...cs, name: 'public-one', display_name: 'Public One' })));
+
+    const answer = await core.overview();
+    assert.equal(answer.githubHost, 'example.ghe.com');
+    assert.deepEqual(answer.codespaces.map(({ name, title }) => [name, title]), [['enterprise-one', 'Enterprise One']]);
+    assert.deepEqual(answer.others, []);
+    const routed = fs.readFileSync(journal, 'utf8').trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
+    assert.deepEqual(routed, [['example.ghe.com', 'api', '--hostname', 'example.ghe.com']]);
+  });
+
+  test('hostRecords returns ok and unreadable records for the active host only, with power and order', async (t) => {
+    const root = await temporaryFolder(t);
+    const activeOrder = { id: 'a1b2c3d4e5f60718', want: 'start', at: ago(MINUTE), by: 'person', code: 'asked', text: 'Somebody asked.' };
+    const pubRecords = openRecords(root, () => new Date(START), undefined, 'github.com');
+    const gheRecords = openRecords(root, () => new Date(START), undefined, 'example.ghe.com');
+
+    assert.deepEqual(await overviewModule.hostRecords({ records: pubRecords }), []);
+
+    await pubRecords.change(1, () => ({ id: 1, name: 'pub-on', power: 'on' }));
+    await pubRecords.change(2, () => ({ id: 2, name: 'pub-off', power: 'off' }));
+    await pubRecords.change(3, () => ({ id: 3, name: 'pub-ordered', power: 'off', order: activeOrder }));
+    fs.writeFileSync(path.join(recordsDirectory(root, 'github.com'), '4.json'), '{"id":4');
+
+    await gheRecords.change(10, () => ({ id: 10, githubHost: 'example.ghe.com', name: 'ghe-stopping', power: 'stopping' }));
+
+    const pubList = (await overviewModule.hostRecords({ records: pubRecords })).toSorted((a, b) => Number(a.id) - Number(b.id));
+    assert.equal(pubList.length, 4);
+    assert.deepEqual(pubList.slice(0, 3), [
+      { id: '1', status: 'ok', name: 'pub-on', power: 'on', order: null },
+      { id: '2', status: 'ok', name: 'pub-off', power: 'off', order: null },
+      { id: '3', status: 'ok', name: 'pub-ordered', power: 'off', order: activeOrder },
+    ]);
+    assert.equal(pubList[3].id, '4');
+    assert.equal(pubList[3].status, 'unreadable');
+    assert.equal(typeof pubList[3].name, 'string');
+    assert.ok(pubList[3].name.length > 0);
+    assert.equal(pubList[3].power, null);
+    assert.equal(pubList[3].order, null);
+
+    const gheList = await overviewModule.hostRecords({ records: gheRecords });
+    assert.deepEqual(gheList, [
+      { id: '10', status: 'ok', name: 'ghe-stopping', power: 'stopping', order: null },
+    ]);
+  });
+
+  test('stateOf is exported and classifies GitHub state with order precedence', () => {
+    const order = (want) => ({ order: { id: 'a1b2c3d4e5f60718', want, at: ago(MINUTE), by: 'person', code: 'asked', text: 'Somebody asked.' } });
+    assert.equal(overviewModule.stateOf('Available', { power: 'on' }), 'on');
+    assert.equal(overviewModule.stateOf('Shutdown', { power: 'off' }), 'off');
+    assert.equal(overviewModule.stateOf('Unknown', { power: 'off' }), 'not-known');
+    assert.equal(overviewModule.stateOf('Unavailable', { power: 'off' }), 'not-known');
+    assert.equal(overviewModule.stateOf('Queued', { power: 'off' }), 'starting');
+    assert.equal(overviewModule.stateOf('ShuttingDown', { power: 'on' }), 'stopping');
+    assert.equal(overviewModule.stateOf('Shutdown', order('start')), 'starting');
+    assert.equal(overviewModule.stateOf('Available', order('stop')), 'stopping');
+  });
+
+  test('createCore exposes githubHost, setHost, hosts, and hostRecords scoped to the active host', async (t) => {
+    const recordsDir = await temporaryFolder(t);
+    const gh = await fakeGhForHosts(t, {
+      'example.ghe.com': [{ active: true, state: 'success' }],
+      'github.com': [{ active: true, state: 'success' }],
+    });
+    const core = createCore({ recordsDir, gh, now: () => new Date(START) });
+
+    assert.equal(await core.githubHost(), 'github.com');
+    assert.deepEqual(await core.hosts(), {
+      githubHost: 'github.com',
+      hosts: [
+        { host: 'github.com', signedIn: true, state: 'success' },
+        { host: 'example.ghe.com', signedIn: true, state: 'success' },
+      ],
+    });
+
+    await openRecords(recordsDir, () => new Date(START), undefined, 'github.com').change(1, () => ({ id: 1, name: 'pub-one', power: 'off' }));
+    await openRecords(recordsDir, () => new Date(START), undefined, 'example.ghe.com').change(2, () => ({ id: 2, githubHost: 'example.ghe.com', name: 'ghe-one', power: 'on' }));
+
+    assert.deepEqual(await core.hostRecords(), [{ id: '1', status: 'ok', name: 'pub-one', power: 'off', order: null }]);
+
+    await failsWith(core.setHost('git.corp.example'), 'bad-host');
+    assert.equal(await core.githubHost(), 'github.com');
+
+    assert.equal(await core.setHost('example.ghe.com'), 'example.ghe.com');
+    assert.equal(await core.githubHost(), 'example.ghe.com');
+    assert.deepEqual(await core.hosts(), {
+      githubHost: 'example.ghe.com',
+      hosts: [
+        { host: 'github.com', signedIn: true, state: 'success' },
+        { host: 'example.ghe.com', signedIn: true, state: 'success' },
+      ],
+    });
+    assert.deepEqual(await core.hostRecords(), [{ id: '2', status: 'ok', name: 'ghe-one', power: 'on', order: null }]);
   });
 });

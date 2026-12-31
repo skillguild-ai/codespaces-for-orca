@@ -45,7 +45,7 @@ const unknown = { ...on, name: 'unknown-5h2c', title: 'hello again', bot: null, 
 const soonGone = { ...off, deletesAt: at(2 * 24 * HOUR) };
 const noDate = { ...off, name: 'no-date-8k3w', title: 'docs-site old', deletesAt: null };
 const withList = (codespaces: object[], others: object[] = []) => ({
-  requests: { overview: { at: at(0), pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, codespaces, others, busy: {} } },
+  requests: { overview: { at: at(0), githubHost: 'github.com', pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, codespaces, others, busy: {} } },
 });
 
 export default defineCheck({

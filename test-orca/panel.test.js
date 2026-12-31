@@ -43,11 +43,11 @@ afterEach(async () => {
  * of the last click at each, as with the real one.
  */
 function makeWorker(codespaces, more = {}) {
-  const worker = { codespaces, others: [], pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, busy: {}, outcomes: {}, asked: [], ...more };
+  const worker = { codespaces, others: [], githubHost: 'github.com', pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, busy: {}, outcomes: {}, asked: [], ...more };
   const forget = (name) => { worker.outcomes = { ...worker.outcomes, [name]: undefined }; };
   const answers = {
     overview: () => ({
-      at: worker.at ?? new Date().toISOString(), pricesReadOn: worker.pricesReadOn, storagePerGbMonth: worker.storagePerGbMonth, others: worker.others, busy: worker.busy,
+      at: worker.at ?? new Date().toISOString(), githubHost: worker.githubHost, pricesReadOn: worker.pricesReadOn, storagePerGbMonth: worker.storagePerGbMonth, others: worker.others, busy: worker.busy,
       codespaces: worker.codespaces.map((one) => ({ ...one, outcome: worker.outcomes[one.name] ?? null })),
     }),
     act({ name, what }) {
@@ -63,6 +63,11 @@ function makeWorker(codespaces, more = {}) {
     yeses: () => ({ yeses: [{ what: 'deleted', name: 'old-x5v7wq9r', words: 'yes, throw it away', at: '2026-12-20T19:02:00.000Z' }] }),
     bots: () => ({ bots: [{ id: 'bot-1', name: 'Ranger' }, { id: 'bot-2', name: 'Scout' }] }),
     tools: ({ what }) => ({ hasTools: what === 'give', isOwn: what === 'give' }),
+    hosts: () => ({ githubHost: worker.githubHost, hosts: [{ host: worker.githubHost, signedIn: true, state: 'success' }] }),
+    'switch-host': ({ githubHost }) => {
+      worker.githubHost = githubHost;
+      return { githubHost };
+    },
     ...more.answers,
   };
   const requests = Object.fromEntries(Object.keys(answers).map((name) => [name, (input) => {
@@ -168,16 +173,24 @@ const NOT_OURS = 'Not made by this plugin';
 const WORDS_OF = { on: ['On', 'success'], starting: ['Starting', 'accent'], stopping: ['Stopping', 'accent'] };
 const shownElsewhere = (name, state = 'on') => [name, ...WORDS_OF[state], false, [name, NOT_OURS]];
 const headings = () => panel.findAll({ type: 'Heading' }).map(({ text }) => text);
+const HOST = 'GitHub host';
 const BOTS = 'Which bots may use the plugin';
 const APPROVALS = 'Your approvals';
-/** One of the two parts of Settings: the frame with this title. */
+/** One of the three parts of Settings: the frame with this title. */
 const part = (title) => frames().find((frame) => panel.findAll({ type: 'Heading' }).some((one) => inside(frame, one) && one.text === title && one.props.level === 2)) ?? assert.fail(`no part "${title}": ${all()}`);
 const partText = (title) => part(title).text.replace(/\s/g, ' ');
 const spinnersIn = (title) => panel.findAll({ type: 'Spinner' }).filter((one) => inside(part(title), one)).length;
-const choice = () => panel.find({ role: 'combobox' }) ?? panel.find({ role: 'radiogroup' }) ?? assert.fail(`no choice of a bot: ${all()}`);
+const choice = () => panel.findAll({ role: 'combobox' }).find((one) => inside(part(BOTS), one)) ?? panel.find({ role: 'radiogroup' }) ?? assert.fail(`no choice of a bot: ${all()}`);
+const hostChoice = () => panel.findAll({ role: 'combobox' }).find((one) => inside(part(HOST), one)) ?? null;
+const hostButtons = () => panel.findAll({ role: 'button' }).filter((one) => inside(part(HOST), one)).map(nameOf);
+const hasNoTextInput = () => assert.deepEqual(
+  [panel.findAll({ role: 'textbox' }), every().filter(({ type }) => ['Input', 'Textarea'].includes(type))],
+  [[], []],
+  'no text input in Settings',
+);
 /** The button in the empty list. */
 const CHOOSE = 'Choose which bot may use the plugin';
-const isInSettings = () => assert.deepEqual([headings(), frames().length], [['Settings', BOTS, APPROVALS], 2]);
+const isInSettings = () => assert.deepEqual([headings(), frames().length], [['Settings', HOST, BOTS, APPROVALS], 3]);
 const isEveryday = () => assert.deepEqual(headings(), ['Codespaces']);
 const SINCE_NOT_KNOWN = 'Since when it is on is not known. GitHub stops it 12 hours after its start.';
 
@@ -283,7 +296,7 @@ test('there is none, or only ones made elsewhere: the title says which, the sent
     const before = worker.asked.length;
     await press(CHOOSE);
     isInSettings();
-    assert.deepEqual(worker.asked.slice(before).map(([name]) => name).sort(), ['bots', 'yeses'], 'and nothing else');
+    assert.deepEqual(worker.asked.slice(before).map(([name]) => name).sort(), ['bots', 'hosts', 'yeses'], 'and nothing else');
     isWell();
     await panel.unmount();
   }
@@ -525,7 +538,7 @@ test('"Settings" stands in place of the Codespaces, "Back" brings them back as t
     await press('Settings');
     isInSettings();
     isUnfolded();
-    assert.deepEqual([part(BOTS).path, part(APPROVALS).path], frames().map(({ path }) => path));
+    assert.deepEqual([part(HOST).path, part(BOTS).path, part(APPROVALS).path], frames().map(({ path }) => path));
     assert.deepEqual([buttons(), panel.findAll({ type: 'Button' }).map(nameOf), fields()], [['Back'], ['Back'], []]);
     assert.deepEqual([panel.findAll({ type: 'EmptyState' }), panel.findAll({ type: 'Badge' })], [[], []]);
     hasNot(all(), 'hello world', 'docs site', 'elsewhere-1', NOT_OURS, 'Your real bill', MAKE_ONE);
@@ -541,23 +554,23 @@ test('"Settings" stands in place of the Codespaces, "Back" brings them back as t
   }
 });
 
-test('the bots and the approvals are asked for each time Settings opens, once each, and at no other time; no bot is asked for its tools, and "Back" asks nothing at all', async () => {
+test('the bots, hosts and approvals are asked for each time Settings opens, once each, and at no other time; no bot is asked for its tools, and "Back" asks nothing at all', async () => {
   const worker = makeWorker([on()]);
   await show(worker);
-  const asked = () => ['bots', 'yeses', 'tools'].map(worker.count);
+  const asked = () => ['bots', 'hosts', 'yeses', 'tools'].map(worker.count);
   await pass(MINUTE);
   await press('Look again');
-  assert.deepEqual(asked(), [0, 0, 0]);
+  assert.deepEqual(asked(), [0, 0, 0, 0]);
   for (const times of [1, 2]) {
     const before = worker.asked.length;
     await press('Settings');
-    assert.deepEqual(worker.asked.slice(before).map(([name]) => name).sort(), ['bots', 'yeses'], 'and nothing else');
+    assert.deepEqual(worker.asked.slice(before).map(([name]) => name).sort(), ['bots', 'hosts', 'yeses'], 'and nothing else');
     await pass(MINUTE);
     const atBack = worker.asked.length;
     await press('Back');
     assert.deepEqual(worker.asked.slice(atBack), []);
     await pass(MINUTE);
-    assert.deepEqual(asked(), [times, times, 0]);
+    assert.deepEqual(asked(), [times, times, times, 0]);
   }
   isWell();
 });
@@ -793,8 +806,13 @@ test('a password that is still on its way at "Back" is there when it comes, for 
 });
 
 test('an answer for Settings that comes after "Back" changes nothing in the everyday view', async () => {
-  const good = { bots: { bots: [{ id: 'bot-1', name: 'Ranger' }] }, yeses: { yeses: [] }, tools: { hasTools: true, isOwn: true } };
-  const failed = { bots: { error: ERROR }, yeses: { error: ERROR }, tools: { error: ERROR } };
+  const good = {
+    bots: { bots: [{ id: 'bot-1', name: 'Ranger' }] },
+    hosts: { githubHost: 'github.com', hosts: [{ host: 'github.com', signedIn: true, state: 'success' }] },
+    yeses: { yeses: [] },
+    tools: { hasTools: true, isOwn: true },
+  };
+  const failed = { bots: { error: ERROR }, hosts: { error: ERROR }, yeses: { error: ERROR }, tools: { error: ERROR } };
   for (const answers of [good, failed]) {
     const worker = makeWorker([on()]);
     await show(worker);
@@ -807,12 +825,12 @@ test('an answer for Settings that comes after "Back" changes nothing in the ever
     const tools = hold(worker, 'tools');
     const chosen = await soon(() => panel.select(choice(), 'bot-2'));
     const left = await soon(() => press('Back'));
-    const [bots, yeses] = [hold(worker, 'bots'), hold(worker, 'yeses')];
+    const [bots, hosts, yeses] = [hold(worker, 'bots'), hold(worker, 'hosts'), hold(worker, 'yeses')];
     const opened = await soon(() => press('Settings'));
     const leftAgain = await soon(() => press('Back'));
-    assert.deepEqual([tools.length, bots.length, yeses.length], [1, 1, 1], 'all three are on their way');
+    assert.deepEqual([tools.length, bots.length, hosts.length, yeses.length], [1, 1, 1, 1], 'all four are on their way');
     isSame();
-    for (const [held, name] of [[tools, 'tools'], [bots, 'bots'], [yeses, 'yeses']]) {
+    for (const [held, name] of [[tools, 'tools'], [bots, 'bots'], [hosts, 'hosts'], [yeses, 'yeses']]) {
       await soon(() => held[0].resolve(answers[name]));
       isSame();
     }
@@ -871,7 +889,7 @@ test('an error shows its three parts, and the last list stays; the next good ans
 
 // Issue 15 reported a stuck "On for 0 min". These tests simulate answers that overlap the next look.
 /** An answer as the worker gives it at this moment, with these Codespaces. */
-const answerNow = (codespaces) => ({ at: new Date().toISOString(), pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, others: [], busy: {}, codespaces });
+const answerNow = (codespaces, githubHost = 'github.com') => ({ at: new Date().toISOString(), githubHost, pricesReadOn: '2026-12-22', storagePerGbMonth: 0.07, others: [], busy: {}, codespaces });
 /** One that was started at NOW. */
 const started = (more = {}) => on({ since: new Date(NOW).toISOString(), endsAt: new Date(NOW + 12 * HOUR).toISOString(), ...more });
 const labelOf = (title) => bars(title).map(([label]) => label).join(' | ');
@@ -1654,16 +1672,17 @@ test('each opening of Settings is fresh, by the gear and by the button: no bot i
   ])) {
     const worker = makeWorker([], { answers });
     await show(worker);
-    /** Opens it with both answers held, and gives all that stands there. */
+    /** Opens it with all answers held, and gives all that stands there. */
     const open = async () => {
-      const held = { bots: hold(worker, 'bots'), yeses: hold(worker, 'yeses') };
+      const held = { bots: hold(worker, 'bots'), hosts: hold(worker, 'hosts'), yeses: hold(worker, 'yeses') };
       const opened = await soon(() => press(way));
       isInSettings();
-      assert.deepEqual([spinnersIn(BOTS), spinnersIn(APPROVALS), buttons(), panel.find({ role: 'combobox' })], [1, 1, ['Back'], null]);
-      return { held, opened, seen: [partText(BOTS), partText(APPROVALS)] };
+      assert.deepEqual([spinnersIn(HOST), spinnersIn(BOTS), spinnersIn(APPROVALS), buttons(), panel.find({ role: 'combobox' })], [1, 1, 1, ['Back'], null]);
+      return { held, opened, seen: [partText(HOST), partText(BOTS), partText(APPROVALS)] };
     };
     const first = await open();
     first.held.bots[0].resolve((answers.bots ?? (() => ({ bots: [{ id: 'bot-1', name: 'Ranger' }, { id: 'bot-2', name: 'Scout' }] })))());
+    first.held.hosts[0].resolve({ githubHost: 'github.com', hosts: [{ host: 'github.com', signedIn: true, state: 'success' }] });
     first.held.yeses[0].resolve((answers.yeses ?? (() => ({ yeses: [{ what: 'deleted', name: 'old-x5v7wq9r', words: 'yes, throw it away', at: '2026-12-20T19:02:00.000Z' }] })))());
     await first.opened.done;
     if (answers.tools) await panel.select(choice(), 'bot-2');
@@ -1674,10 +1693,11 @@ test('each opening of Settings is fresh, by the gear and by the button: no bot i
     const second = await open();
     assert.deepEqual(second.seen, first.seen, 'as at the very first opening');
     second.held.bots[0].resolve({ bots: [{ id: 'bot-2', name: 'Scout' }] });
+    second.held.hosts[0].resolve({ githubHost: 'github.com', hosts: [{ host: 'github.com', signedIn: true, state: 'success' }] });
     second.held.yeses[0].resolve({ yeses: [] });
     await second.opened.done;
     assert.deepEqual([panel.valueOf(choice()), choice().props.options.map(({ label }) => label), buttons()], ['', ['Scout'], ['Back']]);
-    assert.deepEqual([spinnersIn(BOTS), spinnersIn(APPROVALS)], [0, 0]);
+    assert.deepEqual([spinnersIn(HOST), spinnersIn(BOTS), spinnersIn(APPROVALS)], [0, 0, 0]);
     has(partText(APPROVALS), 'Nothing yet.');
     hasNot(all(), 'This bot', 'yes, throw it away', ERROR.what);
     assert.equal(worker.count('tools'), answers.tools ? 1 : 0, 'no bot is asked by itself');
@@ -1822,5 +1842,372 @@ test('the panel and the real worker understand each other: what gh refuses stand
     await worker?.deactivate();
     Object.assign(process.env, { HOME, PATH });
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---- Group 5: GitHub Enterprise Cloud (GHE.com) host label, billing wording, and Settings host switcher
+
+test('Everyday view on GHE.com shows a muted host label under Codespaces and enterprise billing footer without personal billing link; github.com stays unchanged', async () => {
+  await show(makeWorker([on(), off()], { githubHost: 'example.ghe.com' }));
+  isWell();
+  isEveryday();
+  const isOutside = (one) => !frames().some((frame) => inside(frame, one));
+  const outsideTexts = panel.findAll({ type: 'Text' }).filter(isOutside).map(({ text }) => text);
+  assert.ok(outsideTexts.some((text) => text === 'example.ghe.com'), `host label outside cards: ${outsideTexts}`);
+  isMuted(every()[0], 'example.ghe.com');
+  const footer = "Estimates at GitHub's list prices. Billed to your organization or enterprise.";
+  assert.equal(outsideTexts.at(-1), footer);
+  isMuted(every()[0], footer);
+  hasNot(all(), 'before free hours', 'https://github.com/settings/billing', 'Your real bill');
+  assert.deepEqual(panel.findAll({ type: 'Link' }), []);
+
+  // Empty state on GHE.com still shows the muted host label and no billing footer.
+  await panel.unmount();
+  await show(makeWorker([], { githubHost: 'example.ghe.com' }));
+  isMuted(every()[0], 'example.ghe.com');
+  hasNot(all(), 'Estimates', 'before free hours', 'Your real bill');
+  assert.deepEqual(panel.findAll({ type: 'Link' }), []);
+
+  // Contrast: github.com shows no host label and keeps personal billing footer + link.
+  await panel.unmount();
+  await show(makeWorker([on()], { githubHost: 'github.com' }));
+  hasNot(panel.findAll({ type: 'Text' }).filter(isOutside).map(({ text }) => text).join(' '), 'github.com');
+  assert.deepEqual(panel.findAll({ type: 'Link' }).map(({ text, props }) => [text, props.href]), [['Your real bill', 'https://github.com/settings/billing']]);
+  isWell();
+});
+
+test('Settings price note on GHE.com omits "before free hours" and states organizations and enterprises have no free hours', async () => {
+  for (const [codespaces, pricesReadOn, storagePerGbMonth] of [
+    [[on()], '2026-12-22', 0.07],
+    [[], '2027-02-03', 0.09],
+  ]) {
+    await show(makeWorker(codespaces, { githubHost: 'example.ghe.com', pricesReadOn, storagePerGbMonth }));
+    await press('Settings');
+    isInSettings();
+    const outside = panel.findAll({ type: 'Text' }).filter((one) => !frames().some((frame) => inside(frame, one)));
+    assert.equal(outside.length, 1, `one price note outside the three sections: ${outside.map(({ text }) => text)}`);
+    const note = outside[0].text;
+    isMuted(every()[0], note);
+    has(note, 'Organizations and enterprises have no free hours.', `$${storagePerGbMonth}`);
+    hasNot(note, 'before free hours');
+    assert.deepEqual(panel.findAll({ type: 'Link' }), []);
+    isWell();
+    await panel.unmount();
+  }
+});
+
+test('Settings draws Bots, Approvals, and price note at once while only GitHub host waits for hosts; a hosts error stays inside GitHub host', async () => {
+  const worker = makeWorker([on()]);
+  await show(worker);
+  const heldHosts = hold(worker, 'hosts');
+  const opened = await soon(() => press('Settings'));
+  isInSettings();
+  assert.deepEqual([spinnersIn(HOST), spinnersIn(BOTS), spinnersIn(APPROVALS)], [1, 0, 0]);
+  assert.ok(choice(), 'bot Select is already rendered while hosts is pending');
+  has(partText(APPROVALS), 'yes, throw it away');
+  has(all(), "Estimates at GitHub's prices of Dec 22, 2026");
+  hasNoTextInput();
+
+  await soon(() => heldHosts[0].resolve({ error: ERROR }));
+  await opened.done;
+  assert.deepEqual([spinnersIn(HOST), spinnersIn(BOTS), spinnersIn(APPROVALS)], [0, 0, 0]);
+  has(partText(HOST), ...Object.values(ERROR));
+  hasNot(partText(BOTS), ERROR.what);
+  hasNot(partText(APPROVALS), ERROR.what);
+  assert.ok(choice());
+  has(partText(APPROVALS), 'yes, throw it away');
+  hasNoTextInput();
+  isWell();
+});
+
+test('Settings GitHub host with 2+ signed-in hosts shows Select with only signed-in options, placeholder command without example.ghe.com, and no text input', async () => {
+  const worker = makeWorker([on()], {
+    answers: {
+      hosts: () => ({
+        githubHost: 'github.com',
+        hosts: [
+          { host: 'github.com', signedIn: true, state: 'success' },
+          { host: 'alpha.ghe.com', signedIn: true, state: 'success' },
+          { host: 'beta.ghe.com', signedIn: true, state: 'error' },
+          { host: 'offline.ghe.com', signedIn: false, state: 'error' },
+        ],
+      }),
+    },
+  });
+  await show(worker);
+  await press('Settings');
+  isInSettings();
+  hasNoTextInput();
+
+  const select = hostChoice();
+  assert.ok(select, `host Select in ${partText(HOST)}`);
+  assert.equal(select.label, 'GitHub host');
+  assert.equal(panel.valueOf(select), 'github.com');
+  assert.deepEqual(select.props.options.map(({ value }) => value), ['github.com', 'alpha.ghe.com', 'beta.ghe.com']);
+  has(partText(HOST), 'gh auth login -h <name>.ghe.com -s codespace', 'gh auth login -h offline.ghe.com -s codespace');
+  hasNot(partText(HOST), 'example.ghe.com');
+  isWell();
+});
+
+test('Settings GitHub host with 1 matching signed-in host shows compact current host, no Select or switch button, no text input, and placeholder command', async () => {
+  for (const activeHost of ['github.com', 'acme.ghe.com']) {
+    const worker = makeWorker([on()], { githubHost: activeHost });
+    await show(worker);
+    await press('Settings');
+    isInSettings();
+    hasNoTextInput();
+    assert.equal(hostChoice(), null, `no Select for single matching host ${activeHost}`);
+    assert.deepEqual(hostButtons(), [], `no switch button for single matching host ${activeHost}`);
+    has(partText(HOST), `Current host: ${activeHost}`, 'gh auth login -h <name>.ghe.com -s codespace');
+    hasNot(partText(HOST), 'example.ghe.com');
+    isWell();
+    await panel.unmount();
+  }
+});
+
+test('Settings GitHub host with 1 signed-in host differing from active host shows not-signed-in notice, direct Switch button, and deduplicated sign-in command', async () => {
+  for (const [label, hostList] of [
+    ['active host absent from list', [{ host: 'example.ghe.com', signedIn: true, state: 'success' }]],
+    ['active host listed as not signed in', [{ host: 'github.com', signedIn: false, state: 'error' }, { host: 'example.ghe.com', signedIn: true, state: 'success' }]],
+  ]) {
+    const worker = makeWorker([on()], {
+      githubHost: 'github.com',
+      answers: {
+        hosts: () => ({ githubHost: worker.githubHost, hosts: hostList }),
+      },
+    });
+    await show(worker);
+    await press('Settings');
+    isInSettings();
+    hasNoTextInput();
+    assert.equal(hostChoice(), null, label);
+    assert.ok(hostButtons().includes('Switch to example.ghe.com'), `${label}: ${hostButtons()}`);
+    has(partText(HOST), 'github.com', /not signed in/i);
+    const loginCmd = 'gh auth login -h github.com -s codespace';
+    assert.equal(partText(HOST).split(loginCmd).length - 1, 1, `${label}: sign-in command shown once in ${partText(HOST)}`);
+    hasNot(partText(HOST), '<name>.ghe.com');
+
+    worker.codespaces = [on({ name: 'ghe-1', title: 'enterprise app' })];
+    await press('Switch to example.ghe.com');
+    assert.deepEqual(worker.of('switch-host'), [{ githubHost: 'example.ghe.com' }], label);
+    await press('Back');
+    isMuted(every()[0], 'example.ghe.com');
+    cardOf('enterprise app');
+    isWell();
+    await panel.unmount();
+  }
+});
+
+test('Settings GitHub host with 0 signed-in hosts shows current host not signed in, no switcher, active-host sign-in command, and no text input', async () => {
+  for (const activeHost of ['github.com', 'acme.ghe.com']) {
+    const worker = makeWorker([on()], {
+      githubHost: activeHost,
+      answers: { hosts: () => ({ githubHost: activeHost, hosts: [] }) },
+    });
+    await show(worker);
+    await press('Settings');
+    isInSettings();
+    hasNoTextInput();
+    assert.equal(hostChoice(), null, activeHost);
+    assert.deepEqual(hostButtons(), [], activeHost);
+    has(partText(HOST), activeHost, /not signed in/i, `gh auth login -h ${activeHost} -s codespace`);
+    hasNot(partText(HOST), '<name>.ghe.com', 'example.ghe.com');
+    isWell();
+    await panel.unmount();
+  }
+});
+
+test('Settings GitHub host shows per-host sign-in command for each not-signed-in host and "not reachable now" only for timeout', async () => {
+  const withTimeout = makeWorker([on()], {
+    answers: {
+      hosts: () => ({
+        githubHost: 'github.com',
+        hosts: [
+          { host: 'github.com', signedIn: true, state: 'success' },
+          { host: 'alpha.ghe.com', signedIn: false, state: 'error' },
+          { host: 'beta.ghe.com', signedIn: false, state: 'refresh_expired' },
+          { host: 'gamma.ghe.com', signedIn: false, state: 'timeout' },
+        ],
+      }),
+    },
+  });
+  await show(withTimeout);
+  await press('Settings');
+  hasNoTextInput();
+  const textWithTimeout = partText(HOST);
+  has(
+    textWithTimeout,
+    'gh auth login -h alpha.ghe.com -s codespace',
+    'gh auth login -h beta.ghe.com -s codespace',
+    'gh auth login -h gamma.ghe.com -s codespace',
+    /not reachable now/i,
+    'gh auth login -h <name>.ghe.com -s codespace',
+  );
+  hasNot(textWithTimeout, 'example.ghe.com');
+  isWell();
+  await panel.unmount();
+
+  // Contrast: without any timeout host, "not reachable now" is absent.
+  const withoutTimeout = makeWorker([on()], {
+    answers: {
+      hosts: () => ({
+        githubHost: 'github.com',
+        hosts: [
+          { host: 'github.com', signedIn: true, state: 'success' },
+          { host: 'alpha.ghe.com', signedIn: false, state: 'error' },
+          { host: 'beta.ghe.com', signedIn: false, state: 'refresh_expired' },
+        ],
+      }),
+    },
+  });
+  await show(withoutTimeout);
+  await press('Settings');
+  has(partText(HOST), 'gh auth login -h alpha.ghe.com -s codespace', 'gh auth login -h beta.ghe.com -s codespace');
+  hasNot(partText(HOST), /not reachable now/i);
+  isWell();
+});
+
+test('successful switch clears old overview, errors, and password, fences in-flight overview from old host, and reloads overview and yeses', async () => {
+  const twoHosts = () => ({
+    githubHost: worker.githubHost,
+    hosts: [
+      { host: 'github.com', signedIn: true, state: 'success' },
+      { host: 'alpha.ghe.com', signedIn: true, state: 'success' },
+    ],
+  });
+  const worker = makeWorker([on(), off()], {
+    answers: {
+      hosts: twoHosts,
+      yeses: () => ({
+        yeses: worker.githubHost === 'alpha.ghe.com'
+          ? [{ what: 'made', name: 'ghe-1', words: 'yes on enterprise', at: '2026-12-22T10:00:00.000Z' }]
+          : [{ what: 'deleted', name: 'old-x5v7wq9r', words: 'yes, throw it away', at: '2026-12-20T19:02:00.000Z' }],
+      }),
+    },
+  });
+  await show(worker);
+  // Populate password and a panel-local error on github.com.
+  await press('Show password');
+  assert.deepEqual(fields('hello world'), [PASSWORD]);
+  worker.answers = { ...worker.answers, act: () => ({ error: ERROR }) };
+  await press('Start');
+  has(cardOf('docs site').text, ERROR.what);
+  worker.answers = { hosts: twoHosts, yeses: worker.answers.yeses };
+
+  await press('Settings');
+  has(partText(APPROVALS), 'yes, throw it away');
+
+  // Start an in-flight overview for the old host before switching.
+  const heldOverviews = hold(worker, 'overview');
+  await soon(null, MINUTE);
+  assert.equal(heldOverviews.length, 1, 'old-host overview is in flight');
+
+  const switching = await soon(() => panel.select(hostChoice(), 'alpha.ghe.com'));
+  assert.deepEqual(worker.of('switch-host'), [{ githubHost: 'alpha.ghe.com' }]);
+  assert.equal(heldOverviews.length, 2, 'new-host overview requested after switch');
+
+  // Resolve the stale old-host overview first: it must be fenced and dropped.
+  await soon(() => heldOverviews[0].resolve(answerNow([on({ title: 'stale github.com app' })], 'github.com')));
+  // Resolve the new-host overview.
+  await soon(() => heldOverviews[1].resolve(answerNow([on({ name: 'ghe-1', title: 'enterprise app', repository: 'acme/app' })], 'alpha.ghe.com')));
+  await switching.done;
+
+  has(partText(APPROVALS), 'yes on enterprise');
+  hasNot(partText(APPROVALS), 'yes, throw it away');
+  has(all(), 'Organizations and enterprises have no free hours.');
+  hasNot(all(), 'before free hours');
+
+  await press('Back');
+  isEveryday();
+  isMuted(every()[0], 'alpha.ghe.com');
+  cardOf('enterprise app');
+  has(all(), "Estimates at GitHub's list prices. Billed to your organization or enterprise.");
+  hasNot(all(), 'hello world', 'docs site', 'stale github.com app', PASSWORD, ERROR.what, 'Your real bill');
+  assert.deepEqual(fields(), []);
+  isWell();
+});
+
+test('refused switch shows the three-part error in GitHub host and keeps old host and overview intact', async () => {
+  const refusal = {
+    what: 'Stop hello-x5v7wq9r before switching GitHub hosts.',
+    state: 'The GitHub host is still github.com.',
+    next: 'Stop it in the panel first, then try again.',
+  };
+  const worker = makeWorker([on()], {
+    answers: {
+      hosts: () => ({
+        githubHost: 'github.com',
+        hosts: [
+          { host: 'github.com', signedIn: true, state: 'success' },
+          { host: 'alpha.ghe.com', signedIn: true, state: 'success' },
+        ],
+      }),
+      'switch-host': () => ({ error: refusal }),
+    },
+  });
+  await show(worker);
+  await press('Settings');
+  await panel.select(hostChoice(), 'alpha.ghe.com');
+
+  has(partText(HOST), refusal.what, refusal.state, refusal.next);
+  hasNot(partText(BOTS), refusal.what);
+  hasNot(partText(APPROVALS), refusal.what);
+  assert.equal(panel.valueOf(hostChoice()), 'github.com');
+  hasNoTextInput();
+
+  await press('Back');
+  isEveryday();
+  cardOf('hello world');
+  hasNot(all(), 'alpha.ghe.com');
+  assert.deepEqual(panel.findAll({ type: 'Link' }).map(({ props }) => props.href), ['https://github.com/settings/billing']);
+  isWell();
+});
+
+test('a stale hosts answer from an earlier opening of Settings is ignored', async () => {
+  const staleGood = {
+    githubHost: 'github.com',
+    hosts: [
+      { host: 'github.com', signedIn: true, state: 'success' },
+      { host: 'stale.ghe.com', signedIn: true, state: 'success' },
+    ],
+  };
+  const freshGood = {
+    githubHost: 'github.com',
+    hosts: [
+      { host: 'github.com', signedIn: true, state: 'success' },
+      { host: 'fresh.ghe.com', signedIn: true, state: 'success' },
+    ],
+  };
+  for (const [old, now] of [[staleGood, freshGood], [{ error: ERROR }, freshGood], [staleGood, { error: ERROR }]]) {
+    for (const when of ['before it opens again', 'before the answer of now', 'after the answer of now']) {
+      const where = `hosts: ${old.error ? 'error' : 'list'} ${when}`;
+      const worker = makeWorker([on()]);
+      await show(worker);
+      const held = hold(worker, 'hosts');
+      const waiting = [await soon(() => press('Settings')), await soon(() => press('Back'))];
+      assert.equal(held.length, 1, `${where}: hosts asked on first opening of Settings`);
+      const comes = (moment) => when === moment && soon(() => held[0].resolve(old));
+      await comes('before it opens again');
+      waiting.push(await soon(() => press('Settings')));
+      await comes('before the answer of now');
+      assert.equal(spinnersIn(HOST), 1, `${where}: still waiting`);
+      hasNot(partText(HOST), 'stale.ghe.com', ERROR.what);
+      assert.equal(hostChoice(), null, `${where}: no stale host Select`);
+
+      await soon(() => held[1].resolve(now));
+      await comes('after the answer of now');
+      await Promise.all(waiting.map(({ done }) => done));
+      assert.equal(spinnersIn(HOST), 0, where);
+      hasNot(partText(HOST), 'stale.ghe.com');
+      if (now.error) {
+        has(partText(HOST), ...Object.values(ERROR));
+      } else {
+        assert.deepEqual(hostChoice().props.options.map(({ value }) => value), ['github.com', 'fresh.ghe.com'], where);
+        hasNot(partText(HOST), ERROR.what);
+      }
+      assert.equal(held.length, 2);
+      isWell();
+      await panel.unmount();
+    }
   }
 });

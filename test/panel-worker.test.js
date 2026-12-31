@@ -13,12 +13,12 @@ import { shortName } from '../core/foreign-text.js';
 import { openRecords } from '../core/records.js';
 import { settle, stopTimers } from './helpers/clock.js';
 import { untilQuiet } from './helpers/quiet.js';
-import { assertNoToken, atEnd, madeUpToken, until } from './helpers/world.js';
+import { assertNoToken, atEnd, elsewhere, madeUpToken, makeWorld, RANGER, START, until } from './helpers/world.js';
 
 const test = it;
 // Only the tests fail when the module cannot be loaded, each with the reason.
 const { startPanel } = await import('../core/panel.js').catch((error) => ({ startPanel() { throw error; } }));
-const REQUESTS = ['act', 'bots', 'dismiss', 'overview', 'password', 'tools', 'yeses'];
+const REQUESTS = ['act', 'bots', 'dismiss', 'hosts', 'overview', 'password', 'switch-host', 'tools', 'yeses'];
 const PASSWORD = 'q7RtZ2mK';
 const [ONE, TWO] = ['one-x5v7wq9r', 'two-x5v7wq9r'];
 const ADDRESS = 'http://127.0.0.1:46080/vnc.html';
@@ -63,7 +63,11 @@ function begin(t, { core: made = {}, call, everyMs = 3_600_000 } = {}) {
   const seen = makeOrca(call);
   const calls = [];
   const usual = {
-    overview: async () => ({ at: '2026-12-23T12:00:00.000Z', pricesReadOn: '2026-12-22', others: [], codespaces: [] }),
+    githubHost: async () => 'github.com',
+    setHost: async (host) => host,
+    hosts: async () => ({ githubHost: 'github.com', hosts: [{ host: 'github.com', signedIn: true, state: 'success' }] }),
+    hostRecords: async () => [],
+    overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [] }),
     startWithEntry: async () => ({ status: 'on', notices: [] }),
     stop: async () => ({ status: 'stopped', notices: [] }),
     openProject: async () => ({ shown: true }),
@@ -79,7 +83,7 @@ function begin(t, { core: made = {}, call, everyMs = 3_600_000 } = {}) {
     showPanel: async () => {},
   };
   const core = Object.fromEntries(Object.entries({ ...usual, ...made }).map(([name, work]) => [name, async (...args) => {
-    if (!['overview', 'countOn'].includes(name)) calls.push([name, ...args]);
+    if (!['overview', 'countOn', 'githubHost'].includes(name)) calls.push([name, ...args]);
     return work(...args);
   }]));
   core.onDesktopEnd = (listener) => { seen.desktopEnds = (name) => listener({ name }); };
@@ -606,7 +610,7 @@ test('an old Orca without panels and commands: the status bar works, and nothing
   const seen = makeOrca();
   const { panels, commands, ...old } = seen.orca;
   let desktopEnds;
-  const end = startPanel({ core: { countOn: async () => 1, closeDesktops: async () => {}, onDesktopEnd: (listener) => { desktopEnds = listener; } }, orca: old, log: seen.write, everyMs: 3_600_000 });
+  const end = startPanel({ core: { githubHost: async () => 'github.com', countOn: async () => 1, closeDesktops: async () => {}, onDesktopEnd: (listener) => { desktopEnds = listener; } }, orca: old, log: seen.write, everyMs: 3_600_000 });
   atEnd(t, end);
   await until(() => seen.bar.length === 1, 'the status bar');
   desktopEnds?.({ name: ONE });
@@ -685,5 +689,444 @@ describe('the manifest and the files of the panel', () => {
       }
     };
     walk(new URL('panel.tsx', root));
+  });
+});
+
+// ---- Group 5: status bar host display, dynamic OUR_LINKS, hosts, and switch-host safety
+
+describe('Group 5: status bar host display and dynamic OUR_LINKS', () => {
+  const EVERY = 30;
+
+  test('status bar omits github.com on github.com, includes githubHost in text and tooltip on GHE.com, and updates immediately on startup even with 0 on', async (t) => {
+    const clock = stopTimers(t);
+    let count = 0;
+    const ghe = begin(t, {
+      everyMs: EVERY,
+      core: {
+        githubHost: async () => 'example.ghe.com',
+        countOn: async () => count,
+      },
+    });
+    await settle();
+    assert.equal(ghe.bar.length, 1, 'initial GHE status bar update with 0 on');
+    assert.equal(ghe.bar[0].id, 'codespaces');
+    assert.equal(ghe.bar[0].text, 'No Codespace on · example.ghe.com');
+    assert.match(ghe.bar[0].tooltip, /example\.ghe\.com/);
+
+    clock.tick(EVERY * 3);
+    await settle();
+    assert.equal(ghe.bar.length, 1, 'no duplicate update when count and host stay unchanged');
+
+    for (const [next, expected] of [[1, '1 Codespace on · example.ghe.com'], [2, '2 Codespaces on · example.ghe.com'], [0, 'No Codespace on · example.ghe.com']]) {
+      count = next;
+      clock.tick(EVERY);
+      await settle();
+      assert.equal(ghe.bar.at(-1).text, expected);
+      assert.match(ghe.bar.at(-1).tooltip, /example\.ghe\.com/);
+    }
+
+    // Contrast: on github.com, neither text nor tooltip includes github.com.
+    const pub = begin(t, { core: { githubHost: async () => 'github.com', countOn: async () => 1 } });
+    await settle();
+    assert.equal(pub.bar.length, 1, 'github.com status bar update');
+    assert.equal(pub.bar[0].text, '1 Codespace on');
+    assert.doesNotMatch(pub.bar[0].text, /github\.com/);
+    assert.doesNotMatch(pub.bar[0].tooltip, /github\.com/);
+  });
+
+  test('status bar updates immediately on switch-host even when count stays 0', async (t) => {
+    let activeHost = 'github.com';
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        countOn: async () => 0,
+      },
+    });
+    await settle();
+    assert.deepEqual(worker.bar, [], 'manifest already shows 0 on github.com');
+
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'example.ghe.com' }), { githubHost: 'example.ghe.com' });
+    await settle();
+    assert.equal(worker.bar.length, 1, 'immediate bar update after switch to GHE.com');
+    assert.equal(worker.bar[0].text, 'No Codespace on · example.ghe.com');
+    assert.match(worker.bar[0].tooltip, /example\.ghe\.com/);
+
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'github.com' }), { githubHost: 'github.com' });
+    await settle();
+    assert.equal(worker.bar.length, 2, 'immediate bar update after switch back to github.com');
+    assert.equal(worker.bar[1].text, 'No Codespace on');
+    assert.doesNotMatch(worker.bar[1].tooltip, /example\.ghe\.com|github\.com/);
+  });
+
+  test('OUR_LINKS allows only the active host /codespaces link plus githubstatus and cli.github.com, and updates on switch', async (t) => {
+    let activeHost = 'example.ghe.com';
+    let nextText = '';
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        yeses: async () => { throw refused('made-up', { next: nextText }); },
+      },
+    });
+
+    const ownGhe = 'Look at https://example.ghe.com/codespaces. Or at https://www.githubstatus.com, or get it (https://cli.github.com).';
+    nextText = ownGhe;
+    assert.equal((await worker.request('yeses', {})).error.next, ownGhe);
+
+    for (const bad of [
+      'https://github.com/codespaces',
+      'https://other.ghe.com/codespaces',
+      'https://example.ghe.com/codespaces/made-up',
+      'https://example.ghe.com.evil.example/codespaces',
+      'https://example-ghe-com/codespaces',
+      'https://example.ghe.com/octo-person',
+    ]) {
+      nextText = `Look at ${bad} for it.`;
+      const { error } = await worker.request('yeses', {});
+      assert.doesNotMatch(error.next, /https?:|github\.com|other\.ghe|evil|made-up|octo/, `stripped on example.ghe.com: ${bad}`);
+      assert.match(error.next, /^Look at .* for it\.$/);
+    }
+
+    // Switch to github.com: now github.com/codespaces is allowed and example.ghe.com/codespaces is stripped.
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'github.com' }), { githubHost: 'github.com' });
+    nextText = 'Look at https://github.com/codespaces for it.';
+    assert.equal((await worker.request('yeses', {})).error.next, 'Look at https://github.com/codespaces for it.');
+    nextText = 'Look at https://example.ghe.com/codespaces for it.';
+    const stripped = (await worker.request('yeses', {})).error.next;
+    assert.doesNotMatch(stripped, /https?:|example\.ghe\.com/, 'example.ghe.com/codespaces stripped when active host is github.com');
+  });
+});
+
+describe('Group 5: hosts and switch-host requests', () => {
+  const activeOrder = { id: 'a1b2c3d4e5f60718', want: 'start', at: '2026-12-23T11:59:00.000Z', by: 'person', code: 'asked', text: 'Somebody asked.' };
+
+  test('hosts returns core.hosts() and wraps failures into three-part errors keeping cli.github.com link', async (t) => {
+    const payload = {
+      githubHost: 'github.com',
+      hosts: [
+        { host: 'github.com', signedIn: true, state: 'success' },
+        { host: 'example.ghe.com', signedIn: false, state: 'timeout' },
+      ],
+    };
+    const good = begin(t, { core: { hosts: async () => payload } });
+    assert.deepEqual(await good.request('hosts', {}), payload);
+
+    const oldGh = new PluginError('gh-too-old', {
+      what: 'Your version of gh is too old to list signed-in hosts (gh 2.81 or newer is needed).',
+      state: 'No host list was read.',
+      next: 'Update gh to 2.81 or newer from https://cli.github.com and try again.',
+    });
+    const bad = begin(t, { core: { hosts: async () => { throw oldGh; } } });
+    const { error } = await bad.request('hosts', {});
+    isThreeParts(error, 'hosts failure');
+    assert.match(error.what, /2\.81/);
+    assert.match(error.next, /https:\/\/cli\.github\.com/);
+  });
+
+  test('switch-host rejects invalid hosts without calling setHost or closeDesktops', async (t) => {
+    const worker = begin(t);
+    for (const bad of ['', null, undefined, 123, 'https://example.ghe.com', 'git.corp.example', 'a.b.ghe.com', 'example.ghe.com:443', 'example.ghe.com/path']) {
+      const answer = await worker.request('switch-host', { githubHost: bad });
+      isThreeParts(answer.error, `invalid host ${inspect(bad)}`);
+    }
+    assert.deepEqual(worker.calls, []);
+  });
+
+  test('switch-host is a no-op when already on that host, even with Codespaces on or busy, and keeps outcomes', async (t) => {
+    const waiting = Promise.withResolvers();
+    let seenOutcomes;
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => 'example.ghe.com',
+        overview: async (outcomes) => {
+          seenOutcomes = structuredClone(outcomes);
+          return { at: '2026-12-23T12:00:00.000Z', githubHost: 'example.ghe.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'on', outcome: outcomes?.[ONE] ?? null }] };
+        },
+        hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, power: 'on', order: null }],
+        startWithEntry: async () => ({ status: 'on', notices: [{ code: 'n', text: 'Made up: a notice.' }] }),
+        stop: () => waiting.promise,
+      },
+    });
+    await worker.request('act', { name: ONE, what: 'start' });
+    await worker.acted(1);
+    await worker.request('act', { name: TWO, what: 'stop' });
+    worker.calls.length = 0;
+
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'Example.GHE.COM' }), { githubHost: 'example.ghe.com' });
+    assert.deepEqual(worker.calls, [], 'no setHost or closeDesktops on no-op');
+    await worker.request('overview', {});
+    assert.ok(seenOutcomes?.[ONE]?.notices?.includes('Made up: a notice.'), 'outcomes preserved on no-op');
+
+    waiting.resolve({ notices: [] });
+    await worker.acted(2);
+  });
+
+  test('switch-host refuses while busy is non-empty, naming busy Codespaces, without switching, closing desktops, or clearing outcomes', async (t) => {
+    const waiting = Promise.withResolvers();
+    let activeHost = 'github.com';
+    let seenOutcomes;
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        overview: async (outcomes) => {
+          seenOutcomes = structuredClone(outcomes);
+          return { at: '2026-12-23T12:00:00.000Z', githubHost: activeHost, pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'off', outcome: outcomes?.[ONE] ?? null }] };
+        },
+        startWithEntry: async () => ({ status: 'on', notices: [{ code: 'n', text: 'Made up: kept outcome.' }] }),
+        stop: () => waiting.promise,
+      },
+    });
+    await worker.request('act', { name: ONE, what: 'start' });
+    await worker.acted(1);
+    await worker.request('act', { name: TWO, what: 'stop' });
+    worker.calls.length = 0;
+
+    const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+    isThreeParts(error, 'busy refusal');
+    assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(TWO));
+    assert.equal(activeHost, 'github.com');
+    assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    await worker.request('overview', {});
+    assert.ok(seenOutcomes?.[ONE]?.notices?.includes('Made up: kept outcome.'), 'outcomes not cleared on refusal');
+
+    waiting.resolve({ notices: [] });
+    await worker.acted(2);
+  });
+
+  test('switch-host refuses when any plugin-made Codespace is on, starting, stopping, or not-known by overview state, deduplicates names, and asks to stop in the panel', async (t) => {
+    for (const state of ['on', 'starting', 'stopping', 'not-known']) {
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [
+              { name: ONE, state },
+              { name: TWO, state: 'off' },
+            ],
+          }),
+          // ONE also appears active in hostRecords to check name deduplication.
+          hostRecords: async () => [
+            { id: '1', status: 'ok', name: ONE, power: 'on', order: null },
+            { id: '2', status: 'ok', name: TWO, power: 'off', order: null },
+          ],
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, `refusal for state ${state}`);
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.equal(whole.split(ONE).length - 1, 1, `names ${ONE} once (deduplicated) for state ${state}: ${whole}`);
+      assert.doesNotMatch(whole, new RegExp(TWO), `does not name off Codespace ${TWO}`);
+      assert.match(whole, /stop/i, `tells person to stop it for state ${state}`);
+      assert.match(whole, /panel/i, `mentions stopping in the panel for state ${state}`);
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    }
+  });
+
+  test('switch-host refuses when hostRecords shows power !== off, active order, or unreadable record even if overview says off', async (t) => {
+    for (const [label, record] of [
+      ['power on', { id: '1', status: 'ok', name: ONE, power: 'on', order: null }],
+      ['power stopping', { id: '1', status: 'ok', name: ONE, power: 'stopping', order: null }],
+      ['active order', { id: '1', status: 'ok', name: ONE, power: 'off', order: activeOrder }],
+      ['unreadable record', { id: '7', status: 'unreadable', name: '7', power: null, order: null }],
+    ]) {
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [{ name: ONE, state: 'off' }],
+          }),
+          hostRecords: async () => [record],
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, label);
+      assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(record.name), `names ${record.name} for ${label}`);
+      assert.equal(activeHost, 'github.com', label);
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), [], label);
+    }
+  });
+
+  test('switch-host ignores Codespaces in others (not made by the plugin)', async (t) => {
+    let activeHost = 'github.com';
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        overview: async () => ({
+          at: '2026-12-23T12:00:00.000Z',
+          githubHost: activeHost,
+          pricesReadOn: '2026-12-22',
+          others: [
+            { name: 'not-ours-on', state: 'on' },
+            { name: 'not-ours-starting', state: 'starting' },
+            { name: 'not-ours-stopping', state: 'stopping' },
+          ],
+          codespaces: [{ name: ONE, state: 'off' }],
+        }),
+        hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, power: 'off', order: null }],
+      },
+    });
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'example.ghe.com' }), { githubHost: 'example.ghe.com' });
+    assert.equal(activeHost, 'example.ghe.com');
+  });
+
+  test('switch-host falls back to hostRecords when overview fails: refuses active/unreadable records and allows clean off records', async (t) => {
+    const overviewFails = async () => { throw refused('gh-failed'); };
+
+    for (const [label, records] of [
+      ['record power on', [{ id: '1', status: 'ok', name: ONE, power: 'on', order: null }]],
+      ['record power stopping', [{ id: '1', status: 'ok', name: ONE, power: 'stopping', order: null }]],
+      ['record active order', [{ id: '1', status: 'ok', name: ONE, power: 'off', order: activeOrder }]],
+      ['record unreadable', [{ id: '9', status: 'unreadable', name: '9', power: null, order: null }]],
+    ]) {
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: overviewFails,
+          hostRecords: async () => records,
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, `unreachable refusal: ${label}`);
+      assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(records[0].name), label);
+      assert.equal(activeHost, 'github.com', label);
+    }
+
+    for (const [label, records] of [
+      ['no records', []],
+      ['all off with no order', [{ id: '1', status: 'ok', name: ONE, power: 'off', order: null }, { id: '2', status: 'ok', name: TWO, power: 'off', order: null }]],
+    ]) {
+      let activeHost = 'github.com';
+      const worker = begin(t, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: overviewFails,
+          hostRecords: async () => records,
+        },
+      });
+      assert.deepEqual(await worker.request('switch-host', { githubHost: 'example.ghe.com' }), { githubHost: 'example.ghe.com' }, label);
+      assert.equal(activeHost, 'example.ghe.com', label);
+    }
+  });
+
+  test('switch-host closes desktops, persists normalized host, clears outcomes, and updates status bar', async (t) => {
+    let activeHost = 'github.com';
+    let seenOutcomes;
+    const worker = begin(t, {
+      core: {
+        githubHost: async () => activeHost,
+        setHost: async (host) => { activeHost = host; return host; },
+        overview: async (outcomes) => {
+          seenOutcomes = structuredClone(outcomes);
+          return { at: '2026-12-23T12:00:00.000Z', githubHost: activeHost, pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, state: 'off', outcome: outcomes?.[ONE] ?? null }] };
+        },
+        startWithEntry: async () => ({ status: 'on', notices: [{ code: 'n', text: 'Made up: old host notice.' }] }),
+        hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, power: 'off', order: null }],
+      },
+    });
+    await worker.request('act', { name: ONE, what: 'start' });
+    await worker.acted(1);
+    await worker.request('overview', {});
+    assert.ok(seenOutcomes?.[ONE]?.notices?.includes('Made up: old host notice.'));
+    worker.calls.length = 0;
+
+    assert.deepEqual(await worker.request('switch-host', { githubHost: 'Example.GHE.COM' }), { githubHost: 'example.ghe.com' });
+    assert.equal(activeHost, 'example.ghe.com');
+    const calledNames = worker.calls.map(([name]) => name);
+    assert.ok(calledNames.includes('closeDesktops'), 'closed open desktops');
+    assert.deepEqual(worker.calls.find(([name]) => name === 'setHost'), ['setHost', 'example.ghe.com']);
+    await worker.request('overview', {});
+    assert.deepEqual(seenOutcomes, {}, 'outcomes cleared on switch');
+    await settle();
+    assert.equal(worker.bar.at(-1)?.text, 'No Codespace on · example.ghe.com', 'status bar updated');
+  });
+
+  test('real createCore integration: enforces stateOf (including not-known) and disk records, persists host.json, and keeps old records on switch back', async (t) => {
+    const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
+    const csOn = elsewhere(1, { name: 'pub-one', displayName: 'Public One', state: 'Available' });
+    const world = await makeWorld(t, { codespaces: [csOn], allows: [] });
+    const enterpriseWorld = await makeWorld(t, { codespaces: [], allows: [] });
+    const gh = path.join(world.root, 'route-gh');
+    const journal = path.join(world.root, 'routing.tsv');
+    fs.writeFileSync(journal, '');
+    fs.writeFileSync(gh, `#!/bin/sh
+printf '%s\t%s\t%s\t%s\n' "$GH_HOST" "$1" "$2" "$3" >> ${quote(journal)}
+case "$GH_HOST" in
+  github.com) target=${quote(world.gh)} ;;
+  example.ghe.com) target=${quote(enterpriseWorld.gh)} ;;
+  *) echo "Unexpected GH_HOST: $GH_HOST" >&2; exit 1 ;;
+esac
+if [ "$1" = api ] && [ "$2" = --hostname ]; then
+  if [ "$3" != "$GH_HOST" ]; then
+    echo "Mismatched --hostname $3 vs GH_HOST $GH_HOST" >&2
+    exit 1
+  fi
+  shift 3
+  exec "$target" api --hostname github.com "$@"
+fi
+exec "$target" "$@"
+`, { mode: 0o755 });
+    const core = world.core({ gh });
+    const pubRecords = openRecords(world.recordsDir, () => new Date(START), undefined, 'github.com');
+    await pubRecords.change(csOn.id, () => ({ id: csOn.id, name: 'pub-one', displayName: 'Public One', power: 'on', bot: { id: RANGER.id, name: RANGER.name } }));
+
+    const seen = makeOrca();
+    const end = startPanel({ core, orca: seen.orca, log: seen.write, everyMs: 3_600_000 });
+    atEnd(t, end);
+    await until(() => seen.bar.length === 1 && seen.bar[0].text === '1 Codespace on', 'initial real status bar');
+
+    // Refused while pub-one is on (both GitHub Available and record power: on).
+    const onRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
+    isThreeParts(onRefusal.error, 'real core refusal while on');
+    assert.match(`${onRefusal.error.what} ${onRefusal.error.state} ${onRefusal.error.next}`, /pub-one/);
+    assert.equal(await core.githubHost(), 'github.com');
+
+    // Record says off, but GitHub says Unknown (stateOf -> 'not-known'): still refused while list is read!
+    await pubRecords.change(csOn.id, (rec) => ({ ...rec, power: 'off' }));
+    world.setCodespace('pub-one', { state: 'Unknown' });
+    const unknownRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
+    isThreeParts(unknownRefusal.error, 'real core refusal while not-known');
+    assert.match(`${unknownRefusal.error.what} ${unknownRefusal.error.state} ${unknownRefusal.error.next}`, /pub-one/);
+    assert.equal(await core.githubHost(), 'github.com');
+
+    // Unreachable GitHub + record power: on -> refused; record power: off -> allowed!
+    world.trouble({ kind: 'http', status: 503, message: 'down' });
+    await pubRecords.change(csOn.id, (rec) => ({ ...rec, power: 'on' }));
+    const offlineRefusal = await seen.request('switch-host', { githubHost: 'example.ghe.com' });
+    isThreeParts(offlineRefusal.error, 'real core offline refusal');
+    assert.equal(await core.githubHost(), 'github.com');
+
+    await pubRecords.change(csOn.id, (rec) => ({ ...rec, power: 'off' }));
+    assert.deepEqual(await seen.request('switch-host', { githubHost: 'example.ghe.com' }), { githubHost: 'example.ghe.com' });
+    assert.equal(await core.githubHost(), 'example.ghe.com');
+    const hostFile = JSON.parse(fs.readFileSync(path.join(world.recordsDir, 'settings', 'host.json'), 'utf8'));
+    assert.deepEqual(hostFile, { githubHost: 'example.ghe.com' });
+    await untilQuiet('status bar update after switch');
+    assert.equal(seen.bar.at(-1)?.text, 'No Codespace on · example.ghe.com', 'status bar shows example.ghe.com');
+
+    // Switch back to github.com: checks example.ghe.com cleanly and keeps prior github.com record intact.
+    assert.deepEqual(await seen.request('switch-host', { githubHost: 'github.com' }), { githubHost: 'github.com' });
+    assert.equal(await core.githubHost(), 'github.com');
+    assert.deepEqual((await core.hostRecords()).map(({ id, name, power }) => ({ id, name, power })), [{ id: String(csOn.id), name: 'pub-one', power: 'off' }]);
+    const routed = fs.readFileSync(journal, 'utf8').trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
+    assert.ok(routed.some(([host, cmd, flag, hostname]) => host === 'example.ghe.com' && cmd === 'api' && flag === '--hostname' && hostname === 'example.ghe.com'), 'queried example.ghe.com before switching back');
   });
 });
