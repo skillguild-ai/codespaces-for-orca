@@ -92,16 +92,23 @@ function startRunOwner(t, marks, holdPipe, startOptions) {
     import path from 'node:path';
     import { start } from ${JSON.stringify(RUNS_URL)};
 
-    // Exit promptly if the parent test process vanishes.
+    // Exit promptly if the parent test process vanishes, then release stdin so the owner exits naturally.
+    const onParentEnd = () => process.exit(1);
+    process.stdin.on('end', onParentEnd);
     process.stdin.resume();
-    process.stdin.on('end', () => process.exit(1));
 
     test('holds start() guard', async (t) => {
-      const it = await start(t, ${JSON.stringify(startOptions)});
-      const ended = await it.end();
-      const target = path.join(${JSON.stringify(marks)}, 'owner-done.json');
-      fs.writeFileSync(target + '.part', JSON.stringify({ runPid: it.run.pid, code: ended.code, signal: ended.signal }));
-      fs.renameSync(target + '.part', target);
+      try {
+        const it = await start(t, ${JSON.stringify(startOptions)});
+        const ended = await it.end();
+        const target = path.join(${JSON.stringify(marks)}, 'owner-done.json');
+        fs.writeFileSync(target + '.part', JSON.stringify({ runPid: it.run.pid, code: ended.code, signal: ended.signal }));
+        fs.renameSync(target + '.part', target);
+      } finally {
+        process.stdin.off('end', onParentEnd);
+        process.stdin.pause();
+        process.stdin.unref();
+      }
     });
   `;
   const env = {
