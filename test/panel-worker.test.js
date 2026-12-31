@@ -1403,24 +1403,26 @@ exec "$target" "$@"
         [],
       ],
     ]) {
-      let activeHost = 'github.com';
-      const worker = begin(t, {
-        core: {
-          githubHost: async () => activeHost,
-          setHost: async (host) => { activeHost = host; return host; },
-          overview,
-          hostRecords: async () => records,
-        },
+      await t.test(label, async (st) => {
+        let activeHost = 'github.com';
+        const worker = begin(st, {
+          core: {
+            githubHost: async () => activeHost,
+            setHost: async (host) => { activeHost = host; return host; },
+            overview,
+            hostRecords: async () => records,
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        isThreeParts(error, label);
+        const whole = `${error.what} ${error.state} ${error.next}`;
+        assert.ok(whole.includes(expected), `${label}: expected "${expected}" in "${whole}"`);
+        for (const bad of forbidden) {
+          assert.ok(!whole.includes(bad), `${label}: did not expect "${bad}" in "${whole}"`);
+        }
+        assert.equal(activeHost, 'github.com', label);
+        assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), [], label);
       });
-      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
-      isThreeParts(error, label);
-      const whole = `${error.what} ${error.state} ${error.next}`;
-      assert.ok(whole.includes(expected), `${label}: expected "${expected}" in "${whole}"`);
-      for (const bad of forbidden) {
-        assert.ok(!whole.includes(bad), `${label}: did not expect "${bad}" in "${whole}"`);
-      }
-      assert.equal(activeHost, 'github.com', label);
-      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), [], label);
     }
   });
 
@@ -1429,85 +1431,89 @@ exec "$target" "$@"
     const overviewFails = async () => { throw refused('gh-failed'); };
 
     for (const blank of ['', '   ', '\t\n', '\u202e\n\u0007']) {
-      // Live overview with blank/control-only title falls back to machine name.
-      {
-        const worker = begin(t, {
-          core: {
-            overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: blank, state: 'on' }] }),
-            hostRecords: async () => [],
-          },
-        });
-        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
-        isThreeParts(error, `live blank ${inspect(blank)}`);
-        assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(ONE), `live blank ${inspect(blank)}`);
-      }
+      await t.test(`blank/control-only title ${inspect(blank)}`, async (st) => {
+        // Live overview with blank/control-only title falls back to machine name.
+        {
+          const worker = begin(st, {
+            core: {
+              overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: blank, state: 'on' }] }),
+              hostRecords: async () => [],
+            },
+          });
+          const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+          isThreeParts(error, `live blank ${inspect(blank)}`);
+          assert.match(`${error.what} ${error.state} ${error.next}`, new RegExp(ONE), `live blank ${inspect(blank)}`);
+        }
 
-      // Offline hostRecords with blank/control-only displayName falls back to machine name, or to id when name is empty.
-      for (const [record, expected] of [
-        [{ id: '1', status: 'ok', name: ONE, displayName: blank, power: 'on', order: null }, ONE],
-        [{ id: '42', status: 'ok', name: '', displayName: blank, power: 'on', order: null }, '42'],
-      ]) {
-        const worker = begin(t, {
-          core: {
-            overview: overviewFails,
-            hostRecords: async () => [record],
-          },
-        });
-        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
-        isThreeParts(error, `offline blank ${inspect(blank)} -> ${expected}`);
-        assert.ok(`${error.what} ${error.state} ${error.next}`.includes(expected), `offline blank ${inspect(blank)} -> ${expected}`);
-      }
+        // Offline hostRecords with blank/control-only displayName falls back to machine name, or to id when name is empty.
+        for (const [record, expected] of [
+          [{ id: '1', status: 'ok', name: ONE, displayName: blank, power: 'on', order: null }, ONE],
+          [{ id: '42', status: 'ok', name: '', displayName: blank, power: 'on', order: null }, '42'],
+        ]) {
+          const worker = begin(st, {
+            core: {
+              overview: overviewFails,
+              hostRecords: async () => [record],
+            },
+          });
+          const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+          isThreeParts(error, `offline blank ${inspect(blank)} -> ${expected}`);
+          assert.ok(`${error.what} ${error.state} ${error.next}`.includes(expected), `offline blank ${inspect(blank)} -> ${expected}`);
+        }
+      });
     }
 
     // Foreign/unsafe text in titles is sanitized in live, offline, and busy refusal messages.
-    const unsafe = `Dev\nBox\u202e \u001b[31mred\u001b[0m ${madeUpToken('gho_')} https://evil.example/a?b=1 somebody@private.example`;
-    const checkSanitized = (error, label) => {
-      isThreeParts(error, label);
-      assert.match(error.what, /Dev\s+Box/, `${label}: keeps safe title text`);
-      assert.doesNotMatch(error.what, new RegExp(ONE), `${label}: omits raw machine name`);
-      assert.doesNotMatch(error.what, /[\p{C}\u2028\u2029]/u, `${label}: no control chars`);
-      assert.doesNotMatch(error.what, /evil\.example|private\.example/i, `${label}: strips links and addresses`);
-      assert.ok(error.what.length <= 1_000, `${label}: bounded length`);
-    };
+    await t.test('sanitizes foreign text in live, offline, and busy refusals', async (st) => {
+      const unsafe = `Dev\nBox\u202e \u001b[31mred\u001b[0m ${madeUpToken('gho_')} https://evil.example/a?b=1 somebody@private.example`;
+      const checkSanitized = (error, label) => {
+        isThreeParts(error, label);
+        assert.match(error.what, /Dev\s+Box/, `${label}: keeps safe title text`);
+        assert.doesNotMatch(error.what, new RegExp(ONE), `${label}: omits raw machine name`);
+        assert.doesNotMatch(error.what, /[\p{C}\u2028\u2029]/u, `${label}: no control chars`);
+        assert.doesNotMatch(error.what, /evil\.example|private\.example/i, `${label}: strips links and addresses`);
+        assert.ok(error.what.length <= 1_000, `${label}: bounded length`);
+      };
 
-    // Live overview refusal
-    {
-      const worker = begin(t, {
-        core: {
-          overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
-          hostRecords: async () => [],
-        },
-      });
-      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'live unsafe title');
-    }
+      // Live overview refusal
+      {
+        const worker = begin(st, {
+          core: {
+            overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
+            hostRecords: async () => [],
+          },
+        });
+        checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'live unsafe title');
+      }
 
-    // Offline hostRecords refusal
-    {
-      const worker = begin(t, {
-        core: {
-          overview: overviewFails,
-          hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, displayName: unsafe, power: 'on', order: null }],
-        },
-      });
-      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'offline unsafe title');
-    }
+      // Offline hostRecords refusal
+      {
+        const worker = begin(st, {
+          core: {
+            overview: overviewFails,
+            hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, displayName: unsafe, power: 'on', order: null }],
+          },
+        });
+        checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'offline unsafe title');
+      }
 
-    // Busy refusal with cached unsafe title
-    {
-      const waiting = Promise.withResolvers();
-      const worker = begin(t, {
-        core: {
-          overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
-          hostRecords: async () => [],
-          stop: () => waiting.promise,
-        },
-      });
-      await worker.request('overview', {});
-      await worker.request('act', { name: ONE, what: 'stop' });
-      checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'busy unsafe title');
-      waiting.resolve({ notices: [] });
-      await worker.acted(1);
-    }
+      // Busy refusal with cached unsafe title
+      {
+        const waiting = Promise.withResolvers();
+        const worker = begin(st, {
+          core: {
+            overview: async () => ({ at: '2026-12-23T12:00:00.000Z', githubHost: 'github.com', pricesReadOn: '2026-12-22', others: [], codespaces: [{ name: ONE, title: unsafe, state: 'on' }] }),
+            hostRecords: async () => [],
+            stop: () => waiting.promise,
+          },
+        });
+        await worker.request('overview', {});
+        await worker.request('act', { name: ONE, what: 'stop' });
+        checkSanitized((await worker.request('switch-host', { githubHost: 'example.ghe.com' })).error, 'busy unsafe title');
+        waiting.resolve({ notices: [] });
+        await worker.acted(1);
+      }
+    });
   });
 
   // Issue 62, Part 2f: host switch clears cached titles so previous host titles do not leak across hosts.

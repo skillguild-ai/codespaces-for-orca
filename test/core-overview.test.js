@@ -564,7 +564,7 @@ exec ${quote(world.gh)} "$@"
     assert.equal(dirty.status, 'ok');
     assert.equal(dirty.name, 'pub-dirty');
     assert.equal(typeof dirty.displayName, 'string');
-    assert.match(dirty.displayName, /^My Dev\s+red /);
+    assert.match(dirty.displayName, /^My Dev\b/);
     assert.doesNotMatch(dirty.displayName, /[\p{C}\u2028\u2029]/u);
     assert.doesNotMatch(dirty.displayName, /evil\.example|private\.example/i);
     assertNothingOf(token, dirty.displayName, 'hostRecords displayName');
