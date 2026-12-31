@@ -245,31 +245,60 @@ test('a failing makePlace does not poison a concurrent sibling makePlace using r
     killIfAlive(workingPid);
   });
 
-  await t.test('failing and working places run concurrently in isolation', async (sub) => {
+  await t.test('failing and working places overlap inside active watchers in isolation', async (sub) => {
     const cause = makeInspectionError('EPERM');
+    let failingCalls = 0;
+    let markFailingStarted;
+    const failingStarted = new Promise((resolve) => {
+      markFailingStarted = resolve;
+    });
+    let allowFailingReject;
+    const readyToReject = new Promise((resolve) => {
+      allowFailingReject = resolve;
+    });
+    let rejectFailing;
+    const failingGate = new Promise((_, reject) => {
+      rejectFailing = reject;
+    });
+    failingGate.catch(() => {});
+
+    // Release the gate only after both watchers have been entered and both lookedAt() calls exist,
+    // without awaiting failingStarted directly (so a shared watcher that skips failingPlace's
+    // listProcesses fails failingWait immediately instead of hanging).
+    Promise.all([failingStarted, readyToReject]).then(() => rejectFailing(cause));
+
+    const workingPlace = await makePlace(sub);
     const failingPlace = await makePlace(sub, {
       listProcesses: async () => {
-        throw cause;
+        failingCalls += 1;
+        markFailingStarted();
+        return failingGate;
       },
     });
-    const workingPlace = await makePlace(sub);
+
+    const workingRun = await workingPlace.start({
+      script: writeScript(workingPlace.root, 'wait-stdin.sh', 'exec cat\n'),
+    });
+    workingPid = workingRun.pid;
+    await workingRun.lookedAt(1);
+    assert.ok(workingRun.looks >= 1, `working sibling observed processes with real ps, got ${workingRun.looks}`);
 
     const failingRun = await failingPlace.start({
       script: writeScript(failingPlace.root, 'sleep.sh', 'exec sleep 30\n'),
     });
-    const workingRun = await workingPlace.start({
-      script: writeScript(workingPlace.root, 'wait-stdin.sh', 'exec cat\n'),
-    });
     failingPid = failingRun.pid;
-    workingPid = workingRun.pid;
 
-    await assert.rejects(() => failingRun.lookedAt(1), (error) => {
+    const failingWait = assert.rejects(() => failingRun.lookedAt(1), (error) => {
       assertInspectionError(error, 'EPERM', cause);
       return true;
     });
+    const workingWait = workingRun.lookedAt(1);
+    allowFailingReject();
+
+    await Promise.all([failingWait, workingWait]);
+    assert.ok(failingCalls >= 1, 'failing place invoked its own listProcesses');
 
     await workingRun.lookedAt(1);
-    assert.ok(workingRun.looks >= 1, `working sibling observed processes with real ps, got ${workingRun.looks}`);
     workingRun.closeInput();
     await workingRun.ends('stdin close');
     await workingRun.leavesNothing();
