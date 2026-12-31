@@ -114,10 +114,9 @@ const GATE = 'read -r word <&3 && [ "$word" = go ] || exit 125; exec 3<&-; exec 
 const GUARD = 'read -r word; [ "$word" = done ] || kill -s KILL -- "-$1" 2>/dev/null; exit 0';
 const GUARD_NAME = 'guard-of-group';
 const PLACE_GUARD_NAME = 'guard-of-place';
-// Watches a template place for a SIGKILL of its test process: on EOF without "done", marks `stopped` so any in-flight
-// setsid/sudo exits before exec, then kills every tracked detached group and leftover process in two passes. Single
-// line so `ps -o pid=,command=` always prints one line ending with `guard-of-place <root>`.
-const PLACE_GUARD = 'read -r word; [ "$word" = done ] && exit 0; : > "$1/said/stopped" 2>/dev/null; for pass in 1 2; do if [ -r "$1/said/pids" ]; then while IFS= read -r p; do case $p in "" | *[!0-9]* | 0 | 1) continue ;; esac; [ "$p" -ne "$$" ] || continue; kill -s KILL -- "-$p" "$p" 2>/dev/null; done < "$1/said/pids"; fi; for file in "$1/said/left" "$1/said/hanging"; do [ -r "$file" ] || continue; while IFS= read -r p; do case $p in "" | *[!0-9]* | 0 | 1) continue ;; esac; [ "$p" -ne "$$" ] || continue; kill -s KILL -- "$p" 2>/dev/null; done < "$file"; done; [ "$pass" = 1 ] && sleep 0.05; done; exit 0';
+// Watches a template place for a SIGKILL of its test process without invoking a shell: on EOF without "done",
+// place-guard.js marks `stopped` and kills every tracked detached group and leftover process in two passes.
+const PLACE_GUARD = fileURLToPath(new URL('./place-guard.js', import.meta.url));
 
 /** The guards that watch a process group `target` or a template place `target` (`place.root`): their pids. */
 export async function guardsOf(target) {
@@ -294,7 +293,7 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
 
   let placeGuard = null;
   try {
-    placeGuard = spawn('/bin/sh', ['-c', PLACE_GUARD, PLACE_GUARD_NAME, root], {
+    placeGuard = spawn(process.execPath, [PLACE_GUARD, PLACE_GUARD_NAME, root], {
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
       env: { PATH: SYSTEM },
