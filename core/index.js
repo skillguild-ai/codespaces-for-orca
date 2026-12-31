@@ -107,7 +107,7 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
   const dir = recordsDirectory(recordsDir, githubHost);
   const gh = openGh(command, githubHost);
   const records = openRecords(recordsDir, now, lockClock, githubHost);
-  const { forPlan, ...settings } = openSettings({ recordsDir, gh, records, now });
+  const { forPlan, ...settings } = openSettings({ recordsDir, gh, records, now, githubHost });
   const draft = async (wish) => draftPlan({ gh, orca, githubHost }, wish, await forPlan(wish?.settings), now());
   const connection = openConnection({ dir: recordsDir, gh: command, sshConfig, githubHost });
   // Only for its locks: see core/power.js.

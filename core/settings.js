@@ -2,8 +2,9 @@
 // own defaults lie in a file, those of a Codespace in its record.
 import { join } from 'node:path';
 import { PluginError } from './errors.js';
+import { DEFAULT_HOST } from './host.js';
 import { clock, isStopped, LIMIT_MS, noteState, onTime, sizesOf } from './on-time.js';
-import { CORES, dollars, LIST_PRICES, priceOf } from './prices.js';
+import { CORES, dollars, listPriceNote, priceOf } from './prices.js';
 import { openStore } from './store.js';
 
 const HOUR_MS = 3_600_000;
@@ -142,7 +143,7 @@ function checkedValues(change, now) {
   return Object.fromEntries(entries);
 }
 
-export function openSettings({ recordsDir, gh, records, now }) {
+export function openSettings({ recordsDir, gh, records, now, githubHost = DEFAULT_HOST }) {
   // Holds only what the person changed.
   const store = openStore(
     join(recordsDir, 'settings'),
@@ -176,7 +177,7 @@ export function openSettings({ recordsDir, gh, records, now }) {
       return store.hold(FILE, 10_000, async (file) => {
         const present = stored(await file.read());
         const settings = filled(FOR_NEW, await file.write({ ...present, ...checked }));
-        return { settings, notices: costNotices(filled(FOR_NEW, present), settings) };
+        return { settings, notices: costNotices(filled(FOR_NEW, present), settings, undefined, githubHost) };
       });
     },
 
@@ -207,7 +208,7 @@ export function openSettings({ recordsDir, gh, records, now }) {
       const runningCores = sizesOf(record, codespace).machine?.cores ?? null;
       // What it can cost: another size comes with the next start, so the dearer of the two counts.
       const cores = Math.max(after.settings.cores, runningCores) || null;
-      const notices = costNotices({ ...before.settings, cores }, { ...after.settings, cores }, at);
+      const notices = costNotices({ ...before.settings, cores }, { ...after.settings, cores }, at, githubHost);
       const { on } = { ...record, ...noteState(record, codespace, at) };
       const endsAt = onTime(on, codespace.state)?.endsAt ?? null;
       if (checked.stayOnUntil && endsAt && Date.parse(checked.stayOnUntil) > Date.parse(endsAt)) {
@@ -233,7 +234,7 @@ function atGitHub({ machine, idle_timeout_minutes: idle, retention_period_minute
 }
 
 // One for each setting that can cost more than before.
-function costNotices(before, after, now) {
+function costNotices(before, after, now, githubHost = DEFAULT_HOST) {
   const price = priceOf(after.cores);
   const size = `${after.cores ?? 'an unknown number of'} cores`;
   const canCost = (hours) =>
@@ -264,7 +265,8 @@ function costNotices(before, after, now) {
     texts.push(`A stopped one is kept for ${after.retentionDays} days. Its storage can cost about ${dollars(price.storagePerGbMonth)} per GB and month.`);
   }
   if (longer('cores')) texts.push(`An hour on ${canCost(1)}.`);
-  return texts.map((text) => ({ code: 'costs-more', text: price ? `${text} ${LIST_PRICES}` : text }));
+  const listPrices = `These are ${listPriceNote(githubHost !== DEFAULT_HOST)}`;
+  return texts.map((text) => ({ code: 'costs-more', text: price ? `${text} ${listPrices}` : text }));
 }
 
 // ---- Errors
