@@ -1853,7 +1853,7 @@ test('Everyday view on GHE.com shows a muted host label under Codespaces and ent
   isEveryday();
   const isOutside = (one) => !frames().some((frame) => inside(frame, one));
   const outsideTexts = panel.findAll({ type: 'Text' }).filter(isOutside).map(({ text }) => text);
-  assert.ok(outsideTexts.includes('example.ghe.com'), `host label outside cards: ${outsideTexts}`);
+  assert.ok(outsideTexts.some((text) => text === 'example.ghe.com'), `host label outside cards: ${outsideTexts}`);
   isMuted(every()[0], 'example.ghe.com');
   const footer = "Estimates at GitHub's list prices. Billed to your organization or enterprise.";
   assert.equal(outsideTexts.at(-1), footer);
