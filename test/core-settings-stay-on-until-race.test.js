@@ -1,7 +1,7 @@
 // Issue 60: `test/core-settings.test.js` ("stay on until: refused as a default and in a plan, whatever
 // the value, with all else in the same change") must pass cleanly with zero unhandled rejections and
-// zero PromiseRejectionHandledWarning even when an earlier concurrent `settings/host.json` read
-// completes on a later event-loop turn than a subsequent one.
+// zero PromiseRejectionHandledWarning regardless of which concurrent `settings/host.json` read
+// completes first.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -16,10 +16,10 @@ const TARGET_FILE = path.join('test', 'core-settings.test.js');
 const TARGET_NAME = 'stay on until: refused as a default and in a plan, whatever the value, with all else in the same change';
 const TARGET_PATTERN = '^stay on until: refused as a default and in a plan, whatever the value, with all else in the same change$';
 
-// ESM preload hook that deterministically reverses completion order of concurrent
-// `settings/host.json` reads using pure event-loop turns (`setImmediate`) and explicit
-// promise settlement — zero timers, sleeps, or clock waits. Sequential reads complete
-// normally without waiting for a sibling.
+// ESM preload hook that deterministically forces the requested completion order of concurrent
+// `settings/host.json` reads using pure event-loop turns (`setImmediate`) and explicit promise
+// settlement — zero timers, sleeps, or clock waits. Sequential reads complete normally without
+// waiting for a sibling.
 const HOST_READ_ORDER_HOOK = `
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -28,6 +28,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const logFile = process.env.SETTINGS_RACE_LOG;
+const order = process.env.SETTINGS_RACE_ORDER;
 const realReadFile = fsPromises.readFile;
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -47,6 +48,28 @@ let waitingFirst = null;
 async function reorderedReadFile(target, ...rest) {
   if (!isHostSettings(target)) return realReadFile.call(this, target, ...rest);
   if (logFile) fs.appendFileSync(logFile, 'read\\n');
+
+  if (order === 'first-before-second') {
+    if (waitingFirst === null) {
+      const done = Promise.withResolvers();
+      const slot = { firstDone: done.promise };
+      waitingFirst = slot;
+      try {
+        return await realReadFile.call(this, target, ...rest);
+      } finally {
+        if (waitingFirst === slot) waitingFirst = null;
+        done.resolve();
+      }
+    }
+    const first = waitingFirst;
+    waitingFirst = null;
+    await first.firstDone;
+    await nextTurn();
+    await nextTurn();
+    return realReadFile.call(this, target, ...rest);
+  }
+
+  // order === 'second-before-first'
   if (waitingFirst === null) {
     const slot = { peerDone: null };
     waitingFirst = slot;
@@ -76,14 +99,20 @@ if (fs.promises.readFile !== reorderedReadFile) fs.promises.readFile = reordered
 syncBuiltinESMExports();
 `;
 
-test('stay-on-until refusal test in core-settings.test.js has no unhandled rejection race when concurrent settings/host.json reads complete out of order', async (t) => {
+async function assertCleanUnderReadOrder(t, order) {
   const scratch = await temporaryFolder(t);
   const childTmp = await temporaryFolder(t);
   const hookFile = path.join(scratch, 'host-read-order.mjs');
   const logFile = path.join(scratch, 'host-reads.log');
   fs.writeFileSync(hookFile, HOST_READ_ORDER_HOOK, 'utf8');
 
-  const env = { ...process.env, TMPDIR: childTmp, SETTINGS_RACE_LOG: logFile, NO_COLOR: '1' };
+  const env = {
+    ...process.env,
+    TMPDIR: childTmp,
+    SETTINGS_RACE_LOG: logFile,
+    SETTINGS_RACE_ORDER: order,
+    NO_COLOR: '1',
+  };
   delete env.NODE_TEST_CONTEXT;
   delete env.CODESPACES_FOR_ORCA_NOTES;
   delete env.NODE_OPTIONS;
@@ -114,7 +143,7 @@ test('stay-on-until refusal test in core-settings.test.js has no unhandled rejec
       child.once('error', reject);
       child.once('close', (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
     }),
-    'child node --test run of core-settings stay-on-until test',
+    `child node --test run of core-settings stay-on-until test (${order})`,
   );
   endGroup();
 
@@ -124,7 +153,7 @@ test('stay-on-until refusal test in core-settings.test.js has no unhandled rejec
   const hostReads = fs.existsSync(logFile)
     ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).length
     : 0;
-  const details = `exit=${JSON.stringify({ code, signal })}, hostReads=${hostReads}\nstdout:\n${stdout}\nstderr:\n${stderr}`;
+  const details = `order=${order}, exit=${JSON.stringify({ code, signal })}, hostReads=${hostReads}\nstdout:\n${stdout}\nstderr:\n${stderr}`;
 
   assert.ok(hostReads > 0, `expected settings/host.json reads to be intercepted\n${details}`);
   assert.equal(signal, null, `child test runner exited with signal\n${details}`);
@@ -137,4 +166,12 @@ test('stay-on-until refusal test in core-settings.test.js has no unhandled rejec
   assert.match(stdout, /^ℹ fail 0$/m, `expected 0 tests to fail\n${details}`);
   assert.match(stdout, /^ℹ cancelled 0$/m, `expected 0 tests cancelled\n${details}`);
   assert.match(stdout, /^ℹ skipped 0$/m, `expected 0 tests skipped\n${details}`);
+}
+
+test('stay-on-until refusal test in core-settings.test.js has no unhandled rejection race when the second concurrent settings/host.json read finishes before the first', async (t) => {
+  await assertCleanUnderReadOrder(t, 'second-before-first');
+});
+
+test('stay-on-until refusal test in core-settings.test.js has no unhandled rejection race when the first concurrent settings/host.json read finishes before the second', async (t) => {
+  await assertCleanUnderReadOrder(t, 'first-before-second');
 });
