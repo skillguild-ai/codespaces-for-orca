@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lookAtCopy } from '../core/copy.js';
+import { DEFAULT_HOST, webUrl } from '../core/host.js';
 import { LIMIT_MS } from '../core/on-time.js';
 import { PLAN_HOLDS_MS } from '../core/plan.js';
 import { CORES, priceOf, PRICES_READ_ON, STORAGE_PER_GB_MONTH } from '../core/prices.js';
@@ -35,6 +36,27 @@ function table(first) {
   const rows = lines.slice(start, end).map((line) => line.split('|').slice(1, -1).map((cell) => cell.trim()));
   assert.ok(rows.length > 2, `the table "${first}" has rows`);
   return [rows[0], ...rows.slice(2)];
+}
+
+/** The markdown section that starts with this heading line, up to the next heading of the same or higher level. */
+function section(heading) {
+  const level = /^#+/.exec(heading)?.[0].length ?? 0;
+  assert.ok(level > 0, `heading must start with #: ${heading}`);
+  const lines = README.split('\n');
+  const start = lines.findIndex((line) => line.trim() === heading);
+  assert.notEqual(start, -1, `README.md has no section "${heading}"`);
+  let inFence = false;
+  const end = lines.findIndex((line, at) => {
+    if (at <= start) return false;
+    if (/^ *```/.test(line)) {
+      inFence = !inFence;
+      return false;
+    }
+    if (inFence) return false;
+    const match = /^(#+) /.exec(line);
+    return Boolean(match && match[1].length <= level);
+  });
+  return lines.slice(start, end === -1 ? undefined : end).join('\n');
 }
 
 // The folder is empty, so the plugin's own defaults hold.
@@ -186,4 +208,133 @@ test('links: each file and picture is there, and each anchor has its heading', (
   // As GitHub makes them: small letters, no punctuation, a hyphen for each space.
   const slugs = headings.map((line) => `#${line.replace(/^#+ /, '').toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, '').replaceAll(' ', '-')}`);
   for (const anchor of anchors) assert.ok(slugs.includes(anchor), `no heading for ${anchor}`);
+});
+
+test('GHE.com sign-in: gh auth commands keep github.com, use <name>.ghe.com placeholder, and never example.ghe.com', () => {
+  const gheLogin = 'gh auth login -h <name>.ghe.com -s codespace';
+  assert.ok(read('panel.tsx').includes(gheLogin), 'panel.tsx shows the GHE.com sign-in command');
+  assert.ok(README.includes(`gh auth login -h ${DEFAULT_HOST} -s codespace`), 'README.md keeps the github.com sign-in command');
+  assert.ok(README.includes(`gh auth refresh -h ${DEFAULT_HOST} -s codespace`), 'README.md keeps the github.com scope refresh command');
+  assert.ok(README.includes(gheLogin), 'README.md gives the GHE.com sign-in command with the <name>.ghe.com placeholder');
+  assert.doesNotMatch(README, /gh\s+auth\b[^\n]*\bexample\.ghe\.com/i, 'README.md never offers example.ghe.com in a gh auth command');
+  for (const [command] of README.matchAll(/gh\s+auth\b[^\n]*\.ghe\.com[^\n]*/gi)) {
+    assert.ok(command.includes('<name>.ghe.com'), `GHE.com gh auth command must use <name>.ghe.com placeholder: ${command}`);
+  }
+});
+
+test('gh version: the minimum gh version for listing signed-in hosts matches core/gh.js', () => {
+  const ghMin = /\bgh\s+(\d+\.\d+(?:\.\d+)?)\s+or newer\b/.exec(read('core/gh.js'))?.[1];
+  assert.equal(ghMin, '2.81', 'core/gh.js states the gh 2.81 minimum');
+  const paragraphs = README.split(/\n\n+/);
+  const found = new Set();
+  let mentionsHost = false;
+  for (const paragraph of paragraphs) {
+    const flat = paragraph.replace(/\s+/g, ' ');
+    const matches = [
+      ...flat.matchAll(
+        /(?:`gh`|\bgh\b)(?:(?!\.\s|;)[\s\S]){0,80}?(?:(?:at\s+least|>=)\s*(\d+\.\d+)(?:\.\d+)?|(\d+\.\d+)(?:\.\d+)?(?:\+|\s+or\s+(?:newer|higher|later)))/gi,
+      ),
+      ...flat.matchAll(
+        /(?:(?:at\s+least|>=)\s*(?:`gh`|\bgh\b)\s*(\d+\.\d+)(?:\.\d+)?|(?:(?:at\s+least|>=)\s*(\d+\.\d+)(?:\.\d+)?|(\d+\.\d+)(?:\.\d+)?(?:\+|\s+or\s+(?:newer|higher|later)))\s+(?:of\s+)?(?:`gh`|\bgh\b))/gi,
+      ),
+    ];
+    for (const match of matches) {
+      const version = match[1] ?? match[2] ?? match[3];
+      found.add(version);
+      if (/\bhosts?\b/i.test(flat)) mentionsHost = true;
+    }
+  }
+  assert.deepEqual([...found], [ghMin], 'README.md states the minimum gh version from core/gh.js');
+  assert.ok(mentionsHost, 'README.md ties the minimum gh version to listing/switching hosts');
+});
+
+test('panel Settings GitHub host: section name matches panel.tsx, switching rules, and host display', () => {
+  const panel = read('panel.tsx');
+  assert.ok(panel.includes('title="GitHub host"'), 'panel.tsx has the GitHub host Settings section');
+  assert.ok(
+    /\*\*(?:Settings\s*→\s*)?GitHub host\*\*|^#+ .*GitHub host\b/m.test(README),
+    'README.md names the GitHub host Settings section',
+  );
+
+  const paragraphs = README.split(/\n\n+/).map((block) => block.replace(/\s+/g, ' '));
+  assert.ok(
+    paragraphs.some((p) => /\b(?:one|a single)\b[^.]{0,30}\bhost\b[^.]{0,20}\bat a time\b/i.test(p)),
+    'README.md explains that the plugin uses one GitHub host at a time',
+  );
+  assert.ok(
+    paragraphs.some((p) => /\bhosts?\b/i.test(p) && /\bsigned[- ]in\b/i.test(p) && /(?:`gh`|\bgh\b)/.test(p)),
+    'README.md explains that the host is chosen from hosts signed in with gh',
+  );
+  assert.ok(
+    paragraphs.some((p) => /\bhosts?\b/i.test(p) && /\bswitch(?:es|ing)?\b/i.test(p) && /\bCodespaces?\b/i.test(p) && /\b(?:stop(?:ped|ping)?|off)\b/i.test(p)),
+    'README.md explains that running Codespaces on the current host must be stopped before switching',
+  );
+
+  const hostDisplay = paragraphs.filter(
+    (p) => /\bhosts?\b/i.test(p) && /(?:github\.com|ghe\.com|GitHub host)/i.test(p) && /\b(?:show|shows|shown|display|displays|name|names)\b/i.test(p),
+  );
+  assert.ok(
+    hostDisplay.some((p) => /status\s+bar|line at the bottom|bottom\s+(?:bar|of Orca)/i.test(p)),
+    'README.md explains that the status bar / bottom line shows the host when not github.com',
+  );
+  assert.ok(
+    hostDisplay.some((p) => /\bpanel\b|\beveryday\s+view\b/i.test(p)),
+    'README.md explains that the panel / Everyday view shows the host when not github.com',
+  );
+});
+
+test('cost: documents GHE.com organization/enterprise billing, list prices without discounts, and keeps github.com billing', () => {
+  const cost = section('## Cost');
+  assert.ok(cost.includes(webUrl(DEFAULT_HOST, '/settings/billing')), 'Cost keeps the github.com billing link');
+  assert.ok(/\bghe\.com\b/i.test(cost), 'Cost covers GHE.com');
+  assert.ok(/\borgani[sz]ations?\b/i.test(cost), 'Cost mentions organization billing');
+  assert.ok(/\benterprises?\b/i.test(cost), 'Cost mentions enterprise billing');
+  assert.ok(
+    cost.split('\n').some((line) => /\b(?:enterprises?|ghe\.com)\b/i.test(line) && /\bfree\b/i.test(line) && /\b(?:no|none|not|without)\b/i.test(line)),
+    'Cost states that organizations and enterprises / GHE.com get no personal free hours',
+  );
+  assert.ok(/\blist prices?\b|\bpublic\b[^.\n]{0,20}\bprices?\b/i.test(cost), 'Cost notes that estimates use GitHub public list prices');
+  assert.ok(/\bdiscounts?\b|\bnegotiated\b/i.test(cost), 'Cost notes that negotiated enterprise discounts are not included');
+  assert.ok(!/\.ghe\.com\/settings\/billing\b/i.test(cost), 'Cost does not link to a personal /settings/billing page on GHE.com');
+});
+
+test('uninstall: keeps github.com cleanup links and adds host-aware GHE.com links matching the code paths', () => {
+  const accessWays = read('core/access-ways.js');
+  const toolTexts = read('core/tool-texts.js');
+  const del = read('core/delete.js');
+  const cleanupPaths = ['/settings/codespaces', '/settings/personal-access-tokens', '/settings/tokens', '/codespaces'];
+  assert.ok(accessWays.includes("'/settings/codespaces'"), 'core/access-ways.js uses /settings/codespaces');
+  assert.ok(accessWays.includes("'/settings/personal-access-tokens'"), 'core/access-ways.js uses /settings/personal-access-tokens');
+  assert.ok(toolTexts.includes("'/settings/tokens'"), 'core/tool-texts.js uses /settings/tokens');
+  assert.ok(del.includes("'/codespaces'"), 'core/delete.js uses /codespaces');
+
+  const uninstall = section('## Take it off again');
+  for (const page of cleanupPaths) {
+    assert.ok(uninstall.includes(webUrl(DEFAULT_HOST, page)), `Take it off again keeps ${webUrl(DEFAULT_HOST, page)}`);
+  }
+  assert.ok(uninstall.includes(webUrl('<name>.ghe.com', '/')), 'Take it off again includes host-aware https://<name>.ghe.com/... cleanup links');
+  assert.doesNotMatch(uninstall, /\bexample\.ghe\.com\b/i, 'Take it off again never uses example.ghe.com');
+
+  const lines = uninstall.split('\n');
+  const hasGheSettings =
+    /https:\/\/<name>\.ghe\.com\/settings\//.test(uninstall) ||
+    lines.some((line) => /<name>\.ghe\.com/.test(line) && /\b(?:tokens?|secrets?|settings)\b/i.test(line));
+  const hasGheCodespaces =
+    /https:\/\/<name>\.ghe\.com\/codespaces\b/.test(uninstall) ||
+    lines.some((line) => /<name>\.ghe\.com/.test(line) && (/github\.com\/codespaces\b/.test(line) || /\b(?:nothing is left|check|see|left)\b[^.\n]*\bcodespaces?\b/i.test(line)));
+  assert.ok(hasGheSettings, 'Take it off again covers revoking tokens/secrets on https://<name>.ghe.com/...');
+  assert.ok(hasGheCodespaces, 'Take it off again covers checking remaining Codespaces on https://<name>.ghe.com/...');
+
+  for (const [url, page] of uninstall.matchAll(/https:\/\/<name>\.ghe\.com(\/[^\s)`\]>,;]+)/g)) {
+    if (page.includes('...') || page.includes('…')) continue;
+    const trimmed = page.replace(/[.:]+$/, '');
+    assert.ok(cleanupPaths.includes(trimmed), `unexpected GHE.com cleanup path in Take it off again: ${url}`);
+  }
+});
+
+test('not tried yet: states plainly that no real GHE.com host has been tried live', () => {
+  const notTried = section('### Not tried yet');
+  const gheBullets = notTried.split('\n').filter((line) => /^- /.test(line) && /\bghe\.com\b/i.test(line));
+  assert.notEqual(gheBullets.length, 0, '### Not tried yet has a bullet for GHE.com');
+  assert.match(gheBullets.join(' '), /\b(?:real|live|host)\b/i, 'the GHE.com bullet states that no real GHE.com host has been tried live');
 });
