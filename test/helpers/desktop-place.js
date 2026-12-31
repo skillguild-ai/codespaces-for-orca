@@ -63,8 +63,8 @@ else {
 }
 `;
 
-export async function makeDesktopPlace(t) {
-  const place = await makeTemplatePlace(t);
+export async function makeDesktopPlace(t, options = {}) {
+  const place = await makeTemplatePlace(t, options);
   const { at, program, write, doesFirst, NOW_MS: NOW } = place;
   const bin = (name) => at('bin', name);
   const said = (name) => `'${at('said', name)}'`;
@@ -96,8 +96,8 @@ other=''
 [ ! -e ${said('server')} ] || read -r other rest < ${said('server')}
 if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then echo '(EE) Server is already active for display 1' >&2; exit 1; fi
 exec '${process.execPath}' ${said('server-program.cjs')} ${said('server')} "$began" ${said('clock')} ${said('server answers')} "$@"`);
-  program(bin('websockify'), `${tells('websockify')}\n${doesFirst('websockify')}\n${STAYS}`);
-  program(bin('jwm'), `${tells('jwm')}\n${CONNECTS}\n${doesFirst('jwm')}\n${STAYS}`);
+  program(bin('websockify'), `${tells('websockify')}\ntrap 'echo "$$" >> ${said('exited')}' EXIT\n${doesFirst('websockify')}\necho "$$" >> ${said('ready')}\n${STAYS}`);
+  program(bin('jwm'), `${tells('jwm')}\ntrap 'echo "$$" >> ${said('exited')}' EXIT\n${CONNECTS}\n${doesFirst('jwm')}\necho "$$" >> ${said('ready')}\n${STAYS}`);
   program(bin('xprintidle'), `echo asked >> ${said('asked')}
 ${tells('xprintidle')}
 ${CONNECTS}
@@ -163,8 +163,43 @@ for my $file (@files) {
     const alive = new Set((await place.processes()).map((each) => each.pid));
     return Object.fromEntries(THREE.map((name) => [name, starts(name).map((each) => each.pid).filter((pid) => alive.has(pid))]));
   };
+  const runningByPid = async () => {
+    const sleepParents = place.marks('sleep-parents');
+    const started = Object.fromEntries(THREE.map((name) => [name, starts(name)]));
+    const procs = new Map((await place.processes()).map((each) => [each.pid, each]));
+    const now = Object.fromEntries(THREE.map((name) => [name, started[name].map((each) => each.pid).filter((pid) => procs.has(pid))]));
+    return { now, procs, started, sleepParents };
+  };
   const answers = (pid) => place.marks('answered').filter((each) => Number(each) === pid).length;
+  const readyPids = () => new Set(place.marks('ready').map(Number));
+  const exitedPids = () => new Set(place.marks('exited').map(Number));
   const serverNow = () => fs.readFileSync(at('said', 'server'), 'utf8').split(' ');
+  const launchedDesktops = [];
+  const desktopSleeps = (desktopPids, sleepParents = place.marks('sleep-parents')) => sleepParents
+    .map((line) => line.split('\t'))
+    .filter(([ppid, seconds]) => desktopPids.has(Number(ppid)) && Number(seconds) !== 10).length;
+  const desktopLogTail = () => {
+    const file = path.join(place.state, 'desktop.log');
+    if (!fs.existsSync(file)) return '';
+    return fs.readFileSync(file, 'utf8').trim().split('\n').slice(-20).join('\n');
+  };
+  const diagnostics = (now) => {
+    const parts = [
+      `running: ${JSON.stringify(now)}`,
+      `starts: ${JSON.stringify(Object.fromEntries([...THREE, 'xprintidle'].map((name) => [name, starts(name).length])))}`,
+      `answers: ${place.marks('answered').length}`,
+    ];
+    const note = place.notes().desktop;
+    if (note) parts.push(`notes/desktop (${note.state}): ${note.text.trim()}`);
+    const log = desktopLogTail();
+    if (log) parts.push(`desktop.log:\n${log}`);
+    const exited = launchedDesktops.filter((each) => each.ended !== null);
+    if (exited.length > 0) {
+      const last = exited.at(-1).ended;
+      parts.push(`desktop.sh exit code: ${last.code}${last.output.trim() ? `\ndesktop.sh output:\n${last.output.trim()}` : ''}`);
+    }
+    return parts.join('\n');
+  };
 
   const input = path.join(place.state, 'desktop-input');
   return Object.assign(place, {
@@ -172,17 +207,73 @@ for my $file (@files) {
     /** Starts desktop.sh, as start.sh does it. */
     desktop() {
       fs.mkdirSync(place.state, { recursive: true });
-      return place.launch('bash', [place.script('desktop.sh'), place.state]);
+      const run = place.launch('bash', [place.script('desktop.sh'), place.state]);
+      const entry = { pid: run.pid, ended: null };
+      run.ended.then((result) => (entry.ended = result));
+      launchedDesktops.push(entry);
+      return run;
     },
     /**
      * Waits until exactly one of each of the three runs, none of them one of `before`, and the
-     * server has told its idle time. Gives their pids by name.
+     * server has told its idle time. Gives their pids by name. Fails with diagnostics when
+     * desktop.sh exits or repeatedly completes failed startup attempts for the server or a helper.
+     * Optional `onPoll` runs at the end of each completed poll pass that did not settle `up()`.
      */
-    async up(before = []) {
+    async up(before = [], { onPoll } = {}) {
       let now;
+      const { procs: initialProcs, started: initialStarted, sleepParents: initialSleepParents } = await runningByPid();
+      const desktopPids = new Set(launchedDesktops.map((each) => each.pid));
+      const noteDesktopPids = (procs) => {
+        for (const proc of procs.values()) {
+          if (/desktop\.sh/.test(proc.command)) desktopPids.add(proc.pid);
+        }
+      };
+      noteDesktopPids(initialProcs);
+      const initialServerStarts = initialStarted[SERVER].length;
+      const alreadyDeadServers = new Set(initialStarted[SERVER].map((each) => each.pid).filter((pid) => !initialProcs.has(pid)));
+      const initialDesktopSleeps = desktopSleeps(desktopPids, initialSleepParents);
+      const initialHelperStarts = { websockify: initialStarted.websockify.length, jwm: initialStarted.jwm.length };
       await waitFor(async () => {
-        now = await running();
-        return THREE.every((name) => now[name].length === 1 && !before.includes(now[name][0])) && answers(now[SERVER][0]) > 0;
+        const { now: current, procs, started, sleepParents } = await runningByPid();
+        now = current;
+        noteDesktopPids(procs);
+        const ready = readyPids();
+        const exited = exitedPids();
+        const helperUp = (name) => {
+          const pid = now[name][0];
+          if (pid === undefined || exited.has(pid)) return false;
+          if (ready.has(pid)) return true;
+          const cmd = procs.get(pid)?.command ?? '';
+          return cmd !== '' && !cmd.startsWith('(') && !cmd.includes(bin(name));
+        };
+        const allUp = THREE.every((name) => now[name].length === 1 && !before.includes(now[name][0]))
+          && answers(now[SERVER][0]) > 0
+          && helperUp('websockify')
+          && helperUp('jwm');
+        if (allUp) return true;
+
+        if (launchedDesktops.length > 0 && launchedDesktops.every((each) => each.ended !== null) && (await place.desktops()).length === 0) {
+          const last = launchedDesktops.at(-1).ended;
+          assert.fail(`desktop.sh exited before bringing up the desktop (code ${last.code})\n${diagnostics(now)}`);
+        }
+        const failedServersSinceUp = started[SERVER]
+          .filter((each) => !before.includes(each.pid) && !alreadyDeadServers.has(each.pid) && !procs.has(each.pid) && answers(each.pid) === 0).length;
+        if (failedServersSinceUp >= 2) {
+          assert.fail(`desktop.sh failed to start ${SERVER} after ${failedServersSinceUp} completed attempts\n${diagnostics(now)}`);
+        }
+        if (now[SERVER].length === 0 && started[SERVER].length === initialServerStarts && desktopSleeps(desktopPids, sleepParents) >= initialDesktopSleeps + 2) {
+          assert.fail(`desktop.sh failed before starting ${SERVER}\n${diagnostics(now)}`);
+        }
+        for (const name of ['websockify', 'jwm']) {
+          const aliveSet = new Set(now[name]);
+          const failedSinceUp = started[name].slice(initialHelperStarts[name])
+            .filter((each) => !aliveSet.has(each.pid) && !ready.has(each.pid)).length;
+          if (failedSinceUp >= 3) {
+            assert.fail(`desktop.sh failed to keep ${name} running (${failedSinceUp} failed starts)\n${diagnostics(now)}`);
+          }
+        }
+        onPoll?.();
+        return false;
       }, () => `one of each of the three programs to run and to answer; these run: ${JSON.stringify(now)}`);
       return Object.fromEntries(THREE.map((name) => [name, now[name][0]]));
     },

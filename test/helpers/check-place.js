@@ -19,7 +19,7 @@ export const SCRIPT = fileURLToPath(new URL('../../core/check.sh', import.meta.u
 
 const quoted = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 
-export async function makePlace(t) {
+export async function makePlace(t, { systemDirs = ['/usr/bin', '/bin'] } = {}) {
   // The real path: on macOS the temporary folder is behind a symbolic link.
   const root = fs.realpathSync(await temporaryFolder(t));
   const at = (...names) => path.join(root, ...names);
@@ -130,11 +130,14 @@ exec ${quoted(real)} "$@"`);
     pathWithout(...missing) {
       const folder = at(`without ${missing.join(' ')}`);
       fs.mkdirSync(folder);
-      for (const from of new Set(['/usr/bin', '/bin'].map((each) => fs.realpathSync(each)))) {
+      for (const from of new Set(systemDirs.map((each) => fs.realpathSync(each)))) {
         for (const name of fs.readdirSync(from)) {
           const to = path.join(folder, name);
           if (!missing.includes(name) && !fs.existsSync(to)) fs.symlinkSync(path.join(from, name), to);
         }
+      }
+      if (!missing.includes('timeout') && !fs.existsSync(path.join(folder, 'timeout'))) {
+        fs.symlinkSync(path.join(timeout.dir, 'timeout'), path.join(folder, 'timeout'));
       }
       return folder;
     },
