@@ -413,22 +413,39 @@ if (argv.includes('--help')) {
   test('overview returns the active GHE.com githubHost and reads only that host’s records', async (t) => {
     const cs = elsewhere(11, { name: 'enterprise-one', displayName: 'Enterprise One', state: 'Available' });
     const world = await makeWorld(t, { codespaces: [cs], allows: [] });
-    const core = world.core();
+    const gh = path.join(world.root, 'route-gh');
+    const journal = path.join(world.root, 'routing.tsv');
+    fs.writeFileSync(journal, '');
+    fs.writeFileSync(gh, `#!/bin/sh
+printf '%s\t%s\t%s\t%s\n' "$GH_HOST" "$1" "$2" "$3" >> ${quote(journal)}
+if [ "$GH_HOST" != "example.ghe.com" ]; then
+  echo "Unexpected GH_HOST: $GH_HOST" >&2
+  exit 1
+fi
+if [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = example.ghe.com ]; then
+  shift 3
+  exec ${quote(world.gh)} api --hostname github.com "$@"
+fi
+exec ${quote(world.gh)} "$@"
+`, { mode: 0o755 });
+    const core = world.core({ gh });
     assert.equal(await core.githubHost(), 'github.com');
     assert.equal(await core.setHost('Example.GHE.COM'), 'example.ghe.com');
     assert.equal(await core.githubHost(), 'example.ghe.com');
 
     const gheDir = recordsDirectory(world.recordsDir, 'example.ghe.com');
     fs.mkdirSync(gheDir, { recursive: true });
-    fs.writeFileSync(path.join(gheDir, '11.json'), JSON.stringify(recordOf(cs, { githubHost: 'example.ghe.com' })));
-    // A github.com record with the same ID must not appear under example.ghe.com.
+    fs.writeFileSync(path.join(gheDir, `${cs.id}.json`), JSON.stringify(recordOf(cs, { githubHost: 'example.ghe.com' })));
+    // A github.com record with the same ID must not interfere with example.ghe.com.
     fs.mkdirSync(world.recordsDir, { recursive: true });
-    fs.writeFileSync(path.join(world.recordsDir, '99.json'), JSON.stringify(recordOf(elsewhere(99, { name: 'public-one' }))));
+    fs.writeFileSync(path.join(world.recordsDir, `${cs.id}.json`), JSON.stringify(recordOf({ ...cs, name: 'public-one', display_name: 'Public One' })));
 
     const answer = await core.overview();
     assert.equal(answer.githubHost, 'example.ghe.com');
     assert.deepEqual(answer.codespaces.map(({ name, title }) => [name, title]), [['enterprise-one', 'Enterprise One']]);
     assert.deepEqual(answer.others, []);
+    const routed = fs.readFileSync(journal, 'utf8').trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
+    assert.deepEqual(routed, [['example.ghe.com', 'api', '--hostname', 'example.ghe.com']]);
   });
 
   test('hostRecords returns ok and unreadable records for the active host only, with power and order', async (t) => {

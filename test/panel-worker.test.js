@@ -1060,9 +1060,31 @@ describe('Group 5: hosts and switch-host requests', () => {
   });
 
   test('real createCore integration: enforces stateOf (including not-known) and disk records, persists host.json, and keeps old records on switch back', async (t) => {
+    const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
     const csOn = elsewhere(1, { name: 'pub-one', displayName: 'Public One', state: 'Available' });
     const world = await makeWorld(t, { codespaces: [csOn], allows: [] });
-    const core = world.core();
+    const enterpriseWorld = await makeWorld(t, { codespaces: [], allows: [] });
+    const gh = path.join(world.root, 'route-gh');
+    const journal = path.join(world.root, 'routing.tsv');
+    fs.writeFileSync(journal, '');
+    fs.writeFileSync(gh, `#!/bin/sh
+printf '%s\t%s\t%s\t%s\n' "$GH_HOST" "$1" "$2" "$3" >> ${quote(journal)}
+case "$GH_HOST" in
+  github.com) target=${quote(world.gh)} ;;
+  example.ghe.com) target=${quote(enterpriseWorld.gh)} ;;
+  *) echo "Unexpected GH_HOST: $GH_HOST" >&2; exit 1 ;;
+esac
+if [ "$1" = api ] && [ "$2" = --hostname ]; then
+  if [ "$3" != "$GH_HOST" ]; then
+    echo "Mismatched --hostname $3 vs GH_HOST $GH_HOST" >&2
+    exit 1
+  fi
+  shift 3
+  exec "$target" api --hostname github.com "$@"
+fi
+exec "$target" "$@"
+`, { mode: 0o755 });
+    const core = world.core({ gh });
     const pubRecords = openRecords(world.recordsDir, () => new Date(START), undefined, 'github.com');
     await pubRecords.change(csOn.id, () => ({ id: csOn.id, name: 'pub-one', displayName: 'Public One', power: 'on', bot: { id: RANGER.id, name: RANGER.name } }));
 
@@ -1100,9 +1122,11 @@ describe('Group 5: hosts and switch-host requests', () => {
     await untilQuiet('status bar update after switch');
     assert.equal(seen.bar.at(-1)?.text, 'No Codespace on · example.ghe.com', 'status bar shows example.ghe.com');
 
-    // Switch back to github.com: prior github.com record is still intact.
+    // Switch back to github.com: checks example.ghe.com cleanly and keeps prior github.com record intact.
     assert.deepEqual(await seen.request('switch-host', { githubHost: 'github.com' }), { githubHost: 'github.com' });
     assert.equal(await core.githubHost(), 'github.com');
     assert.deepEqual((await core.hostRecords()).map(({ id, name, power }) => ({ id, name, power })), [{ id: String(csOn.id), name: 'pub-one', power: 'off' }]);
+    const routed = fs.readFileSync(journal, 'utf8').trimEnd().split('\n').filter(Boolean).map((line) => line.split('\t'));
+    assert.ok(routed.some(([host, cmd, flag, hostname]) => host === 'example.ghe.com' && cmd === 'api' && flag === '--hostname' && hostname === 'example.ghe.com'), 'queried example.ghe.com before switching back');
   });
 });
