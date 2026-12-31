@@ -193,8 +193,8 @@ describe('settings', { concurrency: 6 }, () => {
     const world = await makeWorld(t);
     for (const stayOnUntil of [after(HOUR), null, after(20 * HOUR), 'tomorrow']) {
       for (const change of [{ stayOnUntil }, { programsCount: true, stayOnUntil }]) {
-        for (const refused of [changeDefaults(world, change), planWith(world, change)]) {
-          const error = await failsWith(refused, 'setting-only-for-one');
+        for (const refuse of [() => changeDefaults(world, change), () => planWith(world, change)]) {
+          const error = await failsWith(refuse(), 'setting-only-for-one');
           assert.equal(error.setting, 'stayOnUntil');
           assert.match(error.message, /exist/i);
         }
