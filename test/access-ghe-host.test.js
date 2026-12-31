@@ -6,9 +6,10 @@ import { test } from 'node:test';
 import { openHost } from '../core/host.js';
 import { openRecords } from '../core/records.js';
 import { makePlace } from './helpers/check-place.js';
-import { runWith } from './helpers/git-sign-in-place.js';
+import { MINE, runWith } from './helpers/git-sign-in-place.js';
 import { makeServerPlace, refuses, tells } from './helpers/server-place.js';
-import { elsewhere, failsWith, makeWorld } from './helpers/world.js';
+import { startPlace } from './helpers/template-ghe-place.js';
+import { assertNothingOf, elsewhere, failsWith, makeWorld } from './helpers/world.js';
 
 const HOST = 'example.ghe.com';
 const REPOSITORY = 'octo-org/tools';
@@ -101,16 +102,14 @@ test('the MCP access tool accepts an HTTPS repository on its selected host and r
   assert.equal(place.world.calls().length, before);
 });
 
-async function makeProbe(t, { refused = false } = {}) {
-  const place = await makePlace(t);
-  const log = place.at('git probes');
-  const settings = place.at('global git settings');
+function writeGitProbe(file, log, refused) {
   const real = process.env.PATH.split(path.delimiter).map((dir) => path.join(dir, 'git'))
     .find((file) => fs.existsSync(file));
   assert.ok(real, 'git is available for read-only credential config queries');
   // Git remains real for config queries. The stand-in handles the isolated object's
   // creation and all transport operations, so no Git command can contact a service.
-  place.program(place.at('bin', 'git'), [
+  fs.writeFileSync(file, [
+    '#!/bin/sh',
     'case "$1" in',
     '  ls-remote|push)',
     '    printf "%s\\t" "$GIT_TERMINAL_PROMPT" "$@" >> ' + quote(log),
@@ -121,7 +120,15 @@ async function makeProbe(t, { refused = false } = {}) {
     '  hash-object|-c) printf "%040d\\n" 1 ;;',
     '  *) exit 65 ;;',
     'esac',
-  ].join('\n'));
+    '',
+  ].join('\n'), { mode: 0o755 });
+}
+
+async function makeProbe(t, { refused = false } = {}) {
+  const place = await makePlace(t);
+  const log = place.at('git probes');
+  const settings = place.at('global git settings');
+  writeGitProbe(place.at('bin', 'git'), log, refused);
   return {
     place,
     env: { ...place.env, GIT_CONFIG_GLOBAL: settings },
@@ -185,3 +192,88 @@ test('the bash probe refuses an unsafe ACCESS_HOST before asking git to transpor
   assert.ok(result.code !== 0 || JSON.parse(result.out).read === false, 'the unsafe host does not work');
   assert.equal(fs.existsSync(probe.place.at('git probes')), false);
 });
+
+async function remoteProbe(t, { startOn } = {}) {
+  const place = await startPlace(t);
+  place.secrets({ OTHER_REPOS_TOKEN: MINE });
+  if (startOn !== undefined) await place.start(`https://${startOn}`);
+  const log = place.at('git probes');
+  const clock = place.at('probe clock');
+  fs.writeFileSync(clock, '0\n');
+  writeGitProbe(place.at('bin', 'git'), log, true);
+  place.program('timeout', '[ "$1" = -k ] && [ "$2" = 2 ] || exit 65\nshift 3\nexec "$@"');
+  const script = fs.readFileSync(new URL('../core/access.sh', import.meta.url), 'utf8');
+  return {
+    ...place,
+    run: (env = {}) => runWith('/bin/bash', ['-s'], {
+      cwd: place.root, input: script,
+      env: { ...place.env, CODESPACES_FOR_ORCA_CLOCK: clock, ACCESS_REPOSITORY: REPOSITORY, ...env },
+    }),
+    calls: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trimEnd().split('\n').map((line) => line.trimEnd().split('\t')) : [],
+  };
+}
+
+function assertRefusedProbe(result) {
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(JSON.parse(result.out), {
+    access: 1, read: false, push: false, reason: 'not-allowed', said: 'Repository not found.',
+  });
+  assertNothingOf(MINE, result.out + result.err, 'the access diagnostic');
+}
+
+for (const [from, startOn] of [['template startup', HOST], ['the operation alone', undefined]]) {
+  test(`the bash probe uses the enterprise host from ${from} with no URL variables`, async (t) => {
+    const probe = await remoteProbe(t, { startOn });
+    if (startOn === undefined) probe.settings(`[credential "https://${HOST}"]\n  helper = ${probe.helper}\n`);
+    assertRefusedProbe(await probe.run({ ACCESS_HOST: HOST }));
+    const calls = probe.calls();
+    assert.equal(calls.length, 2);
+    const [read, push] = calls;
+    assert.deepEqual(read, ['0', 'ls-remote', REPOSITORY_URL]);
+    assert.deepEqual(push.slice(0, 5), ['0', 'push', '--dry-run', '--no-verify', REPOSITORY_URL]);
+    assert.deepEqual(probe.urls(), ['https://api.example.ghe.com/user']);
+  });
+}
+
+test('the bash probe keeps the public default API when no enterprise host is present', async (t) => {
+  const probe = await remoteProbe(t);
+  probe.settings(`[credential "https://github.com"]\n  helper = ${probe.helper}\n`);
+  assertRefusedProbe(await probe.run());
+  assert.equal(probe.calls().length, 2);
+  assert.deepEqual(probe.urls(), ['https://api.github.com/user']);
+});
+
+for (const [description, startOn, env] of [
+  ['enterprise ACCESS_HOST and public server URL', HOST, { ACCESS_HOST: HOST, GITHUB_SERVER_URL: 'https://github.com' }],
+  ['enterprise ACCESS_HOST and public API URL', HOST, { ACCESS_HOST: HOST, GITHUB_API_URL: 'https://api.github.com' }],
+  ['public ACCESS_HOST and enterprise server URL', 'github.com', { ACCESS_HOST: 'github.com', GITHUB_SERVER_URL: 'https://example.ghe.com' }],
+  ['public ACCESS_HOST and enterprise API URL', 'github.com', { ACCESS_HOST: 'github.com', GITHUB_API_URL: 'https://api.example.ghe.com' }],
+  ['enterprise ACCESS_HOST and public startup', 'github.com', { ACCESS_HOST: HOST }],
+  ['public ACCESS_HOST and enterprise startup', HOST, { ACCESS_HOST: 'github.com' }],
+]) {
+  test(`the bash probe sends no requests for ${description}`, async (t) => {
+    const probe = await remoteProbe(t, { startOn });
+    const result = await probe.run(env);
+    assert.deepEqual(probe.calls(), [], 'no Git transport');
+    assert.deepEqual(probe.urls(), [], 'no credential sent to curl');
+    assert.ok(result.code !== 0 || (JSON.parse(result.out).read === false && JSON.parse(result.out).push === false));
+    assertNothingOf(MINE, result.out + result.err, 'the refused access diagnostic');
+  });
+}
+
+for (const url of ['https://EXAMPLE.Ghe.Com', 'https://example.ghe.com:443', 'HTTPS://example.ghe.com']) {
+  test(`after a Git refusal, the bash probe respects the selected HTTPS helper for ${url}`, async (t) => {
+    const probe = await remoteProbe(t);
+    const settings = `[credential "https://${HOST}"]\n  helper = ${probe.helper}\n`;
+    probe.settings('[credential "https://example.ghe.com.evil.invalid"]\n  helper = unrelated\n' +
+      '[credential "https://example.ghe.com:444"]\n  helper = other-port\n' + settings);
+    assertRefusedProbe(await probe.run({ ACCESS_HOST: HOST, GITHUB_SERVER_URL: 'https://example.ghe.com' }));
+    assert.deepEqual(probe.urls(), ['https://api.example.ghe.com/user']);
+
+    probe.settings(`[credential "${url}"]\n  helper = user-managed\n` + settings);
+    const result = await probe.run({ ACCESS_HOST: HOST, GITHUB_SERVER_URL: 'https://example.ghe.com' });
+    assert.equal(result.code, 0, result.err);
+    assert.equal(JSON.parse(result.out).reason, 'other-helper');
+    assert.deepEqual(probe.urls(), ['https://api.example.ghe.com/user'], 'no new plugin API query for the user helper');
+  });
+}

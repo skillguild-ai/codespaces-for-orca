@@ -1,58 +1,16 @@
 // Group 4: the template's start command and image credential protocol on an enterprise host.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 import { test } from 'node:test';
-import { HERE, MINE, OTHER, OWN, makeSignInPlace, runWith } from './helpers/git-sign-in-place.js';
-import { FLOCK } from './helpers/template-place.js';
-import { assertNothingOf, temporaryFolder } from './helpers/world.js';
+import { everyFile } from './helpers/check-place.js';
+import { HERE, MINE, OTHER, OWN, makeSignInPlace } from './helpers/git-sign-in-place.js';
+import { startPlace } from './helpers/template-ghe-place.js';
+import { assertNothingOf } from './helpers/world.js';
 
 const HOST = 'example.ghe.com';
 const SERVER = 'https://example.ghe.com/';
 const API = 'https://api.example.ghe.com';
 const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
-
-async function startPlace(t) {
-  const root = await temporaryFolder(t);
-  const at = (...parts) => path.join(root, ...parts);
-  const entry = at('workspaces', 'hello', '.devcontainer', 'orca', 'start.sh');
-  for (const folder of ['bin', 'home', 'image', 'tmp']) fs.mkdirSync(at(folder));
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  fs.copyFileSync(new URL('../template/start.sh', import.meta.url), entry);
-  const helper = at('image', 'git-sign-in.sh');
-  fs.copyFileSync(new URL('../template/image/git-sign-in.sh', import.meta.url), helper);
-  fs.chmodSync(helper, 0o755);
-  fs.writeFileSync(at('bin', 'fixture-flock'), FLOCK, { mode: 0o755 });
-  // No background program starts. Report that the keeper owns its lock on the first query.
-  fs.writeFileSync(at('bin', 'flock'), '#!/bin/sh\ncase "$2" in */keeper.lock) exit 1 ;; esac\nexec ' +
-    quote(at('bin', 'fixture-flock')) + ' "$@"\n', { mode: 0o755 });
-  fs.writeFileSync(at('bin', 'setsid'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  fs.writeFileSync(at('bin', 'sleep'), '#!/bin/sh\nexit 66\n', { mode: 0o755 });
-  fs.writeFileSync(at('empty-system-git-config'), '');
-  const env = {
-    HOME: at('home'), TMPDIR: at('tmp'), XDG_CONFIG_HOME: at('home', '.config'),
-    PATH: at('bin') + path.delimiter + process.env.PATH, ORCA_TEMPLATE_IMAGE: at('image'),
-    GIT_CONFIG_SYSTEM: at('empty-system-git-config'),
-  };
-  const site = (host) => 'credential.https://' + host;
-  const read = async (key) => {
-    const result = await runWith('git', ['config', '-z', '--get-all', key], { cwd: root, env });
-    assert.ok(result.code === 0 || result.code === 1, result.err);
-    return result.out.split('\0').slice(0, -1);
-  };
-  return {
-    helper,
-    settings: (text) => fs.writeFileSync(at('home', '.gitconfig'), text),
-    start: async (server) => {
-      const result = await runWith('/bin/bash', [entry], {
-        cwd: root, env: { ...env, ...(server !== undefined && { GITHUB_SERVER_URL: server }) },
-      });
-      assert.equal(result.code, 0, result.err);
-    },
-    helpers: (host) => read(site(host) + '.helper'),
-    paths: (host) => read(site(host) + '.useHttpPath'),
-  };
-}
 
 test('template start scopes git to its selected HTTPS host and steps back for a user helper there', async (t) => {
   const place = await startPlace(t);
@@ -80,6 +38,62 @@ test('template start declines an unsafe server URL and defaults to github.com wh
   assert.deepEqual(await place.helpers('github.com'), ['', place.helper]);
   assert.deepEqual(await place.paths('github.com'), ['true']);
 });
+
+for (const host of [HOST, 'github.com']) {
+  test(`Git fills the own repository on ${host} in a fresh process after template startup`, async (t) => {
+    const place = await startPlace(t);
+    place.secrets({ GITHUB_TOKEN: OWN, GITHUB_REPOSITORY: HERE });
+    await place.start(host === HOST ? SERVER : undefined);
+
+    const fill = await place.fill(host);
+    assert.equal(fill.code, 0, fill.err);
+    const { username, password } = fill.answer;
+    assert.deepEqual({ username, password }, { username: 'x-access-token', password: OWN });
+    assert.deepEqual(place.urls(), [], 'the own repository needs no API query');
+    assertNothingOf([OWN, Buffer.from(OWN).toString('base64')], Object.values(everyFile(place.env.HOME)).join('\n'),
+      'the home folder');
+  });
+
+  test(`Git declines conflicting server or API URLs after template startup on ${host}`, async (t) => {
+    const place = await startPlace(t);
+    place.secrets({ GITHUB_TOKEN: OWN, GITHUB_REPOSITORY: HERE });
+    await place.start(host === HOST ? SERVER : undefined);
+    const foreign = host === HOST ? 'github.com' : HOST;
+
+    for (const env of [
+      { GITHUB_SERVER_URL: `https://${foreign}` },
+      { GITHUB_API_URL: `https://api.${foreign}` },
+      { GITHUB_SERVER_URL: `https://${host}`, GITHUB_API_URL: `https://api.${foreign}` },
+      { GITHUB_SERVER_URL: `https://${foreign}`, GITHUB_API_URL: `https://api.${host}` },
+    ]) {
+      for (const target of [host, foreign]) {
+        const fill = await place.fill(target, env);
+        assert.equal(fill.answer, null, `no credential for ${target} with ${JSON.stringify(env)}`);
+        assertNothingOf(OWN, fill.out + fill.err, 'the refused Git credential fill');
+      }
+    }
+    assert.deepEqual(place.urls(), [], 'no credential sent to curl');
+  });
+}
+
+for (const url of ['https://EXAMPLE.Ghe.Com', 'https://example.ghe.com:443', 'HTTPS://example.ghe.com']) {
+  test(`template startup preserves the HTTPS helper for ${url} that Git uses for ${HOST}`, async (t) => {
+    const place = await startPlace(t);
+    const helper = place.at('bin', 'user-managed');
+    const settings = `[credential "${url}"]\n  helper = ${helper}\n`;
+    place.program('user-managed', '[ "$1" = get ] || exit 65\nprintf "username=fixture-user\\npassword=made-up-user\\n"');
+    place.settings(settings);
+    place.secrets({ GITHUB_TOKEN: OWN, GITHUB_REPOSITORY: HERE });
+
+    const before = await place.fill(HOST);
+    assert.equal(before.answer?.username, 'fixture-user', 'Git recognizes the original helper');
+    await place.start(SERVER);
+    const after = await place.fill(HOST, { GITHUB_SERVER_URL: SERVER, GITHUB_API_URL: API });
+    assert.equal(after.code, 0, after.err);
+    assert.deepEqual(after.answer, before.answer, 'Git still uses the original helper');
+    assert.equal(fs.readFileSync(place.at('home', '.gitconfig'), 'utf8'), settings);
+  });
+}
 
 async function credentials(t) {
   const place = await makeSignInPlace(t);
