@@ -53,7 +53,7 @@ function connected() {
     });
   });
   server.on('error', (error) => end(255, `ssh stand-in: cannot listen on the socket: ${error.code}`));
-  server.listen(socket);
+  server.listen(socket, () => files.mark(`ssh-listens-${process.pid}`));
   process.stdin.resume().on('end', () => {
     isOver = true;
     files.mark('ssh-leaves');
