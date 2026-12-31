@@ -1578,4 +1578,362 @@ exec "$target" "$@"
     assert.doesNotMatch(afterOfflineText, /Old Public Title/, 'previous host title does not leak into offline refusal on new host');
     assert.match(afterOfflineText, new RegExp(ONE), 'falls back to machine name in offline refusal on new host');
   });
+
+  // Issue 62, Round 2 Finding 1: busy names stay present if an in-flight click finishes while switch-host awaits hostRecords().
+  test('switch-host busy refusal keeps naming busy Codespaces even if the in-flight click finishes while awaiting hostRecords', async (t) => {
+    await t.test('prior overview cached title survives in-flight stop finishing while awaiting hostRecords', async (st) => {
+      const stopGate = Promise.withResolvers();
+      const recordsStarted = Promise.withResolvers();
+      const recordsGate = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [{ name: ONE, title: 'Alpha Workspace', state: 'on' }],
+          }),
+          hostRecords: () => {
+            recordsStarted.resolve();
+            return recordsGate.promise;
+          },
+          stop: () => stopGate.promise,
+        },
+      });
+
+      await worker.request('overview', {});
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const switching = worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      await Promise.race([recordsStarted.promise, switching]);
+
+      stopGate.resolve({ status: 'stopped', notices: [] });
+      await worker.acted(1);
+      await settle();
+
+      recordsGate.resolve([]);
+      const { error } = await switching;
+      isThreeParts(error, 'busy race with prior overview');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.match(error.what, /Alpha Workspace/, `still names cached display title: ${error.what}`);
+      assert.doesNotMatch(whole, new RegExp(ONE), 'omits raw machine name');
+      assert.doesNotMatch(whole, /for\s*\./, `does not produce empty busy target: ${whole}`);
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    });
+
+    await t.test('no prior overview uses hostRecords displayName when in-flight stop finishes while awaiting hostRecords', async (st) => {
+      const stopGate = Promise.withResolvers();
+      const recordsStarted = Promise.withResolvers();
+      const recordsGate = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          hostRecords: () => {
+            recordsStarted.resolve();
+            return recordsGate.promise;
+          },
+          stop: () => stopGate.promise,
+        },
+      });
+
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const switching = worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      await recordsStarted.promise;
+
+      stopGate.resolve({ status: 'stopped', notices: [] });
+      await worker.acted(1);
+      await settle();
+
+      recordsGate.resolve([{ id: '1', status: 'ok', name: ONE, displayName: 'Disk Backend', power: 'on', order: null }]);
+      const { error } = await switching;
+      isThreeParts(error, 'busy race with hostRecords displayName');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.match(error.what, /Disk Backend/, `names displayName from hostRecords: ${error.what}`);
+      assert.doesNotMatch(whole, new RegExp(ONE), 'omits raw machine name');
+      assert.doesNotMatch(whole, /for\s*\./, `does not produce empty busy target: ${whole}`);
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    });
+
+    await t.test('no prior overview falls back to machine name when in-flight stop finishes and hostRecords rejects', async (st) => {
+      const stopGate = Promise.withResolvers();
+      const recordsStarted = Promise.withResolvers();
+      const recordsGate = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          hostRecords: () => {
+            recordsStarted.resolve();
+            return recordsGate.promise;
+          },
+          stop: () => stopGate.promise,
+        },
+      });
+
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const switching = worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      await recordsStarted.promise;
+
+      stopGate.resolve({ status: 'stopped', notices: [] });
+      await worker.acted(1);
+      await settle();
+
+      recordsGate.reject(refused('disk-failed'));
+      const { error } = await switching;
+      isThreeParts(error, 'busy race with rejected hostRecords');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.match(error.what, new RegExp(ONE), `falls back to machine name when hostRecords rejects: ${error.what}`);
+      assert.doesNotMatch(whole, /for\s*\./, `does not produce empty busy target: ${whole}`);
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    });
+  });
+
+  // Issue 62, Round 2 Finding 2: valid panel card titles matching /codespaces?_[a-z_]+/ must not erase switch-refusal reasons.
+  test('switch-host refusals preserve display titles matching codespace_* or codespaces_* while still sanitizing unsafe text and stripping tool names from ordinary core errors', async (t) => {
+    const assertPreservedTitles = (error, title, otherTitle, label) => {
+      isThreeParts(error, label);
+      assert.notEqual(error.what, 'It did not work.', `${label}: refusal reason must not collapse to fallback`);
+      assert.ok(error.what.includes(title), `${label}: expected "${title}" in "${error.what}"`);
+      assert.ok(error.what.includes(otherTitle), `${label}: expected "${otherTitle}" in "${error.what}"`);
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.doesNotMatch(whole, new RegExp(`${ONE}|${TWO}`), `${label}: omits raw machine names`);
+    };
+
+    for (const title of ['codespace_demo 1234567890', 'codespaces_app 1234567890']) {
+      await t.test(`live overview refusal preserves "${title}" and second blocker`, async (st) => {
+        let activeHost = 'github.com';
+        const worker = begin(st, {
+          core: {
+            githubHost: async () => activeHost,
+            setHost: async (host) => { activeHost = host; return host; },
+            overview: async () => ({
+              at: '2026-12-23T12:00:00.000Z',
+              githubHost: activeHost,
+              pricesReadOn: '2026-12-22',
+              others: [],
+              codespaces: [
+                { name: ONE, title, state: 'on' },
+                { name: TWO, title: 'Studio 123', state: 'on' },
+              ],
+            }),
+            hostRecords: async () => [],
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        assertPreservedTitles(error, title, 'Studio 123', `live overview (${title})`);
+        assert.equal(activeHost, 'github.com');
+        assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+      });
+    }
+
+    await t.test('offline hostRecords refusal preserves codespace_demo title and second blocker', async (st) => {
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => { throw refused('gh-failed'); },
+          hostRecords: async () => [
+            { id: '1', status: 'ok', name: ONE, displayName: 'codespace_demo 1234567890', power: 'on', order: null },
+            { id: '2', status: 'ok', name: TWO, displayName: 'Studio 123', power: 'on', order: null },
+          ],
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      assertPreservedTitles(error, 'codespace_demo 1234567890', 'Studio 123', 'offline hostRecords');
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name)), []);
+    });
+
+    await t.test('busy refusal with prior overview cache preserves codespace_demo title and second blocker', async (st) => {
+      const waitOne = Promise.withResolvers();
+      const waitTwo = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: activeHost,
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [
+              { name: ONE, title: 'codespace_demo 1234567890', state: 'on' },
+              { name: TWO, title: 'Studio 123', state: 'on' },
+            ],
+          }),
+          hostRecords: async () => [],
+          stop: (name) => (name === ONE ? waitOne.promise : waitTwo.promise),
+        },
+      });
+      await worker.request('overview', {});
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      assert.deepEqual(await worker.request('act', { name: TWO, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      const switchCalls = worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name));
+      waitOne.resolve({ notices: [] });
+      waitTwo.resolve({ notices: [] });
+      await worker.acted(2);
+      assertPreservedTitles(error, 'codespace_demo 1234567890', 'Studio 123', 'busy with overview cache');
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(switchCalls, []);
+    });
+
+    await t.test('busy refusal with hostRecords preserves codespace_demo title and second blocker', async (st) => {
+      const waitOne = Promise.withResolvers();
+      const waitTwo = Promise.withResolvers();
+      let activeHost = 'github.com';
+      const worker = begin(st, {
+        core: {
+          githubHost: async () => activeHost,
+          setHost: async (host) => { activeHost = host; return host; },
+          hostRecords: async () => [
+            { id: '1', status: 'ok', name: ONE, displayName: 'codespace_demo 1234567890', power: 'on', order: null },
+            { id: '2', status: 'ok', name: TWO, displayName: 'Studio 123', power: 'on', order: null },
+          ],
+          stop: (name) => (name === ONE ? waitOne.promise : waitTwo.promise),
+        },
+      });
+      assert.deepEqual(await worker.request('act', { name: ONE, what: 'stop' }), { begun: true });
+      assert.deepEqual(await worker.request('act', { name: TWO, what: 'stop' }), { begun: true });
+      worker.calls.length = 0;
+
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      const switchCalls = worker.calls.filter(([name]) => ['setHost', 'closeDesktops'].includes(name));
+      waitOne.resolve({ notices: [] });
+      waitTwo.resolve({ notices: [] });
+      await worker.acted(2);
+      assertPreservedTitles(error, 'codespace_demo 1234567890', 'Studio 123', 'busy with hostRecords');
+      assert.equal(activeHost, 'github.com');
+      assert.deepEqual(switchCalls, []);
+    });
+
+    await t.test('codespace_demo title with control chars, token, foreign URL, email, and excessive length stays preserved and sanitized', async (st) => {
+      const unsafe = `codespace_demo\n1234567890\u202e \u001b[31mred\u001b[0m ${madeUpToken('gho_')} https://evil.example/x somebody@private.example`;
+      const overlong = `codespace_demo 1234567890 ${'longword '.repeat(140)}`;
+      assert.ok(overlong.length > 1_000);
+      const checkSafe = (error, label) => {
+        isThreeParts(error, label);
+        assert.notEqual(error.what, 'It did not work.', `${label}: must not collapse to fallback`);
+        assert.ok(error.what.includes('codespace_demo'), `${label}: preserves codespace_demo in "${error.what}"`);
+        assert.doesNotMatch(error.what, new RegExp(ONE), `${label}: omits raw machine name`);
+        assert.doesNotMatch(error.what, /[\p{C}\u2028\u2029]/u, `${label}: strips control chars`);
+        assert.doesNotMatch(error.what, /evil\.example|private\.example/i, `${label}: strips foreign URL and email`);
+        assert.ok(error.what.length <= 1_000, `${label}: enforces max length <= 1000 (got ${error.what.length})`);
+      };
+
+      for (const [label, codespaces] of [
+        ['live unsafe single title', [{ name: ONE, title: unsafe, state: 'on' }]],
+        ['overlong single title', [{ name: ONE, title: overlong, state: 'on' }]],
+        [
+          'many blockers exceeding 1000 chars',
+          [
+            { name: ONE, title: 'codespace_demo 1234567890', state: 'on' },
+            ...Array.from({ length: 25 }, (_, i) => ({
+              name: `extra-${i}-x5v7wq9r`,
+              title: `Workspace ${String(i + 1).padStart(2, '0')} ${'segment '.repeat(6)}`,
+              state: 'on',
+            })),
+          ],
+        ],
+      ]) {
+        await st.test(label, async (sst) => {
+          const worker = begin(sst, {
+            core: {
+              overview: async () => ({
+                at: '2026-12-23T12:00:00.000Z',
+                githubHost: 'github.com',
+                pricesReadOn: '2026-12-22',
+                others: [],
+                codespaces,
+              }),
+              hostRecords: async () => [],
+            },
+          });
+          const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+          checkSafe(error, label);
+        });
+      }
+
+      await st.test('offline unsafe single title', async (sst) => {
+        const worker = begin(sst, {
+          core: {
+            overview: async () => { throw refused('gh-failed'); },
+            hostRecords: async () => [{ id: '1', status: 'ok', name: ONE, displayName: unsafe, power: 'on', order: null }],
+          },
+        });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        checkSafe(error, 'offline unsafe single title');
+      });
+
+      await st.test('busy unsafe single title', async (sst) => {
+        const waiting = Promise.withResolvers();
+        const worker = begin(sst, {
+          core: {
+            overview: async () => ({
+              at: '2026-12-23T12:00:00.000Z',
+              githubHost: 'github.com',
+              pricesReadOn: '2026-12-22',
+              others: [],
+              codespaces: [{ name: ONE, title: unsafe, state: 'on' }],
+            }),
+            hostRecords: async () => [],
+            stop: () => waiting.promise,
+          },
+        });
+        await worker.request('overview', {});
+        await worker.request('act', { name: ONE, what: 'stop' });
+        const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+        waiting.resolve({ notices: [] });
+        await worker.acted(1);
+        checkSafe(error, 'busy unsafe single title');
+      });
+    });
+
+    await t.test('ordinary core errors thrown during switch-host still strip bot tool instructions', async (st) => {
+      const worker = begin(st, {
+        core: {
+          overview: async () => ({
+            at: '2026-12-23T12:00:00.000Z',
+            githubHost: 'github.com',
+            pricesReadOn: '2026-12-22',
+            others: [],
+            codespaces: [],
+          }),
+          hostRecords: async () => [],
+          setHost: async () => {
+            throw new PluginError('host-save-failed', {
+              what: 'Could not save the GitHub host. Look at the Codespace in a minute, with codespaces_look.',
+              state: 'Nothing was changed.',
+              next: 'Ask for the stop again with codespace_stop.',
+            });
+          },
+        },
+      });
+      const { error } = await worker.request('switch-host', { githubHost: 'example.ghe.com' });
+      isThreeParts(error, 'ordinary switch-host core error');
+      const whole = `${error.what} ${error.state} ${error.next}`;
+      assert.doesNotMatch(whole, /codespaces?_[a-z_]+/, `strips tool names from ordinary switch-host errors: ${whole}`);
+      assert.match(error.what, /Could not save the GitHub host/, 'keeps non-tool explanation in what');
+      assert.match(error.next, /Ask for the stop again\./, 'strips tool name while keeping guidance in next');
+    });
+  });
 });
