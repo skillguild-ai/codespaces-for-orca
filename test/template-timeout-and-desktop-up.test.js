@@ -653,6 +653,122 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     }
   });
 
+  // Requirement (Round 3, Req 1): if the 1st Xtigervnc launch fails and exits, and the 2nd launch starts after
+  // place.processes() collects a poll-pass snapshot (containing neither server) and before that snapshot is delivered
+  // back to place.up(), place.up() must not count the live 2nd server as a 2nd failure and must resolve with it once released.
+  test('place.up() does not count a live 2nd Xtigervnc as failed when it starts between process collection and delivery', async (t) => {
+    const place = await makeDesktopPlace(t);
+    place.minuteIs(0.05);
+    const retryBackoff = place.holdSleeps('5');
+    atEnd(t, () => retryBackoff.letGo());
+
+    const firstFailed = place.mark('first-server-failed');
+    place.does(
+      'server',
+      `if [ ! -e ${firstFailed} ]; then : > ${firstFailed}; echo "transient first start failure" >&2; exit 1; fi\n${place.waitsFor('go-second')}`,
+    );
+    atEnd(t, () => place.letGo('go-second'));
+
+    const origProcesses = place.processes.bind(place);
+    atEnd(t, () => {
+      place.processes = origProcesses;
+    });
+
+    let polls = 0;
+    let settled = false;
+    let outcome;
+    let processCalls = 0;
+    let interleaved = false;
+    let interleavedDeliveryDone = false;
+    let pollsAtInterleavedDelivery = 0;
+    let secondServerPid = null;
+
+    place.processes = async () => {
+      processCalls += 1;
+      const readyToInterleave =
+        !interleaved &&
+        processCalls >= 2 &&
+        retryBackoff.held().length >= 1 &&
+        place.starts(SERVER).length === 1;
+      const snapshot = await origProcesses();
+      if (readyToInterleave) {
+        const startsNow = place.starts(SERVER);
+        if (
+          startsNow.length === 1 &&
+          !snapshot.some((each) => each.pid === startsNow[0].pid)
+        ) {
+          interleaved = true;
+          place.processes = origProcesses;
+          retryBackoff.letGo();
+          await waitFor(async () => {
+            const latestStarts = place.starts(SERVER);
+            if (latestStarts.length < 2) return false;
+            const candidate = latestStarts[1].pid;
+            const fresh = await origProcesses();
+            if (!fresh.some((each) => each.pid === candidate)) return false;
+            secondServerPid = candidate;
+            return true;
+          }, 'second Xtigervnc launch to be live and gated before delivering earlier process snapshot');
+          pollsAtInterleavedDelivery = polls;
+          interleavedDeliveryDone = true;
+          return snapshot;
+        }
+      }
+      return snapshot;
+    };
+
+    place.desktop();
+    const upPromise = place.up([], {
+      onPoll() {
+        polls += 1;
+      },
+    });
+    upPromise.then(
+      (value) => {
+        settled = true;
+        outcome = { status: 'resolved', value };
+      },
+      (error) => {
+        settled = true;
+        outcome = { status: 'rejected', error };
+      },
+    );
+
+    await waitFor(
+      () => settled || (interleavedDeliveryDone && polls >= pollsAtInterleavedDelivery + 2),
+      'place.up() to remain pending across the interleaved poll delivery and complete a subsequent poll pass',
+    );
+
+    const settledWhileGated = settled;
+    const pollsAfterInterleave = polls - pollsAtInterleavedDelivery;
+    place.processes = origProcesses;
+    retryBackoff.letGo();
+    place.letGo('go-second');
+
+    if (settledWhileGated) {
+      assert.fail(
+        `place.up() must remain pending across the interleaved poll delivery while the 2nd Xtigervnc launch is live and gated, but ${outcome.status}: ${
+          outcome.status === 'rejected' ? outcome.error.message : JSON.stringify(outcome.value)
+        }`,
+      );
+    }
+
+    assert.equal(interleavedDeliveryDone, true, 'test must have delivered an interleaved real process snapshot');
+    const up = await upPromise;
+    assert.ok(
+      pollsAfterInterleave >= 2,
+      `expected place.up() to complete the interleaved poll pass and a subsequent poll pass while gated, got ${pollsAfterInterleave}`,
+    );
+    assert.deepEqual(Object.keys(up).sort(), [...THREE].sort());
+    assert.equal(up[SERVER], secondServerPid, 'place.up() must resolve with the exact same 2nd Xtigervnc PID');
+    assert.equal(place.starts(SERVER).length, 2, 'no third Xtigervnc launch should have occurred');
+    const counts = await place.running();
+    for (const name of THREE) {
+      assert.equal(counts[name].length, 1, `exactly one ${name} running`);
+      assert.equal(counts[name][0], up[name], `${name} pid matches place.up()`);
+    }
+  });
+
   // Requirement (Round 2, Blocker 1c): persistent failure before starting Xtigervnc (broken tigervncpasswd) still
   // rejects promptly (bounded by observable tigervncpasswd starts, zero timers) with informative diagnostics.
   test('place.up() rejects promptly with diagnostics when desktop.sh repeatedly fails before starting Xtigervnc', async (t) => {
@@ -680,8 +796,9 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     assert.match(error.message, /desktop\.log|notes\/desktop|Xtigervnc|before starting/i, `error should include state/log context: ${error.message}`);
   });
 
-  // Requirement (Round 2, Blocker 1 / Blocker 3): place.up([], { onPoll }) invokes onPoll on completed poll passes
-  // while healthy desktop startup is gated, then resolves once released.
+  // Requirement (Round 2, Blocker 1 / Blocker 3; Round 3, Req 2): place.up([], { onPoll }) invokes onPoll on
+  // completed poll passes while healthy desktop startup is gated, then resolves once released. The fallback against
+  // a missing onPoll callback observes place.up()'s own place.processes() progress instead of racing xprintidle marks.
   test('place.up() invokes onPoll while healthy Xtigervnc startup is gated and resolves once released', async (t) => {
     const place = await makeDesktopPlace(t);
     place.does('server', place.waitsFor('go-poll'));
@@ -690,7 +807,19 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
 
     await waitFor(() => place.starts(SERVER).length === 1, 'first Xtigervnc launch to start and reach gate');
     const firstServerPid = place.starts(SERVER)[0].pid;
-    const askedBefore = place.marks('asked').length;
+
+    const origProcesses = place.processes.bind(place);
+    let completedProcessCalls = 0;
+    let enteredSubsequentPoll = false;
+    place.processes = async () => {
+      if (completedProcessCalls >= 3) enteredSubsequentPoll = true;
+      const result = await origProcesses();
+      completedProcessCalls += 1;
+      return result;
+    };
+    atEnd(t, () => {
+      place.processes = origProcesses;
+    });
 
     let polls = 0;
     let settled = false;
@@ -712,9 +841,10 @@ describe('issue #54 (3): desktop-place up() fails fast with diagnostics on obser
     );
 
     await waitFor(
-      () => settled || polls >= 1 || place.marks('asked').length >= askedBefore + 4,
+      () => settled || polls >= 1 || enteredSubsequentPoll,
       'place.up() to invoke onPoll while Xtigervnc is gated',
     );
+    place.processes = origProcesses;
 
     const settledWhileGated = settled;
     const pollsWhileGated = polls;
