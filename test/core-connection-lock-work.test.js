@@ -75,11 +75,29 @@ const realSed = resolveOnPath('sed', originalPath);
 const realMktemp = resolveOnPath('mktemp', originalPath);
 
 const shQuote = (word) => `'${word.replaceAll("'", "'\\''")}'`;
+const sshConfigQuote = (value) => `"${value.replaceAll('%', '%%').replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 
-function writeLoggingWrapper(binDir, tool, realBin, logDir) {
+function writeLoggingWrapper(binDir, tool, realBin, logDir, { eventLog = null } = {}) {
   const template = path.join(logDir, 'call.XXXXXX');
+  const eventSnippet =
+    eventLog && tool === 'ssh'
+      ? `skip_event=0
+prev=''
+last=''
+for arg in "$@"; do
+  if [ "$prev" = "-F" ] && [ "$arg" = "none" ]; then
+    skip_event=1
+  fi
+  prev="$arg"
+  last="$arg"
+done
+if [ "$skip_event" -eq 0 ] && [ -n "$last" ]; then
+  printf 'ssh-start:%s\\n' "$last" >> ${shQuote(eventLog)}
+fi
+`
+      : '';
   const script = `#!/bin/sh
-entry=$(${shQuote(realMktemp)} ${shQuote(template)})
+${eventSnippet}entry=$(${shQuote(realMktemp)} ${shQuote(template)})
 {
   printf '{"tool":%s,"args":[' ${shQuote(JSON.stringify(tool))}
   sep=''
@@ -112,7 +130,7 @@ function readLog(logDir) {
     .map((name) => JSON.parse(fs.readFileSync(path.join(logDir, name), 'utf8')));
 }
 
-function makeFixture(t, { initialConfig = '# Personal SSH config\n' } = {}) {
+function makeFixture(t, { initialConfig = '# Personal SSH config\n', trackEvents = false } = {}) {
   installSignalHandlers();
   const base = fs.realpathSync(os.tmpdir());
   const root = fs.mkdtempSync(path.join(base, 'cs-lock-'));
@@ -123,6 +141,7 @@ function makeFixture(t, { initialConfig = '# Personal SSH config\n' } = {}) {
   const logDir = path.join(root, 'command-logs');
   const gh = path.join(root, 'gh');
   const sshConfig = path.join(root, 'ssh-config');
+  const eventLog = trackEvents ? path.join(root, 'events.log') : null;
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
@@ -131,7 +150,7 @@ function makeFixture(t, { initialConfig = '# Personal SSH config\n' } = {}) {
   fs.writeFileSync(sshConfig, initialConfig, { mode: 0o600 });
 
   writeLoggingWrapper(binDir, 'cksum', realCksum, logDir);
-  writeLoggingWrapper(binDir, 'ssh', realSsh, logDir);
+  writeLoggingWrapper(binDir, 'ssh', realSsh, logDir, { eventLog });
 
   const priorPath = process.env.PATH;
   process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
@@ -148,13 +167,18 @@ function makeFixture(t, { initialConfig = '# Personal SSH config\n' } = {}) {
     for (const name of fs.readdirSync(logDir)) {
       fs.rmSync(path.join(logDir, name), { force: true });
     }
+    if (eventLog) fs.rmSync(eventLog, { force: true });
   };
   const calls = () => readLog(logDir);
   const callsOf = (tool) => calls().filter((entry) => entry.tool === tool);
+  const events = () =>
+    eventLog && fs.existsSync(eventLog)
+      ? fs.readFileSync(eventLog, 'utf8').split('\n').filter(Boolean)
+      : [];
   const markPath = (id, githubHost = 'github.com') =>
     githubHost === 'github.com' ? path.join(dir, `${id}.checked`) : path.join(dir, 'hosts', githubHost, `${id}.checked`);
 
-  return { root, dir, gh, sshConfig, logDir, conn, clearLog, calls, callsOf, markPath };
+  return { root, dir, gh, sshConfig, logDir, eventLog, conn, clearLog, calls, callsOf, events, markPath };
 }
 
 describe('connection lock-hold subprocess work and re-check correctness', { concurrency: false }, () => {
@@ -288,7 +312,11 @@ exit 1
       { mode: 0o755 },
     );
 
-    fs.writeFileSync(f.sshConfig, `Match exec "/bin/sh ${mutateScript}"\n# End match\n`, { mode: 0o600 });
+    fs.writeFileSync(
+      f.sshConfig,
+      `Match exec ${sshConfigQuote(`/bin/sh ${shQuote(mutateScript)}`)}\n# End match\n`,
+      { mode: 0o600 },
+    );
 
     await f.conn().add({ id: 101, name: 'match-x5v7wq9r', host: 'cs-match' });
 
@@ -300,10 +328,75 @@ exit 1
     const finalSum = cksumOf(f.sshConfig);
     assert.notEqual(staleSum, finalSum);
 
-    const markFile = f.markPath(101);
-    if (fs.existsSync(markFile)) {
-      assert.notEqual(fs.readFileSync(markFile, 'utf8'), expectedMark(f.sshConfig, staleSum));
-    }
+    assert.equal(
+      fs.existsSync(f.markPath(101)),
+      false,
+      'expected no check mark after concurrent modification during Match exec',
+    );
+  });
+
+  test('surviving host Match exec mutation completes before target host ssh check starts', async (t) => {
+    const f = makeFixture(t, { trackEvents: true });
+    const publicConn = f.conn();
+    const includedConfig = path.join(f.root, 'included.conf');
+    const armFile = path.join(f.root, 'armed');
+    const flagFile = path.join(f.root, 'mutated');
+    const hookScript = path.join(f.root, 'hook.sh');
+
+    fs.writeFileSync(includedConfig, '# harmless\n', { mode: 0o600 });
+    fs.writeFileSync(
+      hookScript,
+      `#!/bin/sh
+if [ -e ${shQuote(armFile)} ] && [ ! -e ${shQuote(flagFile)} ]; then
+  : > ${shQuote(flagFile)}
+  printf 'cs-one-hook-enter\\n' >> ${shQuote(f.eventLog)}
+  printf '  RemoteForward 9000 localhost:9000\\n' >> ${shQuote(includedConfig)}
+  printf 'cs-one-hook-exit\\n' >> ${shQuote(f.eventLog)}
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      f.sshConfig,
+      `Match host cs-one exec ${sshConfigQuote(`/bin/sh ${shQuote(hookScript)}`)}\nHost cs-two\n  Include ${sshConfigQuote(includedConfig)}\n`,
+      { mode: 0o600 },
+    );
+
+    await publicConn.add({ id: 101, name: 'one-x5v7wq9r', host: 'cs-one' });
+    const preSum = cksumOf(f.sshConfig);
+    assert.equal(fs.readFileSync(f.markPath(101), 'utf8'), expectedMark(f.sshConfig, preSum));
+    assert.equal(fs.existsSync(flagFile), false);
+
+    fs.writeFileSync(armFile, '');
+    f.clearLog();
+
+    await assert.rejects(
+      () => publicConn.add({ id: 102, name: 'two-x5v7wq9r', host: 'cs-two' }),
+      (error) => {
+        assert.ok(error instanceof PluginError);
+        assert.equal(error.code, 'settings-differ');
+        return true;
+      },
+    );
+
+    const finalConfig = fs.readFileSync(f.sshConfig, 'utf8');
+    assert.doesNotMatch(finalConfig, /^# (?:>>>|<<<) codespaces-for-orca 102(?:\s|$)/m);
+    assert.equal(fs.existsSync(f.markPath(102)), false);
+    assert.equal(fs.existsSync(flagFile), true, 'expected cs-one Match exec hook to run during add(102)');
+    assert.ok(
+      fs.readFileSync(includedConfig, 'utf8').includes('RemoteForward 9000 localhost:9000'),
+      'expected cs-one Match exec hook to append RemoteForward to included.conf',
+    );
+
+    const eventLog = f.events();
+    const exitedIdx = eventLog.indexOf('cs-one-hook-exit');
+    const csTwoStartIdx = eventLog.indexOf('ssh-start:cs-two');
+    assert.ok(
+      exitedIdx >= 0 && csTwoStartIdx >= 0 && exitedIdx < csTwoStartIdx,
+      `expected cs-one-hook-exit before first ssh-start:cs-two, got events: ${JSON.stringify(eventLog)}`,
+    );
   });
 
   test('settings-differ rolls back added block, keeps user entry, and updates surviving mark', async (t) => {
