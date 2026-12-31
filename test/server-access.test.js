@@ -115,7 +115,7 @@ describe('codespace_access: the check', { concurrency: 4 }, () => {
       place.world.lookSays(says);
       const before = place.world.looks().length;
       const text = tells(await place.askOurs(args));
-      assert.equal(place.world.looks().length, before + 1, `${what}: one connection`);
+      assert.equal(place.world.looks().length, before + 1, `${what}: one connection; answer:\n${text}`);
       assert.match(place.world.lookInput(), /ACCESS_REPOSITORY=\S*octo-person\/other/, 'the check of access is what ran there');
       await hasCheck(place, text);
       hasNoSteps(text);
@@ -218,7 +218,7 @@ describe('codespace_access: the check', { concurrency: 4 }, () => {
       const before = place.world.looks().length;
       try {
         const text = tells(await place.askOurs({ repository }), repository, ...why);
-        assert.equal(place.world.looks().length, before + 1, 'one connection');
+        assert.equal(place.world.looks().length, before + 1, `one connection; answer:\n${text}`);
         assert.match(place.world.lookInput(), /ACCESS_REPOSITORY=\S*octo-person\/not-there/, 'the check of access is what ran there');
         await hasCheck(place, text, repository);
         hasNoSteps(text);
