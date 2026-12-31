@@ -105,17 +105,24 @@ async function makeFixtureControl(t) {
   const aliveReadFd = fs.openSync(alivePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 
   let readySeen = false;
+  let keepClosed = false;
   let closed = false;
   let trackedPid;
 
-  const close = () => {
-    if (closed) return;
-    closed = true;
+  const releaseKeep = () => {
+    if (keepClosed) return;
+    keepClosed = true;
     try {
       fs.closeSync(keepFd);
     } catch {
       // Already closed.
     }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    releaseKeep();
     killIfAlive(trackedPid);
     try {
       fs.closeSync(aliveReadFd);
@@ -172,8 +179,116 @@ async function makeFixtureControl(t) {
       const state = readAliveState();
       assert.equal(state, 'eof', `${label}: fixture is still alive (holding alive FIFO open) after teardown`);
     },
+    releaseKeep,
     close,
   };
+}
+
+// Observes process.kill calls on launcher process groups (-pgid, pgid > 1) so that if teardown
+// omits process.kill(-pgid, 'SIGKILL') before groupEnds polls process.kill(-pgid, 0), the test
+// releases its controlled fixture / descendant immediately instead of hanging, and fails cleanly
+// by assertion. On unmutated code, SIGKILL runs before polling so onOmission never fires.
+function observeGroupKills(t, onOmission) {
+  const originalKill = process.kill;
+  const killedGroups = new Set();
+  const omittedGroups = new Set();
+  const releasedGroups = new Set();
+  let restored = false;
+
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    process.kill = originalKill;
+  };
+  t.after(restore);
+
+  process.kill = function observedKill(pid, signal) {
+    if (typeof pid === 'number' && Number.isInteger(pid) && pid < -1) {
+      const pgid = -pid;
+      if (signal === 'SIGKILL') {
+        killedGroups.add(pgid);
+      } else if (signal === 0 && !killedGroups.has(pgid)) {
+        omittedGroups.add(pgid);
+        if (!releasedGroups.has(pgid)) {
+          releasedGroups.add(pgid);
+          onOmission(pgid);
+        }
+      }
+    }
+    return originalKill.call(process, pid, signal);
+  };
+
+  return {
+    assertAllGroupsKilled(label, { minGroups = 1 } = {}) {
+      assert.deepEqual(
+        [...omittedGroups],
+        [],
+        `${label}: teardown must send SIGKILL to launcher process group (-pgid) before waiting in groupEnds (omitted for pgid: ${[...omittedGroups].join(', ')})`,
+      );
+      assert.ok(
+        killedGroups.size >= minGroups,
+        `${label}: expected at least ${minGroups} launcher process group(s) to receive SIGKILL before groupEnds, saw ${killedGroups.size}`,
+      );
+    },
+    restore,
+  };
+}
+
+const SUBPROCESS_OBSERVER_SOURCE = `const __observedKilledGroups = new Set();
+const __observedOmittedGroups = new Set();
+const __observedReleasedGroups = new Set();
+const __observedTrackedPids = new Set();
+const __originalKill = process.kill;
+const __writeGroupObservation = () => {
+  if (!process.env.OBSERVER_FILE) return;
+  fs.writeFileSync(
+    process.env.OBSERVER_FILE,
+    JSON.stringify({
+      killedGroups: [...__observedKilledGroups],
+      omittedGroups: [...__observedOmittedGroups],
+    }),
+  );
+};
+__writeGroupObservation();
+process.kill = function observedSubprocessKill(pid, signal) {
+  if (typeof pid === 'number' && Number.isInteger(pid) && pid < -1) {
+    const pgid = -pid;
+    if (signal === 'SIGKILL') {
+      __observedKilledGroups.add(pgid);
+      __writeGroupObservation();
+    } else if (signal === 0 && !__observedKilledGroups.has(pgid)) {
+      __observedOmittedGroups.add(pgid);
+      __writeGroupObservation();
+      if (!__observedReleasedGroups.has(pgid)) {
+        __observedReleasedGroups.add(pgid);
+        for (const trackedPid of __observedTrackedPids) {
+          try {
+            __originalKill.call(process, trackedPid, 'SIGKILL');
+          } catch {}
+        }
+      }
+    }
+  }
+  return __originalKill.call(process, pid, signal);
+};
+process.on('exit', () => {
+  __writeGroupObservation();
+  process.kill = __originalKill;
+});
+`;
+
+function assertSubprocessGroupsKilled(observerFile, label, { minGroups = 1 } = {}) {
+  assert.ok(fs.existsSync(observerFile), `${label}: subprocess recorded group kill observations at ${observerFile}`);
+  const observed = JSON.parse(fs.readFileSync(observerFile, 'utf8'));
+  assert.deepEqual(
+    observed.omittedGroups,
+    [],
+    `${label}: teardown must send SIGKILL to launcher process group (-pgid) before waiting in groupEnds (omitted for pgid: ${observed.omittedGroups.join(', ')})`,
+  );
+  assert.ok(
+    observed.killedGroups.length >= minGroups,
+    `${label}: expected at least ${minGroups} launcher process group(s) to receive SIGKILL before groupEnds, saw ${observed.killedGroups.length}`,
+  );
 }
 
 function assertInspectionError(error, code, expectedCause) {
@@ -247,6 +362,7 @@ for (const code of ['EPERM', 'EACCES']) {
   test(`denied inspection via ${code} rejects run.lookedAt(1), avoids unhandled rejections, and cleans up the script`, async (t) => {
     const assertNoUnhandled = trackUnhandled(t);
     const fixture = await makeFixtureControl(t);
+    const groupKills = observeGroupKills(t, () => fixture.releaseKeep());
     let startedPid;
 
     await t.test(`run.lookedAt(1) rejects with ${code}`, async (sub) => {
@@ -268,7 +384,9 @@ for (const code of ['EPERM', 'EACCES']) {
       });
     });
 
+    groupKills.restore();
     await assertNoUnhandled();
+    groupKills.assertAllGroupsKilled(`denied inspection via ${code}`, { minGroups: 1 });
     assert.ok(Number.isInteger(startedPid) && startedPid > 0, 'a script process was started');
     fixture.assertExited('the started script process');
   });
@@ -277,6 +395,7 @@ for (const code of ['EPERM', 'EACCES']) {
 test('process inspection failure after an initial successful observation rejects the blocked run.lookedAt(1)', async (t) => {
   const assertNoUnhandled = trackUnhandled(t);
   const fixture = await makeFixtureControl(t);
+  const groupKills = observeGroupKills(t, () => fixture.releaseKeep());
   let startedPid;
 
   await t.test('first observation succeeds and blocked second observation rejects', async (sub) => {
@@ -318,7 +437,9 @@ test('process inspection failure after an initial successful observation rejects
     await blocked;
   });
 
+  groupKills.restore();
   await assertNoUnhandled();
+  groupKills.assertAllGroupsKilled('second observation failure', { minGroups: 1 });
   assert.ok(Number.isInteger(startedPid) && startedPid > 0, 'a script process was started');
   fixture.assertExited('the started script process');
 });
@@ -326,6 +447,7 @@ test('process inspection failure after an initial successful observation rejects
 test('run.leavesNothing() rejects with the process inspection error when listProcesses fails', async (t) => {
   const assertNoUnhandled = trackUnhandled(t);
   const fixture = await makeFixtureControl(t);
+  const groupKills = observeGroupKills(t, () => fixture.releaseKeep());
   let startedPid;
 
   await t.test('run.leavesNothing() rejects with EPERM', async (sub) => {
@@ -347,7 +469,9 @@ test('run.leavesNothing() rejects with the process inspection error when listPro
     });
   });
 
+  groupKills.restore();
   await assertNoUnhandled();
+  groupKills.assertAllGroupsKilled('run.leavesNothing() under EPERM', { minGroups: 1 });
   assert.ok(Number.isInteger(startedPid) && startedPid > 0, 'a script process was started');
   fixture.assertExited('the started script process');
 });
@@ -356,6 +480,10 @@ test('multiple runs sharing a failing place all reject run.lookedAt(1) and clean
   const assertNoUnhandled = trackUnhandled(t);
   const firstFixture = await makeFixtureControl(t);
   const secondFixture = await makeFixtureControl(t);
+  const groupKills = observeGroupKills(t, () => {
+    firstFixture.releaseKeep();
+    secondFixture.releaseKeep();
+  });
   const startedPids = [];
 
   await t.test('both runs reject with EPERM', async (sub) => {
@@ -384,7 +512,9 @@ test('multiple runs sharing a failing place all reject run.lookedAt(1) and clean
     ]);
   });
 
+  groupKills.restore();
   await assertNoUnhandled();
+  groupKills.assertAllGroupsKilled('multiple runs sharing a failing place', { minGroups: 2 });
   assert.equal(startedPids.length, 2, 'two script processes were started');
   firstFixture.assertExited('first started script process');
   secondFixture.assertExited('second started script process');
@@ -394,6 +524,10 @@ test('a failing makePlace does not poison a concurrent sibling makePlace using r
   const assertNoUnhandled = trackUnhandled(t);
   const failingFixture = await makeFixtureControl(t);
   let workingPid;
+  const groupKills = observeGroupKills(t, () => {
+    failingFixture.releaseKeep();
+    killIfAlive(workingPid);
+  });
   t.after(() => killIfAlive(workingPid));
 
   await t.test('failing and working places overlap inside active watchers in isolation', async (sub) => {
@@ -456,7 +590,9 @@ test('a failing makePlace does not poison a concurrent sibling makePlace using r
     await workingRun.leavesNothing();
   });
 
+  groupKills.restore();
   await assertNoUnhandled();
+  groupKills.assertAllGroupsKilled('concurrent sibling makePlace isolation', { minGroups: 2 });
   failingFixture.assertExited('failing script process');
   assertProcessDead(workingPid, 'working script process');
 });
@@ -467,6 +603,14 @@ test('denied inspection cleans up a hanging signal-ignoring gh api descendant an
   let scriptPid;
   let apiPids = [];
   let placeRoot;
+  let placeSmall;
+  const groupKills = observeGroupKills(t, () => {
+    killIfAlive(scriptPid);
+    for (const pid of apiPids) killIfAlive(pid);
+    if (placeSmall) {
+      for (const ask of placeSmall.asks()) killIfAlive(ask.pid);
+    }
+  });
   t.after(() => {
     for (const pid of apiPids) killIfAlive(pid);
     killIfAlive(scriptPid);
@@ -481,6 +625,7 @@ test('denied inspection cleans up a hanging signal-ignoring gh api descendant an
       },
     });
     placeRoot = place.root;
+    placeSmall = place.small;
     await place.setPower('on');
     place.small.behave({ api: 'hang', ignoresSignals: true });
 
@@ -495,7 +640,9 @@ test('denied inspection cleans up a hanging signal-ignoring gh api descendant an
     });
   });
 
+  groupKills.restore();
   await assertNoUnhandled();
+  groupKills.assertAllGroupsKilled('hanging gh api descendant cleanup', { minGroups: 1 });
   assert.ok(apiPids.length > 0, 'gh api stand-in was invoked');
   assertProcessDead(scriptPid, 'bin/connect.sh script process');
   for (const pid of apiPids) {
@@ -509,6 +656,7 @@ test('unobserved process inspection failure fails teardown loudly, cleans up the
   const dir = await temporaryFolder(t);
   const fixture = await makeFixtureControl(t);
   const stateFile = path.join(dir, 'state.json');
+  const observerFile = path.join(dir, 'group-kills.json');
   const testFile = path.join(dir, 'unobserved-failure.test.mjs');
   let placeRoot;
   t.after(() => removeRootIfExists(placeRoot));
@@ -521,6 +669,7 @@ import path from 'node:path';
 import { makePlace } from ${JSON.stringify(CONNECTION_PLACE_URL)};
 import { until } from ${JSON.stringify(WORLD_URL)};
 
+${SUBPROCESS_OBSERVER_SOURCE}
 const q = (v) => \`'\${v.replace(/'/g, "'\\\\''")}'\`;
 
 test('exits without observing process inspection failure', async (t) => {
@@ -536,6 +685,7 @@ test('exits without observing process inspection failure', async (t) => {
     \`exec \${q(process.execPath)} \${q(process.env.FIXTURE_JS)} \${q(process.env.ALIVE_FIFO)} \${q(process.env.KEEP_FIFO)} \${q(process.env.READY_FILE)}\\n\`,
   );
   const run = await place.start({ script });
+  __observedTrackedPids.add(run.pid);
   fs.writeFileSync(process.env.STATE_FILE, JSON.stringify({ pid: run.pid, root: place.root }));
   await until(() => fs.existsSync(process.env.READY_FILE), 'fixture to become ready');
 });
@@ -544,6 +694,7 @@ test('exits without observing process inspection failure', async (t) => {
 
   const result = await runNodeTestSubprocess(t, testFile, {
     STATE_FILE: stateFile,
+    OBSERVER_FILE: observerFile,
     FIXTURE_JS: fixture.fixtureJs,
     ALIVE_FIFO: fixture.alivePath,
     KEEP_FIFO: fixture.keepPath,
@@ -553,6 +704,7 @@ test('exits without observing process inspection failure', async (t) => {
   fixture.trackPid(state.pid);
   placeRoot = state.root;
 
+  assertSubprocessGroupsKilled(observerFile, 'unobserved inspection failure', { minGroups: 1 });
   assert.equal(result.signal, null, `subprocess exited normally, not via signal ${result.signal}:\n${result.combined}`);
   assert.notEqual(result.code, 0, `subprocess exited non-zero when teardown hit EPERM:\n${result.combined}`);
   assert.match(result.combined, /process inspection/i, `output mentions process inspection:\n${result.combined}`);
@@ -568,6 +720,7 @@ test('unobserved inspection failure on one place does not skip cleanup of a sibl
   const failingFixture = await makeFixtureControl(t);
   const workingFixture = await makeFixtureControl(t);
   const stateFile = path.join(dir, 'state.json');
+  const observerFile = path.join(dir, 'group-kills.json');
   const testFile = path.join(dir, 'two-places-unobserved-failure.test.mjs');
   const runnerFile = path.join(dir, 'run-two-places.mjs');
   let failingRoot;
@@ -585,6 +738,7 @@ import path from 'node:path';
 import { makePlace } from ${JSON.stringify(CONNECTION_PLACE_URL)};
 import { until } from ${JSON.stringify(WORLD_URL)};
 
+${SUBPROCESS_OBSERVER_SOURCE}
 const q = (v) => \`'\${v.replace(/'/g, "'\\\\''")}'\`;
 
 test('failing place created before working place so FIFO runs failing teardown first', async (t) => {
@@ -609,6 +763,8 @@ test('failing place created before working place so FIFO runs failing teardown f
 
   const failingRun = await failingPlace.start({ script: failingScript });
   const workingRun = await workingPlace.start({ script: workingScript });
+  __observedTrackedPids.add(failingRun.pid);
+  __observedTrackedPids.add(workingRun.pid);
   fs.writeFileSync(
     process.env.STATE_FILE,
     JSON.stringify({
@@ -652,6 +808,7 @@ process.exit(sawFailure ? 1 : 0);
 
   const result = await runNodeTestSubprocess(t, runnerFile, {
     STATE_FILE: stateFile,
+    OBSERVER_FILE: observerFile,
     FIXTURE_JS: failingFixture.fixtureJs,
     WORKING_ALIVE: workingFixture.alivePath,
     WORKING_KEEP: workingFixture.keepPath,
@@ -666,6 +823,7 @@ process.exit(sawFailure ? 1 : 0);
   workingRoot = state.workingRoot;
   failingRoot = state.failingRoot;
 
+  assertSubprocessGroupsKilled(observerFile, 'sibling places unobserved failure', { minGroups: 2 });
   assert.equal(result.signal, null, `subprocess exited normally, not via signal ${result.signal}:\n${result.combined}`);
   assert.notEqual(result.code, 0, `subprocess exited non-zero when teardown hit EPERM:\n${result.combined}`);
   assert.match(result.combined, /process inspection/i, `output mentions process inspection:\n${result.combined}`);
@@ -688,6 +846,7 @@ test('default ps failure on PATH rejects run.lookedAt(1) with a clear prerequisi
     { mode: 0o755 },
   );
   const stateFile = path.join(dir, 'state.json');
+  const observerFile = path.join(dir, 'group-kills.json');
   const testFile = path.join(dir, 'real-ps-failure.test.mjs');
   let placeRoot;
   t.after(() => removeRootIfExists(placeRoot));
@@ -700,6 +859,7 @@ import path from 'node:path';
 import { makePlace } from ${JSON.stringify(CONNECTION_PLACE_URL)};
 import { until } from ${JSON.stringify(WORLD_URL)};
 
+${SUBPROCESS_OBSERVER_SOURCE}
 const q = (v) => \`'\${v.replace(/'/g, "'\\\\''")}'\`;
 
 test('default ps failure rejects run.lookedAt(1)', async (t) => {
@@ -710,6 +870,7 @@ test('default ps failure rejects run.lookedAt(1)', async (t) => {
     \`exec \${q(process.execPath)} \${q(process.env.FIXTURE_JS)} \${q(process.env.ALIVE_FIFO)} \${q(process.env.KEEP_FIFO)} \${q(process.env.READY_FILE)}\\n\`,
   );
   const run = await place.start({ script });
+  __observedTrackedPids.add(run.pid);
   fs.writeFileSync(process.env.STATE_FILE, JSON.stringify({ pid: run.pid, root: place.root }));
   await until(() => fs.existsSync(process.env.READY_FILE), 'fixture to become ready');
   await run.lookedAt(1);
@@ -719,6 +880,7 @@ test('default ps failure rejects run.lookedAt(1)', async (t) => {
 
   const result = await runNodeTestSubprocess(t, testFile, {
     STATE_FILE: stateFile,
+    OBSERVER_FILE: observerFile,
     FIXTURE_JS: fixture.fixtureJs,
     ALIVE_FIFO: fixture.alivePath,
     KEEP_FIFO: fixture.keepPath,
@@ -729,6 +891,7 @@ test('default ps failure rejects run.lookedAt(1)', async (t) => {
   fixture.trackPid(state.pid);
   placeRoot = state.root;
 
+  assertSubprocessGroupsKilled(observerFile, 'default ps failure on PATH', { minGroups: 1 });
   assert.equal(result.signal, null, `subprocess exited normally, not via signal ${result.signal}:\n${result.combined}`);
   assert.notEqual(result.code, 0, `subprocess exited non-zero when ps failed:\n${result.combined}`);
   assert.match(result.combined, /process inspection/i, `output mentions process inspection:\n${result.combined}`);
