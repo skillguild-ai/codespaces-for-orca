@@ -182,13 +182,14 @@ export function openTools(core, { answerMs, unheardMs } = {}) {
     const isYes = tool === 'codespace_yes' && typeof given.words === 'string' && given.words.trim() !== '';
     const about = isYes ? given.plan : JSON.stringify(Object.entries(given).sort());
     async function onHost(scope) {
-      const lookupHost = tool === 'codespaces_look' ? hostLine(scope.githubHost) : null;
+      const isAccess = tool === 'codespace_access';
+      const hostLabel = isAccess || tool === 'codespaces_look' ? hostLine(scope.githubHost) : null;
       const outcome = async () => {
         try {
           const answer = await workFor(scope)[tool](given);
-          return typeof answer === 'string' ? { text: answer } : answer;
+          return typeof answer === 'string' ? { text: isAccess ? say.lines(hostLabel, answer) : answer } : answer;
         } catch (error) {
-          return { text: say.lines(lookupHost, say.errorText(error)), isError: true };
+          return { text: say.lines(hostLabel, say.errorText(error)), isError: true };
         }
       };
       const { outcome: answer, seconds } = await run(`${tool} ${scope.githubHost ?? ''} ${about}`, outcome);
@@ -197,7 +198,7 @@ export function openTools(core, { answerMs, unheardMs } = {}) {
       const what = doing ?? PLAN_DOES[(await scope.planKind(given.plan)).kind] ?? 'the plan';
       return {
         text: say.lines(
-          lookupHost,
+          hostLabel,
           `Under way for ${seconds} seconds: ${what}. It goes on by itself.`,
           `Next: call ${tool} again with ${again}.`,
         ),

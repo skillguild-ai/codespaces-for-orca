@@ -82,7 +82,15 @@ sign_in() (
   host=${server#https://}
   host=${host%/}
   [[ $host =~ $valid_host ]] || exit
-  host_pattern=${host//./\\.}
+  # Git matches the host without case, but its config queries preserve subsection case.
+  host_pattern=$(awk -v host="$host" 'BEGIN {
+    for (i = 1; i <= length(host); i++) {
+      char = substr(host, i, 1)
+      if (char ~ /[a-z]/) printf "[%s%s]", char, toupper(char)
+      else if (char == ".") printf "\\."
+      else printf "%s", char
+    }
+  }')
   key=credential.https://$host ours=$image/git-sign-in.sh list=$HOME/.local/state/orca-template/git-sign-in
   files=("${XDG_CONFIG_HOME:-$HOME/.config}/git/config" "$HOME/.gitconfig") # as git reads them
   [ -x "$ours" ] || exit
@@ -97,7 +105,7 @@ sign_in() (
       [ ! -e "$file" ] || git config --file "$file" --fixed-value --unset-all include.path "$list"
     done
   }
-  if settings "^credential\.(https://)?([^/]*@)?$host_pattern(/.*)?\.helper$" | grep -vF "$list"$'\t' ||
+  if settings "^credential\.([Hh][Tt][Tt][Pp][Ss]://)?([^/]*@)?$host_pattern(:443)?(/.*)?\.helper$" | grep -vF "$list"$'\t' ||
     settings '^credential\.helper$' | grep 'credential\.helper *$'; then
     leave_out
     rm -f "$list"

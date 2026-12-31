@@ -58,13 +58,22 @@ give_own() { github_answers || give "$own"; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 read_github_origin() {
-  local server expected
+  local server expected key configured_host=''
+  local list=$HOME/.local/state/orca-template/git-sign-in
   local valid_host='^(github\.com|[a-z0-9]([a-z0-9-]*[a-z0-9])?\.ghe\.com)$'
-  server=$(lower "${GITHUB_SERVER_URL:-https://github.com}")
+  # Git may run outside the Codespace's login environment, but startup's include still names its host.
+  if [ -e "$list" ]; then
+    key=$(git config --file "$list" --name-only --get-regexp '^credential\.https://[^/]+\.usehttppath$') || return 1
+    configured_host=${key#credential.https://}
+    configured_host=${configured_host%.usehttppath}
+    [[ $configured_host =~ $valid_host ]] || return 1
+  fi
+  server=$(lower "${GITHUB_SERVER_URL:-https://${configured_host:-github.com}}")
   [[ $server == https://* ]] || return 1
   github_host=${server#https://}
   github_host=${github_host%/}
   [[ $github_host =~ $valid_host ]] || return 1
+  [[ -z $configured_host || $github_host == "$configured_host" ]] || return 1
   expected=https://api.$github_host
   github_api=$(lower "${GITHUB_API_URL:-$expected}")
   github_api=${github_api%/}
