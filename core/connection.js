@@ -82,6 +82,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
             return existing.before + endLike(text, block) + existing.after;
           },
           {
+            skip: (entry) => entry.id === id && entry.host === githubHost,
             also: async (after) => {
               edited = true;
               ({ found, differences } = await look(id, { knownNow: after }));
@@ -146,7 +147,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
   const markWith = (now) => `${resolve(sshConfig)}\n${now}\n`;
   const hasMark = async (file, now) => (await readFile(file, 'utf8').catch(() => null)) === markWith(now);
   const lasts = new Map();
-  async function look(id, { onlyIfChanged = false, knownNow } = {}, host = githubHost) {
+  async function look(id, { onlyIfChanged = false, knownNow, onMainChanged } = {}, host = githubHost) {
     const blockId = blockKey(host, id);
     const file = markFile(host, id);
     const last = lasts.get(blockId);
@@ -159,6 +160,7 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     else if (!now) throw noSum(sshConfig);
     const all = seen.files.length > 0 ? await sums(seen.files) : null;
     const after = sumOf(all, sshConfig) ?? (await sum());
+    if (after !== now) onMainChanged?.();
     // With a change meanwhile nobody knows which content ssh read. The next look tells.
     if (isGood && after === now && !(await hasMark(file, now))) await mark(file, now);
     const isOld = (file) => stat(file).then(({ ctimeMs }) => ctimeMs < begun, () => false);
@@ -183,16 +185,14 @@ export function openConnection({ dir, gh, sshConfig = join(homedir(), '.ssh', 'c
     const left = await editFile(sshConfig, change);
     const after = await sum();
     const others = after !== before ? good.flat().filter((entry) => !skip?.(entry)) : [];
-    const checks = others.map(({ id, host }) => look(id, { knownNow: after }, host).catch(() => {}));
-    let alsoOutcome;
-    if (also) {
-      checks.push(also(after).then(
-        (value) => { alsoOutcome = { ok: true, value }; },
-        (error) => { alsoOutcome = { ok: false, error }; },
-      ));
+    let mainChanged = false;
+    // Finish all sibling checks (including any Match exec hooks) before checking and marking the target.
+    if (others.length > 0) {
+      await Promise.all(
+        others.map(({ id, host }) => look(id, { knownNow: after, onMainChanged: () => { mainChanged = true; } }, host).catch(() => {})),
+      );
     }
-    if (checks.length > 0) await Promise.all(checks);
-    if (also && !alsoOutcome.ok) throw alsoOutcome.error;
+    if (also) await also(mainChanged ? undefined : after);
     return left;
   }
 
