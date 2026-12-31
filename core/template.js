@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_HOST, ghCommand } from './host.js';
 
 export const MARK = 'template.json';
 const CHOICE = 'agent-tools';
@@ -13,13 +14,11 @@ const TEMPLATE = fileURLToPath(new URL('../template', import.meta.url));
 const MANIFEST = new URL('../orca-plugin.json', import.meta.url);
 
 // Stands behind each text that leads to a rebuild.
-export const rebuildText = (name) =>
+export const rebuildText = (name, githubHost = DEFAULT_HOST) =>
   'First look on the Codespace with codespaces_look (inside: true). ' +
   'That look does not tell whether ~/orca is a link on an older template: run `test -L ~/orca` in a terminal there, or if not sure, commit and push the work in ~/orca first. ' +
   'A rebuild deletes running programs, programs installed by hand, the desktop password (a new one is made), ~/.claude.json, tools in ~/.local (installed again by setup), what own.sh made outside /workspaces (runs again), and other files in the home folder outside the folders kept in /workspaces/.orca-home. ' +
-  `Command: gh codespace rebuild${name ? ` -c ${name}` : ''}`;
-
-export const REBUILD_DELETES = rebuildText();
+  `Command: ${ghCommand(githubHost, `codespace rebuild${name ? ` -c ${name}` : ''}`)}`;
 
 export const pluginVersion = async () => JSON.parse(await readFile(MANIFEST, 'utf8')).version;
 

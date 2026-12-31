@@ -10,7 +10,10 @@ const PER_HOUR = new Map([
 ]);
 export const STORAGE_PER_GB_MONTH = 0.07;
 export const CORES = [...PER_HOUR.keys()];
-export const LIST_PRICES = `These are GitHub's list prices, read on ${PRICES_READ_ON}, before any free hours.`;
+export const listPriceNote = (enterpriseBilling = false) =>
+  `GitHub's list prices, read on ${PRICES_READ_ON}` +
+  (enterpriseBilling ? '. Organizations and enterprises have no free hours.' : ', before any free hours.');
+export const LIST_PRICES = `These are ${listPriceNote()}`;
 export const dollars = (amount) => `${amount.toFixed(2)} US dollars`;
 
 // null for a size that GitHub's table did not have on that day.

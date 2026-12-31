@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { runCommand } from './command.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
-import { DEFAULT_HOST } from './host.js';
+import { DEFAULT_HOST, hostLine, webUrl } from './host.js';
 import { firstOf } from './losses.js';
 import { holdsUntil, isRepositoryName, planHost } from './plan.js';
 import { holdsToken, redactAll } from './secrets.js';
@@ -21,7 +21,7 @@ import {
   offeredTools,
   OPTIONS,
   readMark,
-  REBUILD_DELETES,
+  rebuildText,
   SETTINGS,
   templateFiles,
 } from './template.js';
@@ -57,13 +57,14 @@ const isReadable = (entry) => isPlain(entry) && entry.size <= SHOWN_BYTES;
 export const openCopies = (recordsDir) =>
   openStore(join(recordsDir, 'copies'), (copy, id) => copy?.id === id && copyId(copy.shown, planHost(copy)) === id);
 
-export async function lookAtCopy(gh, wish) {
-  return redactAll((await look(gh, wish)).answer);
+export async function lookAtCopy(gh, wish, githubHost = DEFAULT_HOST) {
+  return redactAll((await look({ gh, githubHost }, wish)).answer);
 }
 
-export async function showCopy({ gh, copies, now, githubHost }, wish) {
+export async function showCopy(core, wish) {
+  const { gh, copies, now, githubHost } = core;
   const options = checkedOptions(wish?.options);
-  const { answer, mark, tree } = await look(gh, wish);
+  const { answer, mark, tree } = await look(core, wish);
   if (answer.copy !== 'missing') {
     return redactAll({ status: 'there', ...answer, difference: await difference(gh, answer.repository, tree, mark) });
   }
@@ -84,10 +85,11 @@ export async function showCopy({ gh, copies, now, githubHost }, wish) {
   // The commit goes out under the account that is signed in: it must be this one at the yes.
   const account = await gh.account();
   await copies.hold(id, 1_000, (file) => file.write({ id, shown, account, githubHost, expiresAt: holdsUntil(now()) }));
-  return { status: 'to-write', id, ...shown, text: showText(shown, tools, options, answer.protected) };
+  return { status: 'to-write', id, ...shown, text: showText(shown, tools, options, answer.protected, githubHost) };
 }
 
-export async function writeCopy({ gh, copies, now, githubHost }, { id, yes } = {}) {
+export async function writeCopy(core, { id, yes } = {}) {
+  const { gh, copies, now, githubHost } = core;
   if (typeof yes !== 'string' || yes.trim() === '') {
     throw new PluginError('yes-missing', {
       what: "The person's yes is missing.",
@@ -101,11 +103,11 @@ export async function writeCopy({ gh, copies, now, githubHost }, { id, yes } = {
     if (status !== 'ok') throw notFound(reason ? `What was shown is damaged: ${reason}` : 'There is no such copy to write.');
     mustUsePlanHost(githubHost, value);
     const { shown, account } = value;
-    await sameAccount(gh, account);
+    await sameAccount(core, account);
     // Once it is written, nothing more is written for this plan. The note of it is not needed for the answer.
     const used = async (kept) => {
       if (!kept.used) await file.write({ ...kept, used: true }).catch(() => {});
-      return written(shown, kept.commit);
+      return written(shown, kept.commit, githubHost);
     };
 
     // A commit from an earlier call that got no clear answer.
@@ -113,11 +115,11 @@ export async function writeCopy({ gh, copies, now, githubHost }, { id, yes } = {
     if (!(now() <= new Date(value.expiresAt))) {
       throw new PluginError('plan-expired', { what: 'This plan is older than 24 hours.', state: NOTHING_WRITTEN, next: SHOW_AGAIN });
     }
-    const base = await checkPlace(gh, shown);
+    const base = await checkPlace(core, shown);
     if (value.used) {
       throw new PluginError('plan-used', { what: 'This plan wrote its copy before, and the branch was set back since.', state: NOTHING_WRITTEN, next: SHOW_AGAIN });
     }
-    const commit = value.commit ?? (await makeCommit(gh, shown, base));
+    const commit = value.commit ?? (await makeCommit(core, shown, base));
     // Kept before the branch moves, for a later call.
     const kept = await file.write({
       id, shown, account, githubHost: value.githubHost, expiresAt: value.expiresAt,
@@ -126,25 +128,25 @@ export async function writeCopy({ gh, copies, now, githubHost }, { id, yes } = {
     try {
       await gh.moveBranch(shown.repository, shown.branch, commit);
     } catch (error) {
-      await explainMove(gh, shown, commit, error);
+      await explainMove(core, shown, commit, error);
     }
     return used(kept);
   });
 }
 
-async function sameAccount(gh, account) {
+async function sameAccount({ gh, githubHost }, account) {
   const present = await gh.account();
   if (present === account) return;
   throw new PluginError('other-account', {
     what: `The account ${present} is signed in, but this plan was made with ${account}.`,
     state: NOTHING_WRITTEN,
-    next: `Sign in as ${account} again with: gh auth switch -h github.com -u ${account}. Then call codespace_yes again with the same plan.`,
+    next: `Sign in as ${account} again with: gh auth switch -h ${githubHost} -u ${account}. Then call codespace_yes again with the same plan.`,
   });
 }
 
 // What stands on the branch now. `tree` has the files of the folder, `mark` what we wrote there,
 // `base` is the tree of the whole branch.
-async function look(gh, wish) {
+async function look({ gh, githubHost }, wish) {
   checkNames(wish);
   const { repository } = wish;
   const { default_branch: defaultBranch, permissions } = await gh.repository(repository);
@@ -168,7 +170,7 @@ async function look(gh, wish) {
   }
   changes.removed = Object.keys(mark.files).filter((path) => !Object.hasOwn(tree, path));
   const copy = Object.values(changes).some((paths) => paths.length > 0) ? 'changed' : 'as-written';
-  return { tree, mark, answer: withText({ ...answer, copy, changes, template: await compareTemplate(mark) }) };
+  return { tree, mark, answer: withText({ ...answer, copy, changes, template: await compareTemplate(mark) }, githubHost) };
 }
 
 // What GitHub lists in the folder, as { path: { sha, mode, size } }, or null when it is not there.
@@ -233,8 +235,8 @@ async function difference(gh, repository, tree, mark) {
 
 // The branch must still be as it was shown. Otherwise the error says what changed.
 // Gives the tree that the files are added to.
-async function checkPlace(gh, shown) {
-  const { answer, base } = await look(gh, shown);
+async function checkPlace(core, shown) {
+  const { answer, base } = await look(core, shown);
   if (answer.copy !== 'missing') {
     throw new PluginError('folder-there', {
       what: `The folder ${FOLDER} is on the branch ${shown.branch} now. ${answer.text}`,
@@ -247,27 +249,28 @@ async function checkPlace(gh, shown) {
   return base;
 }
 
-async function makeCommit(gh, { repository, head, message, files }, base) {
+async function makeCommit({ gh, githubHost }, { repository, head, message, files }, base) {
   try {
     const tree = await gh.makeTree(repository, base, files);
     return await gh.makeCommit(repository, { message, tree, parents: [head] });
   } catch (error) {
-    throw error.refused ? pushRefused(error) : error;
+    throw error.refused ? pushRefused(error, githubHost) : error;
   }
 }
 
 // GitHub did not say that the branch moved. Where the branch ends now decides, but after a clear
 // refusal it is sure that nothing was written.
-async function explainMove(gh, shown, commit, error) {
+async function explainMove(core, shown, commit, error) {
+  const { gh, githubHost } = core;
   if (error.code === 'signed-out' || error.code === 'gh-missing') throw error;
   const head = await gh.branch(shown.repository, shown.branch).then((branch) => branch.head, () => null);
   if (head === commit) return;
   if (head && head !== shown.head) {
-    await checkPlace(gh, shown).catch((why) => {
+    await checkPlace(core, shown).catch((why) => {
       if (why.code === 'branch-moved' || why.code === 'folder-there') throw why;
     });
   }
-  if (error.refused) throw pushRefused(error);
+  if (error.refused) throw pushRefused(error, githubHost);
   throw new PluginError('copy-unknown', {
     what: error.what,
     state: `It is not known whether the branch ${shown.branch} of ${shown.repository} has the copy now.`,
@@ -275,8 +278,8 @@ async function explainMove(gh, shown, commit, error) {
   });
 }
 
-function written({ repository, branch }, commit) {
-  const url = `https://github.com/${repository}/commit/${commit}`;
+function written({ repository, branch }, commit, githubHost) {
+  const url = webUrl(githubHost, `/${repository}/commit/${commit}`);
   return {
     status: 'written',
     repository,
@@ -288,18 +291,19 @@ function written({ repository, branch }, commit) {
   };
 }
 
-function showText({ repository, branch, message, files }, tools, options, isProtected) {
+function showText({ repository, branch, message, files }, tools, options, isProtected, githubHost) {
   return [
+    hostLine(githubHost),
     `One commit adds ${files.length} files to ${repository} on the branch ${short(branch)}, all in the folder ${FOLDER}. Nothing else in the repository changes.`,
     `Message of the commit: ${message}`,
     tools.length > 0 ? `Agent tools: ${tools.join(', ')}.` : 'No agent tool is chosen.',
     ...(options.length > 0 ? options.map((name) => ABOUT[name]) : ['Neither the desktop nor Chrome is chosen.']),
     'Afterwards the copy is yours: change what you like. The plugin does not change it any more.',
     ...(isProtected ? ['The branch is protected, so GitHub may refuse the commit. Then another branch is needed.'] : []),
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
-function withText(answer) {
+function withText(answer, githubHost) {
   const { repository, branch, copy, changes, template } = answer;
   const where = `${FOLDER} in ${repository} on the branch ${short(branch)}`;
   const lines = {
@@ -314,7 +318,7 @@ function withText(answer) {
   if (template === 'newer') {
     lines.push(
       'This plugin has a newer template. The copy stays as it is. An agent can take over what you want from the difference.',
-      `A Codespace that exists gets it by a rebuild. ${REBUILD_DELETES}`,
+      `A Codespace that exists gets it by a rebuild. ${rebuildText(undefined, githubHost)}`,
     );
   }
   if (template === 'older') lines.push('The copy was made by a newer version of this plugin. Update the plugin on this computer.');
@@ -368,9 +372,9 @@ const noPushRight = (repository) =>
     next: 'Ask its owner for the right to push, or choose another repository, such as a fork of your own.',
   });
 
-const pushRefused = ({ what }) =>
+const pushRefused = ({ what }, githubHost) =>
   new PluginError('push-refused', {
     what,
     state: NOTHING_WRITTEN,
-    next: `When the branch is protected, ${OTHER_BRANCH}. When the sign-in lacks the right, run this on your computer: gh auth refresh -h github.com -s repo`,
+    next: `When the branch is protected, ${OTHER_BRANCH}. When the sign-in lacks the right, run this on your computer: gh auth refresh -h ${githubHost} -s repo`,
   });

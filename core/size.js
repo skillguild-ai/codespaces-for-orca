@@ -3,9 +3,10 @@
 import { randomBytes } from 'node:crypto';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
+import { DEFAULT_HOST, hostLine } from './host.js';
 import { isStopped, sizesOf } from './on-time.js';
-import { holdsUntil, planHost } from './plan.js';
-import { dollars, LIST_PRICES, priceOf } from './prices.js';
+import { holdsUntil, payerName, planHost } from './plan.js';
+import { dollars, listPriceNote, priceOf } from './prices.js';
 import { stopWouldDelete } from './read-back.js';
 import { codespaceOf, mustHold, replace, sameAccount, withPlan } from './two-steps.js';
 
@@ -69,21 +70,23 @@ export async function draftSize(core, name, wish) {
 
 const sizeOf = ({ name, cpus, display_name: label, storage_in_bytes: bytes }) => ({ name, cores: cpus, label, diskGb: Math.round(bytes / 2 ** 30) });
 
-function planText({ codespace, payer, running, from, to, price }) {
+function planText({ githubHost, codespace, payer, running, from, to, price }) {
   const sizeText = (size) => {
     const known = size && priceOf(size.cores);
     return `${short(size?.label ?? 'not known')}${known ? `, ${dollars(known.perHour)} per hour while it is on` : ''}.`;
   };
+  const billedTo = payer && (githubHost === DEFAULT_HOST ? payer.login : payerName(payer, githubHost));
   return [
-    `The Codespace ${codespace.name} gets another size. ${payer ? `${payer.login} pays for it.` : 'GitHub did not say who pays for it.'}`,
+    `The Codespace ${codespace.name} gets another size. ${billedTo ? `${billedTo} pays for it.` : 'GitHub did not say who pays for it.'}`,
+    hostLine(githubHost),
     `Now: ${sizeText(running)}`,
     ...(from && from.name !== running.name ? [`From the next start on: ${sizeText(from)}`] : []),
-    `New: ${short(to.label)}, ${dollars(price.perHour)} per hour while it is on. ${LIST_PRICES}`,
+    `New: ${short(to.label)}, ${dollars(price.perHour)} per hour while it is on. These are ${listPriceNote(githubHost !== DEFAULT_HOST)}`,
     'The new size takes effect at the next start. Going through a stop and a start ends the programs that run there; files stay.',
     from?.diskGb === to.diskGb
       ? 'GitHub does not stop the Codespace for this change by itself.'
       : `The disk changes from ${from?.diskGb ?? 'an unknown number of'} GB to ${to.diskGb} GB. For that GitHub stops the Codespace by itself if it is on, which ends the programs there, and it cannot be used for a short time.`,
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 const samePromise = (plan, fresh) => {

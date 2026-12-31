@@ -13,6 +13,7 @@ import { checkCodespace } from './check.js';
 import { isBeingDeleted } from './delete.js';
 import { PluginError } from './errors.js';
 import { shortName } from './foreign-text.js';
+import { webUrl } from './host.js';
 import { nameOf } from './losses.js';
 import { clock, isGone, isStopped, isUnclear, noteState } from './on-time.js';
 import { stopWouldDelete } from './read-back.js';
@@ -337,14 +338,14 @@ const noteSent = (now) =>
 
 // For another account GitHub's "not found" says nothing about it.
 // Null when the right one is signed in, or when it is not known which one that is.
-async function otherAccount({ gh, plans }, { planId = 'none' }) {
+async function otherAccount({ gh, plans, githubHost }, { planId = 'none' }) {
   const { value: plan } = await plans.read(planId);
   if (!plan?.account) return null;
   try {
     const account = await gh.account();
     return account === plan.account
       ? null
-      : `The account ${account} is signed in, but the Codespace belongs to ${plan.account}. Sign in with: gh auth switch -h github.com -u ${plan.account}`;
+      : `The account ${account} is signed in, but the Codespace belongs to ${plan.account}. Sign in with: gh auth switch -h ${githubHost} -u ${plan.account}`;
   } catch (error) {
     return error.what;
   }
@@ -462,7 +463,7 @@ const stopNotConfirmed = (name, now) =>
   new PluginError('stop-not-confirmed', {
     what: `The stop of the Codespace ${name} is not confirmed. ${stateOf(now)}`,
     state: 'It may still be on and cost money. Orca is kept out of it.',
-    next: 'Look at https://github.com/codespaces, or ask for the stop again with codespace_stop.',
+    next: `Look at ${webUrl(now.core.githubHost, '/codespaces')}, or ask for the stop again with codespace_stop.`,
   });
 
 const startNotConfirmed = (name, now) =>

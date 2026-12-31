@@ -303,7 +303,7 @@ function openScopedCore({ recordsDir, command, orca, ssh, sshConfig, now, wait, 
     giveTools: (id) => giveTools(core, id),
     takeTools: (id) => takeTools(core, id),
 
-    lookAtCopy: (place) => lookAtCopy(gh, place),
+    lookAtCopy: (place) => lookAtCopy(gh, place, githubHost),
     showCopy: (wish) => showCopy(core, wish),
     writeCopy: (order) => writeCopy(core, order),
   };

@@ -3,8 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { botLines, chosenBot } from './bots.js';
 import { PluginError } from './errors.js';
 import { short } from './foreign-text.js';
-import { DEFAULT_HOST } from './host.js';
-import { dollars, LIST_PRICES, priceOf } from './prices.js';
+import { DEFAULT_HOST, hostLine } from './host.js';
+import { dollars, listPriceNote, priceOf } from './prices.js';
 import { holdsToken } from './secrets.js';
 import { ownSettings } from './settings.js';
 
@@ -98,20 +98,27 @@ export function samePromise(plan, fresh) {
   return planHost(plan) === planHost(fresh) && promise(plan) === promise(fresh);
 }
 
-function planText({ codespaceKind, bot, account, payer, repository, branch, machine, diskGb, price, idleMinutes, retentionDays, settings }, isPaused) {
+export function payerName({ login, type }, githubHost) {
+  if (type === 'Organization') return `The organization ${login}`;
+  if (type === 'Enterprise' && githubHost !== DEFAULT_HOST) return `The enterprise ${login}`;
+  return login;
+}
+
+function planText({ githubHost, codespaceKind, bot, account, payer, repository, branch, machine, diskGb, price, idleMinutes, retentionDays, settings }, isPaused) {
   const { stopAfterMinutes, programsCount, tellBeforeEndMinutes } = settings;
-  const organization = payer.type === 'Organization' ? 'The organization ' : '';
+  const sameLogin = payer.login === account;
   return [
-    payer.login === account
+    sameLogin && githubHost === DEFAULT_HOST
       ? `Your account ${account} pays for this Codespace.`
-      : `${organization}${payer.login} pays for this Codespace, not your account ${account}.`,
+      : `${payerName(payer, githubHost)} pays for this Codespace${sameLogin ? '' : `, not your account ${account}`}.`,
+    hostLine(githubHost),
     `Repository: ${repository}, branch ${short(branch)}.`,
     ...botLines(codespaceKind, bot, isPaused),
     `Size: ${short(machine.label)}.`,
     `Price while it is on: ${dollars(price.perHour)} per hour.`,
     `Price of storage, also while it is stopped: ${dollars(price.storagePerGbMonth)} per GB and month for what is stored, ` +
       `so at most about ${dollars(price.storagePerGbMonth * diskGb)} a month when its disk of ${diskGb} GB is full.`,
-    LIST_PRICES,
+    `These are ${listPriceNote(githubHost !== DEFAULT_HOST)}`,
     `GitHub is asked to stop it after ${idleMinutes} minutes without use, and to delete it ${days(retentionDays)} after a stop. These two are fixed at the creation; the settings below can be changed at any time.`,
     stopAfterMinutes === 'never'
       ? `The plugin never stops it for lack of work. A whole day on can cost about ${dollars(24 * price.perHour)}.`
@@ -121,7 +128,7 @@ function planText({ codespaceKind, bot, account, payer, repository, branch, mach
       (tellBeforeEndMinutes ? `Its bot is told ${tellBeforeEndMinutes} minutes before.` : 'Its bot is not told before.'),
     'After the creation the plugin writes one marked entry into ~/.ssh/config on this computer, so that Orca can connect. Nothing else in that file changes, and the entry goes with the Codespace.',
     'Orca starts agents there with all permissions open: they run commands and change files without asking first.',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 const days = (count) => `${count} ${count === 1 ? 'day' : 'days'}`;
