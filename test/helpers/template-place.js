@@ -559,7 +559,7 @@ if [ "$maker" ]; then
   [ "$limited" ] || export http_proxy=http://127.0.0.1:${makers.port}
 fi
 ${doesFirst('curl')}
-exec ${sysTool('curl')} "\${words[@]}"
+exec ${quoted(sysTool('curl'))} "\${words[@]}"
 `, { mode: 0o755 });
   }
   // When nobody tests any more, a keeper or a desktop.sh that was left over ends here.
@@ -571,7 +571,7 @@ if [ -e ${quoted(said)}/hold-sleep-"$*" ]; then
   echo "$$" >> ${quoted(said)}/held-sleep-"$*"
   while [ ! -e ${quoted(said)}/go-sleep-$$ ]; do
     if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-    ${sysTool('sleep')} 0.1
+    ${quoted(sysTool('sleep'))} 0.1
   done
 fi
 [ "$*" != 60 ] || echo 60 >> ${quoted(at('said', 'sleeps'))}
@@ -579,11 +579,12 @@ case "$*" in *m) seconds=$((\${1%m} * 60)) ;; *) seconds=\${1%s} ;; esac
 case $seconds in '' | *[!0-9]*) seconds=0 ;; esac
 if [ $# = 1 ] && [ "$seconds" -gt 2 ]; then
   printf 'sleep\\t%s\\t%s\\037\\n' "$$" "$seconds" >> ${quoted(at('said', 'starts'))}
+  printf '%s\\t%s\\n' "$PPID" "$seconds" >> ${quoted(at('said', 'sleep-parents'))}
   if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-  exec ${sysTool('sleep')} "$(cat ${quoted(minute)})"
+  exec ${quoted(sysTool('sleep'))} "$(cat ${quoted(minute)})"
 fi
 if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-exec ${sysTool('sleep')} "$@"`);
+exec ${quoted(sysTool('sleep'))} "$@"`);
   // Each call that does not give up at once can wait for another one: its process group and its words.
   const flock = onSystemIn('flock', systemPath) ?? write(at('said', 'flock.pl'), FLOCK, { mode: 0o755 });
   program(path.join(bin, 'flock'), `case " $* " in *' -n '* | *' --nonblock '*) ;; *) printf '%s\\t%s\\n' "$(ps -o pgid= -p $$ | tr -d ' ')" "$*" >> ${quoted(at('said', 'lock-waits'))} ;; esac

@@ -173,8 +173,8 @@ for my $file (@files) {
   const exitedPids = () => new Set(place.marks('exited').map(Number));
   const serverNow = () => fs.readFileSync(at('said', 'server'), 'utf8').split(' ');
   const launchedDesktops = [];
-  const mainBackoffSleeps = () => place.marks('starts').map((line) => line.split('\t'))
-    .filter(([name, , words]) => name === 'sleep' && parseInt(words, 10) !== 10).length;
+  const desktopSleeps = (desktopPids) => place.marks('sleep-parents').map((line) => line.split('\t'))
+    .filter(([ppid, seconds]) => desktopPids.has(Number(ppid)) && Number(seconds) !== 10).length;
   const desktopLogTail = () => {
     const file = path.join(place.state, 'desktop.log');
     if (!fs.existsSync(file)) return '';
@@ -213,17 +213,27 @@ for my $file (@files) {
     /**
      * Waits until exactly one of each of the three runs, none of them one of `before`, and the
      * server has told its idle time. Gives their pids by name. Fails with diagnostics when
-     * desktop.sh exits or repeatedly fails to start the server or a helper.
+     * desktop.sh exits or repeatedly completes failed startup attempts for the server or a helper.
+     * Optional `onPoll` runs at the end of each completed poll pass that did not settle `up()`.
      */
-    async up(before = []) {
+    async up(before = [], { onPoll } = {}) {
       let now;
+      const { procs: initialProcs } = await runningByPid();
+      const desktopPids = new Set(launchedDesktops.map((each) => each.pid));
+      const noteDesktopPids = (procs) => {
+        for (const proc of procs.values()) {
+          if (/desktop\.sh/.test(proc.command)) desktopPids.add(proc.pid);
+        }
+      };
+      noteDesktopPids(initialProcs);
       const initialServerStarts = starts(SERVER).length;
-      const maxServerStarts = initialServerStarts === 0 ? 1 : initialServerStarts + 2;
-      const initialBackoffSleeps = mainBackoffSleeps();
+      const alreadyDeadServers = new Set(starts(SERVER).map((each) => each.pid).filter((pid) => !initialProcs.has(pid)));
+      const initialDesktopSleeps = desktopSleeps(desktopPids);
       const initialHelperStarts = { websockify: starts('websockify').length, jwm: starts('jwm').length };
       await waitFor(async () => {
         const { now: current, procs } = await runningByPid();
         now = current;
+        noteDesktopPids(procs);
         const ready = readyPids();
         const exited = exitedPids();
         const helperUp = (name) => {
@@ -243,10 +253,12 @@ for my $file (@files) {
           const last = launchedDesktops.at(-1).ended;
           assert.fail(`desktop.sh exited before bringing up the desktop (code ${last.code})\n${diagnostics(now)}`);
         }
-        if (starts(SERVER).length > maxServerStarts) {
-          assert.fail(`desktop.sh failed to start ${SERVER} after ${starts(SERVER).length - initialServerStarts} attempts\n${diagnostics(now)}`);
+        const failedServersSinceUp = starts(SERVER)
+          .filter((each) => !before.includes(each.pid) && !alreadyDeadServers.has(each.pid) && !procs.has(each.pid) && answers(each.pid) === 0).length;
+        if (failedServersSinceUp >= 2) {
+          assert.fail(`desktop.sh failed to start ${SERVER} after ${failedServersSinceUp} completed attempts\n${diagnostics(now)}`);
         }
-        if (starts(SERVER).length === initialServerStarts && mainBackoffSleeps() > initialBackoffSleeps + 1) {
+        if (now[SERVER].length === 0 && starts(SERVER).length === initialServerStarts && desktopSleeps(desktopPids) >= initialDesktopSleeps + 2) {
           assert.fail(`desktop.sh failed before starting ${SERVER}\n${diagnostics(now)}`);
         }
         for (const name of ['websockify', 'jwm']) {
@@ -257,6 +269,7 @@ for my $file (@files) {
             assert.fail(`desktop.sh failed to keep ${name} running (${failedSinceUp} failed starts)\n${diagnostics(now)}`);
           }
         }
+        onPoll?.();
         return false;
       }, () => `one of each of the three programs to run and to answer; these run: ${JSON.stringify(now)}`);
       return Object.fromEntries(THREE.map((name) => [name, now[name][0]]));
