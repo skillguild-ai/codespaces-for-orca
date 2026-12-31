@@ -6,9 +6,10 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { server } from './helpers/notice-place.js';
 import { agent, assertNews, left, makeNewsPlace, notShown, whyOf } from './helpers/news-place.js';
+import { noted } from './helpers/waiting.js';
 import { assertNothingOf, botOf, lockRefused, madeUpToken, makeLockClock, MINUTE, RANGER, SECOND, settledOf, startChild, until } from './helpers/world.js';
 
 // All of this stands in the environment of each letter here, and one alone may reach `orca`.
@@ -18,12 +19,14 @@ const FROM_ORCA = {
   ORCA_PANE_KEY: 'pane-made-up', ORCA_AGENT_LAUNCH_TOKEN: 'made-up', ORCA_MADE_UP_LATER: 'made-up', ORCA_USER_DATA_PATH: USER_DATA,
 };
 const before = Object.fromEntries(Object.keys(FROM_ORCA).map((name) => [name, process.env[name]]));
+const realSetTimeout = globalThis.setTimeout;
 Object.assign(process.env, FROM_ORCA);
 after(() => {
   for (const [name, value] of Object.entries(before)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
+  assert.equal(globalThis.setTimeout, realSetTimeout, 'the real setTimeout is restored after test cleanup');
 });
 
 const test = it;
@@ -577,28 +580,52 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
   const place = await makeDue(t);
   place.world.change((state) => { state.holdAt = SEND; });
   const clock = stopTimers(t);
+  const setFrozenTimeout = globalThis.setTimeout;
+  let isOver = false;
+  const passing = place.pass().finally(() => { isOver = true; });
+  passing.catch(() => {});
+  const pendingTimeouts = new Set();
   try {
-    let isOver = false;
-    const passing = place.pass().finally(() => { isOver = true; });
-    passing.catch(() => {});
     await untilInRealTime(() => wasReached(place) || isOver, 'the letter to be on its way, or the pass to end');
     assert.ok(wasReached(place), 'the letter is on its way');
+    const { pid } = place.world.journal().find(({ command }) => command === 'orchestration send');
     // The limit ends the call at once, in the tick: with a KILL to the process group of orca.
     const kills = t.mock.method(process, 'kill');
-    const groupKills = () => kills.mock.calls.filter(({ arguments: [pid, signal] }) => pid < 0 && signal === 'SIGKILL').length;
+    const groupKills = () => kills.mock.calls
+      .filter(({ arguments: [target, signal] }) => target < 0 && signal === 'SIGKILL')
+      .map(({ arguments: [target] }) => target);
     clock.tick(59_999);
-    assert.deepEqual([groupKills(), isOver], [0, false], 'it still waits');
+    assert.deepEqual([groupKills(), isOver], [[], false], 'it still waits');
+    const extraTimeout = Promise.withResolvers();
+    // Restore this observer before resetting the clock, so node:test cannot reinstall the frozen timer.
+    globalThis.setTimeout = (work, ms, ...args) => {
+      const resume = () => Reflect.apply(work, timer, args);
+      const timer = setFrozenTimeout(function (...values) {
+        pendingTimeouts.delete(resume);
+        return Reflect.apply(work, this, values);
+      }, ms, ...args);
+      pendingTimeouts.add(resume);
+      extraTimeout.resolve(ms);
+      return timer;
+    };
     clock.tick(1);
-    assert.equal(groupKills(), 1, 'it waits no longer');
-    // Once the killed orca and the work on the files are over, the pass has ended too, with no more time.
-    await untilAtRest();
-    assert.ok(isOver, 'the pass ends after the kill');
-    const { told, problems } = await passing;
+    assert.deepEqual(groupKills(), [-pid], 'it kills the mail process group at 60 seconds');
+    // Follow the pass through real I/O while the clock still stands. A new fake timeout would need another tick.
+    const completion = Promise.race([
+      passing,
+      extraTimeout.promise.then((ms) => assert.fail(`the mail pass requested another timeout after the deadline (${ms} ms)`)),
+    ]);
+    const { told, problems } = await noted(completion, 'the mail pass to end after the kill without another tick');
+    assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' }, 'the mail process group is gone when the pass ends');
     assert.deepEqual([told, problems.length], [['cs-one stopped person'], 1]);
     assert.ok(!problems[0].includes(place.letters()[0].text.slice(0, 60)), problems[0]);
   } finally {
+    globalThis.setTimeout = setFrozenTimeout;
     clock.letGo();
     place.world.release(SEND);
+    // Reset discards the fake timers. Let a pass held by one of them finish before test cleanup.
+    for (const resume of pendingTimeouts) resume();
+    await passing.catch(() => {});
   }
   await assertPersonHasIt(place);
 });
