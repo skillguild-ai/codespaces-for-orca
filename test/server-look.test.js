@@ -96,7 +96,8 @@ describe('codespaces_look', { concurrency: 4 }, () => {
   });
 
   test('with `inside` one that is on is looked at now', async (t) => {
-    const place = await makeServerPlace(t, { record: { lastLook: { ...LAST_LOOK, answer: lookAnswer({}, { branches: [branch('topic/old')] }) } } });
+    // Keep the simulated clock standing so real execution time cannot exhaust the 20-second ssh -G deadline.
+    const place = await makeServerPlace(t, { clockRuns: false, record: { lastLook: { ...LAST_LOOK, answer: lookAnswer({}, { branches: [branch('topic/old')] }) } } });
     place.world.lookSays(LAST_LOOK.answer);
     const text = tells(await place.ranger('codespaces_look', { codespace: place.ours.name, inside: true }), 'topic/half', 'busy-one', /\bclaude\b/i);
     assert.ok(!text.includes('topic/old'), 'not what was seen before');
