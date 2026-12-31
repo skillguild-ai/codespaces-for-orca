@@ -10,27 +10,45 @@ import { PluginError } from '../core/errors.js';
 const originalPath = process.env.PATH ?? '';
 const tempDirs = new Set();
 let signalHandlersInstalled = false;
+let handlingSignal = false;
 
-function cleanupTempDirsSync() {
-  for (const dir of tempDirs) {
+function removeDirSync(dir) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best-effort synchronous cleanup on signal interruption.
+      return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true;
+      if (error?.code !== 'ENOTEMPTY' && error?.code !== 'EBUSY' && error?.code !== 'EPERM') {
+        return false;
+      }
     }
-    tempDirs.delete(dir);
+  }
+  return !fs.existsSync(dir);
+}
+
+function cleanupTempDirsSync() {
+  for (const dir of [...tempDirs]) {
+    if (removeDirSync(dir)) {
+      tempDirs.delete(dir);
+    }
   }
 }
 
 function installSignalHandlers() {
   if (signalHandlersInstalled) return;
   signalHandlersInstalled = true;
+  process.prependListener('exit', cleanupTempDirsSync);
   for (const signal of ['SIGTERM', 'SIGINT']) {
     const exitCode = signal === 'SIGINT' ? 130 : 143;
-    process.once(signal, () => {
+    // Stay registered (not `once`) so a forwarded second signal from `node --test`
+    // cannot restore SIG_DFL and terminate the worker mid-cleanup.
+    process.prependListener(signal, () => {
+      if (handlingSignal) return;
+      handlingSignal = true;
       process.env.PATH = originalPath;
       cleanupTempDirsSync();
-      if (process.listenerCount(signal) === 0) {
+      if (process.listenerCount(signal) === 1) {
         process.exit(exitCode);
       }
     });
@@ -120,8 +138,7 @@ function makeFixture(t, { initialConfig = '# Personal SSH config\n' } = {}) {
 
   t.after(() => {
     process.env.PATH = priorPath;
-    if (tempDirs.has(root)) {
-      fs.rmSync(root, { recursive: true, force: true });
+    if (tempDirs.has(root) && removeDirSync(root)) {
       tempDirs.delete(root);
     }
   });
