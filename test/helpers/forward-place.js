@@ -195,6 +195,14 @@ export async function makeForwardPlace(t, count = 1) {
       cores.push(core);
       return core;
     },
+    /** Waits until this run of ssh (or the latest one) is actually listening on its socket. */
+    listening: (run) => until(() => {
+      const current = run ?? place.sshes().at(-1);
+      if (!current) return false;
+      if (fs.existsSync(path.join(github, `ssh-listens-${current.pid}`))) return true;
+      assert.equal(hasEnded(current), false, `ssh ${current.pid} ended before listening on its socket`);
+      return false;
+    }, 'ssh to listen on its socket'),
     /** Waits until an ssh was told to end, and is on its way out. */
     leaving: () => until(() => fs.existsSync(path.join(github, 'ssh-leaves')), 'ssh to be told to end'),
     /** The runs of ssh: { pid, argv }. */

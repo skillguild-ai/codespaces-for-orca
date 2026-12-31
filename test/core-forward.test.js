@@ -442,7 +442,7 @@ describe('openDesktop', { concurrency: 4 }, () => {
   ]) {
     test(`${what}: that is an error, nothing is left behind, and the next call begins anew`, async (t) => {
       const place = await makeForwardPlace(t);
-      const { desktop, name, socket } = place.all[0];
+      const { desktop, name } = place.all[0];
       const usual = desktop.status;
       if (status) desktop.status = status;
       place.behave(how);
@@ -458,7 +458,7 @@ describe('openDesktop', { concurrency: 4 }, () => {
           // Once ssh listens, each look reaches the desktop: one that failed before may pause once more. The page
           // that never comes is asked once; another page is asked again after the first one.
           const wanted = status() === null ? 1 : 2;
-          await until(() => fs.existsSync(socket), 'ssh to listen on its socket');
+          await place.listening(place.sshes().at(-1));
           const from = clock.mark();
           const pauses = () => clock.setSince(from).filter((ms) => ms === PAUSE_MS).length;
           await until(() => {
