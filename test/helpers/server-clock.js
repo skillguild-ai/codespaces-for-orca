@@ -7,6 +7,7 @@
 // for a timer, no program that it started and no work on a file is under way, the clock jumps there. It does
 // so only after some looks in a row in which nothing at all happened: server-clock.test.js.
 import { createHook, executionAsyncId } from 'node:async_hooks';
+import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers';
 import promises from 'node:timers/promises';
@@ -81,7 +82,41 @@ createHook({
   after: (id) => void onFiles.delete(id),
   destroy: (id) => void onFiles.delete(id),
 }).enable();
-const isIdle = () => onFiles.size === 0 && !process.getActiveResourcesInfo().some((what) => /Req|ProcessWrap|WriteWrap|Immediate/.test(what));
+// Track spawned child processes until `close` fires: once a child exits, `ProcessWrap` can disappear while its
+// stdout/stderr pipes are still open (e.g. a descendant inherited them), before `child.on('close')` runs.
+const openChildren = new Set();
+const realSpawn = childProcess.spawn;
+childProcess.spawn = function spawn(...given) {
+  const child = realSpawn.apply(this, given);
+  if (!child.pid) return child;
+  let closed = false;
+  const done = () => {
+    closed = true;
+    openChildren.delete(child);
+  };
+  const realRef = child.ref?.bind(child);
+  const realUnref = child.unref?.bind(child);
+  if (realRef && realUnref) {
+    child.ref = () => {
+      if (!closed) openChildren.add(child);
+      return realRef();
+    };
+    child.unref = () => {
+      openChildren.delete(child);
+      return realUnref();
+    };
+  }
+  openChildren.add(child);
+  child.once('close', done);
+  return child;
+};
+
+const isIdle = () =>
+  onFiles.size === 0 &&
+  openChildren.size === 0 &&
+  !process.getActiveResourcesInfo().some((what) => /Req|ProcessWrap|WriteWrap|Immediate/.test(what));
+
+const LOOK_OBSERVER = Symbol.for('codespaces-for-orca.server-clock.onLook');
 
 let idle = 0;
 const looking = realInterval(() => {
@@ -94,13 +129,30 @@ const looking = realInterval(() => {
     else timer.close();
     timer.work();
   }
-  idle = due.length === 0 && !happened && isIdle() ? idle + 1 : 0;
+  const wasHappened = happened;
+  const wasIdle = isIdle();
+  idle = due.length === 0 && !wasHappened && wasIdle ? idle + 1 : 0;
   happened = false;
   // What does not keep the server alive, or comes again and again, is nothing that somebody waits for.
   const waits = [...pending].filter((timer) => timer.isRef && !timer.again).map((timer) => timer.at - at);
-  if (idle < IDLE_LOOKS || waits.length === 0 || !files.marked('time flies')) return;
-  idle = 0;
-  files.advance(Math.max(0, Math.min(...waits)));
+  const jumped = idle >= IDLE_LOOKS && waits.length > 0 && files.marked('time flies');
+  if (jumped) {
+    idle = 0;
+    files.advance(Math.max(0, Math.min(...waits)));
+  }
+  const observe = globalThis[LOOK_OBSERVER];
+  if (observe) {
+    observe({
+      due: due.length,
+      happened: wasHappened,
+      onFiles: onFiles.size,
+      isIdle: wasIdle,
+      hasProcessWrap: process.getActiveResourcesInfo().includes('ProcessWrap'),
+      idle,
+      jumped,
+      at,
+    });
+  }
 }, LOOK_MS);
 // While the test lets the time fly only up to an answer (the file "time flies until an answer"), the next thing that the
 // server writes ends the flight before it is written: the clock then stands where it was when that answer went out.
