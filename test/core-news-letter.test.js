@@ -6,9 +6,10 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { stopTimers, untilAtRest, untilInRealTime } from './helpers/clock.js';
+import { stopTimers, untilInRealTime } from './helpers/clock.js';
 import { server } from './helpers/notice-place.js';
 import { agent, assertNews, left, makeNewsPlace, notShown, whyOf } from './helpers/news-place.js';
+import { noted } from './helpers/waiting.js';
 import { assertNothingOf, botOf, lockRefused, madeUpToken, makeLockClock, MINUTE, RANGER, SECOND, settledOf, startChild, until } from './helpers/world.js';
 
 // All of this stands in the environment of each letter here, and one alone may reach `orca`.
@@ -583,17 +584,19 @@ test('no answer within 60 seconds: the call is ended, the person hears it, and n
     passing.catch(() => {});
     await untilInRealTime(() => wasReached(place) || isOver, 'the letter to be on its way, or the pass to end');
     assert.ok(wasReached(place), 'the letter is on its way');
+    const { pid } = place.world.journal().find(({ command }) => command === 'orchestration send');
     // The limit ends the call at once, in the tick: with a KILL to the process group of orca.
     const kills = t.mock.method(process, 'kill');
-    const groupKills = () => kills.mock.calls.filter(({ arguments: [pid, signal] }) => pid < 0 && signal === 'SIGKILL').length;
+    const groupKills = () => kills.mock.calls
+      .filter(({ arguments: [target, signal] }) => target < 0 && signal === 'SIGKILL')
+      .map(({ arguments: [target] }) => target);
     clock.tick(59_999);
-    assert.deepEqual([groupKills(), isOver], [0, false], 'it still waits');
+    assert.deepEqual([groupKills(), isOver], [[], false], 'it still waits');
     clock.tick(1);
-    assert.equal(groupKills(), 1, 'it waits no longer');
-    // Once the killed orca and the work on the files are over, the pass has ended too, with no more time.
-    await untilAtRest();
-    assert.ok(isOver, 'the pass ends after the kill');
-    const { told, problems } = await passing;
+    assert.deepEqual(groupKills(), [-pid], 'it kills the mail process group at 60 seconds');
+    // Wait for the pass itself while the clock still stands. File work can outlast an idle check.
+    const { told, problems } = await noted(passing, 'the mail pass to end after the kill without another tick');
+    assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' }, 'the mail process group is gone when the pass ends');
     assert.deepEqual([told, problems.length], [['cs-one stopped person'], 1]);
     assert.ok(!problems[0].includes(place.letters()[0].text.slice(0, 60)), problems[0]);
   } finally {
