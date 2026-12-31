@@ -164,16 +164,19 @@ for my $file (@files) {
     return Object.fromEntries(THREE.map((name) => [name, starts(name).map((each) => each.pid).filter((pid) => alive.has(pid))]));
   };
   const runningByPid = async () => {
+    const sleepParents = place.marks('sleep-parents');
+    const started = Object.fromEntries(THREE.map((name) => [name, starts(name)]));
     const procs = new Map((await place.processes()).map((each) => [each.pid, each]));
-    const now = Object.fromEntries(THREE.map((name) => [name, starts(name).map((each) => each.pid).filter((pid) => procs.has(pid))]));
-    return { now, procs };
+    const now = Object.fromEntries(THREE.map((name) => [name, started[name].map((each) => each.pid).filter((pid) => procs.has(pid))]));
+    return { now, procs, started, sleepParents };
   };
   const answers = (pid) => place.marks('answered').filter((each) => Number(each) === pid).length;
   const readyPids = () => new Set(place.marks('ready').map(Number));
   const exitedPids = () => new Set(place.marks('exited').map(Number));
   const serverNow = () => fs.readFileSync(at('said', 'server'), 'utf8').split(' ');
   const launchedDesktops = [];
-  const desktopSleeps = (desktopPids) => place.marks('sleep-parents').map((line) => line.split('\t'))
+  const desktopSleeps = (desktopPids, sleepParents = place.marks('sleep-parents')) => sleepParents
+    .map((line) => line.split('\t'))
     .filter(([ppid, seconds]) => desktopPids.has(Number(ppid)) && Number(seconds) !== 10).length;
   const desktopLogTail = () => {
     const file = path.join(place.state, 'desktop.log');
@@ -218,7 +221,7 @@ for my $file (@files) {
      */
     async up(before = [], { onPoll } = {}) {
       let now;
-      const { procs: initialProcs } = await runningByPid();
+      const { procs: initialProcs, started: initialStarted, sleepParents: initialSleepParents } = await runningByPid();
       const desktopPids = new Set(launchedDesktops.map((each) => each.pid));
       const noteDesktopPids = (procs) => {
         for (const proc of procs.values()) {
@@ -226,12 +229,12 @@ for my $file (@files) {
         }
       };
       noteDesktopPids(initialProcs);
-      const initialServerStarts = starts(SERVER).length;
-      const alreadyDeadServers = new Set(starts(SERVER).map((each) => each.pid).filter((pid) => !initialProcs.has(pid)));
-      const initialDesktopSleeps = desktopSleeps(desktopPids);
-      const initialHelperStarts = { websockify: starts('websockify').length, jwm: starts('jwm').length };
+      const initialServerStarts = initialStarted[SERVER].length;
+      const alreadyDeadServers = new Set(initialStarted[SERVER].map((each) => each.pid).filter((pid) => !initialProcs.has(pid)));
+      const initialDesktopSleeps = desktopSleeps(desktopPids, initialSleepParents);
+      const initialHelperStarts = { websockify: initialStarted.websockify.length, jwm: initialStarted.jwm.length };
       await waitFor(async () => {
-        const { now: current, procs } = await runningByPid();
+        const { now: current, procs, started, sleepParents } = await runningByPid();
         now = current;
         noteDesktopPids(procs);
         const ready = readyPids();
@@ -253,17 +256,17 @@ for my $file (@files) {
           const last = launchedDesktops.at(-1).ended;
           assert.fail(`desktop.sh exited before bringing up the desktop (code ${last.code})\n${diagnostics(now)}`);
         }
-        const failedServersSinceUp = starts(SERVER)
+        const failedServersSinceUp = started[SERVER]
           .filter((each) => !before.includes(each.pid) && !alreadyDeadServers.has(each.pid) && !procs.has(each.pid) && answers(each.pid) === 0).length;
         if (failedServersSinceUp >= 2) {
           assert.fail(`desktop.sh failed to start ${SERVER} after ${failedServersSinceUp} completed attempts\n${diagnostics(now)}`);
         }
-        if (now[SERVER].length === 0 && starts(SERVER).length === initialServerStarts && desktopSleeps(desktopPids) >= initialDesktopSleeps + 2) {
+        if (now[SERVER].length === 0 && started[SERVER].length === initialServerStarts && desktopSleeps(desktopPids, sleepParents) >= initialDesktopSleeps + 2) {
           assert.fail(`desktop.sh failed before starting ${SERVER}\n${diagnostics(now)}`);
         }
         for (const name of ['websockify', 'jwm']) {
           const aliveSet = new Set(now[name]);
-          const failedSinceUp = starts(name).slice(initialHelperStarts[name])
+          const failedSinceUp = started[name].slice(initialHelperStarts[name])
             .filter((each) => !aliveSet.has(each.pid) && !ready.has(each.pid)).length;
           if (failedSinceUp >= 3) {
             assert.fail(`desktop.sh failed to keep ${name} running (${failedSinceUp} failed starts)\n${diagnostics(now)}`);
