@@ -1,0 +1,140 @@
+// Issue 60: `test/core-settings.test.js` ("stay on until: refused as a default and in a plan, whatever
+// the value, with all else in the same change") must pass cleanly with zero unhandled rejections and
+// zero PromiseRejectionHandledWarning even when an earlier concurrent `settings/host.json` read
+// completes on a later event-loop turn than a subsequent one.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { endsWithTheRun, noted } from './helpers/waiting.js';
+import { atEnd, temporaryFolder } from './helpers/world.js';
+
+const REPO = fileURLToPath(new URL('..', import.meta.url));
+const TARGET_FILE = path.join('test', 'core-settings.test.js');
+const TARGET_NAME = 'stay on until: refused as a default and in a plan, whatever the value, with all else in the same change';
+const TARGET_PATTERN = '^stay on until: refused as a default and in a plan, whatever the value, with all else in the same change$';
+
+// ESM preload hook that deterministically reverses completion order of concurrent
+// `settings/host.json` reads using pure event-loop turns (`setImmediate`) and explicit
+// promise settlement — zero timers, sleeps, or clock waits. Sequential reads complete
+// normally without waiting for a sibling.
+const HOST_READ_ORDER_HOOK = `
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const logFile = process.env.SETTINGS_RACE_LOG;
+const realReadFile = fsPromises.readFile;
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+function isHostSettings(target) {
+  const raw = target instanceof URL
+    ? fileURLToPath(target)
+    : Buffer.isBuffer(target)
+      ? target.toString('utf8')
+      : typeof target === 'string'
+        ? target
+        : '';
+  return raw !== '' && path.basename(raw) === 'host.json' && path.basename(path.dirname(raw)) === 'settings';
+}
+
+let waitingFirst = null;
+
+async function reorderedReadFile(target, ...rest) {
+  if (!isHostSettings(target)) return realReadFile.call(this, target, ...rest);
+  if (logFile) fs.appendFileSync(logFile, 'read\\n');
+  if (waitingFirst === null) {
+    const slot = { peerDone: null };
+    waitingFirst = slot;
+    await nextTurn();
+    await nextTurn();
+    if (waitingFirst === slot) waitingFirst = null;
+    if (slot.peerDone !== null) {
+      await slot.peerDone;
+      await nextTurn();
+      await nextTurn();
+    }
+    return realReadFile.call(this, target, ...rest);
+  }
+  const first = waitingFirst;
+  waitingFirst = null;
+  const done = Promise.withResolvers();
+  first.peerDone = done.promise;
+  try {
+    return await realReadFile.call(this, target, ...rest);
+  } finally {
+    done.resolve();
+  }
+}
+
+fsPromises.readFile = reorderedReadFile;
+if (fs.promises.readFile !== reorderedReadFile) fs.promises.readFile = reorderedReadFile;
+syncBuiltinESMExports();
+`;
+
+test('stay-on-until refusal test in core-settings.test.js has no unhandled rejection race when concurrent settings/host.json reads complete out of order', async (t) => {
+  const scratch = await temporaryFolder(t);
+  const childTmp = await temporaryFolder(t);
+  const hookFile = path.join(scratch, 'host-read-order.mjs');
+  const logFile = path.join(scratch, 'host-reads.log');
+  fs.writeFileSync(hookFile, HOST_READ_ORDER_HOOK, 'utf8');
+
+  const env = { ...process.env, TMPDIR: childTmp, SETTINGS_RACE_LOG: logFile, NO_COLOR: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.CODESPACES_FOR_ORCA_NOTES;
+  delete env.NODE_OPTIONS;
+  delete env.FORCE_COLOR;
+
+  const args = [
+    '--import',
+    pathToFileURL(hookFile).href,
+    '--test',
+    '--test-reporter=spec',
+    `--test-name-pattern=${TARGET_PATTERN}`,
+    TARGET_FILE,
+  ];
+  const child = spawn(process.execPath, args, {
+    cwd: REPO,
+    env,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const endGroup = endsWithTheRun(t, child.pid, atEnd);
+
+  const chunks = { stdout: [], stderr: [] };
+  child.stdout.on('data', (chunk) => chunks.stdout.push(chunk));
+  child.stderr.on('data', (chunk) => chunks.stderr.push(chunk));
+
+  const [code, signal] = await noted(
+    new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
+    }),
+    'child node --test run of core-settings stay-on-until test',
+  );
+  endGroup();
+
+  const stdout = Buffer.concat(chunks.stdout).toString('utf8');
+  const stderr = Buffer.concat(chunks.stderr).toString('utf8');
+  const combined = `${stdout}\n${stderr}`;
+  const hostReads = fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).length
+    : 0;
+  const details = `exit=${JSON.stringify({ code, signal })}, hostReads=${hostReads}\nstdout:\n${stdout}\nstderr:\n${stderr}`;
+
+  assert.ok(hostReads > 0, `expected settings/host.json reads to be intercepted\n${details}`);
+  assert.equal(signal, null, `child test runner exited with signal\n${details}`);
+  assert.doesNotMatch(combined, /PromiseRejectionHandledWarning/, `unexpected PromiseRejectionHandledWarning\n${details}`);
+  assert.doesNotMatch(combined, /unhandledRejection|unhandled rejection|ERR_UNHANDLED_REJECTION/i, `unexpected unhandled rejection\n${details}`);
+  assert.equal(code, 0, `expected targeted core-settings test to pass cleanly\n${details}`);
+  assert.ok(stdout.includes(TARGET_NAME), `expected targeted test name in output\n${details}`);
+  assert.match(stdout, /^ℹ tests 1$/m, `expected exactly 1 test to run\n${details}`);
+  assert.match(stdout, /^ℹ pass 1$/m, `expected 1 test to pass\n${details}`);
+  assert.match(stdout, /^ℹ fail 0$/m, `expected 0 tests to fail\n${details}`);
+  assert.match(stdout, /^ℹ cancelled 0$/m, `expected 0 tests cancelled\n${details}`);
+  assert.match(stdout, /^ℹ skipped 0$/m, `expected 0 tests skipped\n${details}`);
+});
