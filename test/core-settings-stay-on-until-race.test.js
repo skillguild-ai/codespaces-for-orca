@@ -1,20 +1,18 @@
-// Issue 60: `test/core-settings.test.js` ("stay on until: refused as a default and in a plan, whatever
-// the value, with all else in the same change") must pass cleanly with zero unhandled rejections and
-// zero PromiseRejectionHandledWarning regardless of which concurrent `settings/host.json` read
-// completes first.
+// Issue 60: `test/core-settings.test.js` ("stay on until: refused as a default and in a plan...")
+// must pass cleanly with zero unhandled rejections and zero PromiseRejectionHandledWarning
+// regardless of which concurrent `settings/host.json` read completes first.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { endsWithTheRun, noted } from './helpers/waiting.js';
+import { noted, onStop } from './helpers/waiting.js';
 import { atEnd, temporaryFolder } from './helpers/world.js';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const TARGET_FILE = path.join('test', 'core-settings.test.js');
-const TARGET_NAME = 'stay on until: refused as a default and in a plan, whatever the value, with all else in the same change';
-const TARGET_PATTERN = '^stay on until: refused as a default and in a plan, whatever the value, with all else in the same change$';
+const TARGET_PREFIX = 'stay on until: refused as a default and in a plan';
 
 // ESM preload hook that deterministically forces the requested completion order of concurrent
 // `settings/host.json` reads using pure event-loop turns (`setImmediate`) and explicit promise
@@ -100,8 +98,32 @@ syncBuiltinESMExports();
 `;
 
 async function assertCleanUnderReadOrder(t, order) {
+  const folders = [];
+  let childPid = null;
+  let groupEnded = false;
+  const endChildGroup = () => {
+    if (groupEnded || childPid === null) return;
+    groupEnded = true;
+    try {
+      process.kill(-childPid, 'SIGKILL');
+    } catch {} // already gone
+  };
+  // On SIGTERM/SIGINT, `waiting.js` re-raises the signal before async `t.after` runs:
+  // synchronously kill the detached child process group first, then remove temporary folders.
+  const disarmStop = onStop(() => {
+    endChildGroup();
+    for (const folder of [...folders].reverse()) {
+      try {
+        fs.rmSync(folder, { recursive: true, force: true, maxRetries: 20 });
+      } catch {}
+    }
+  });
+  atEnd(t, disarmStop);
+
   const scratch = await temporaryFolder(t);
+  folders.push(scratch);
   const childTmp = await temporaryFolder(t);
+  folders.push(childTmp);
   const hookFile = path.join(scratch, 'host-read-order.mjs');
   const logFile = path.join(scratch, 'host-reads.log');
   fs.writeFileSync(hookFile, HOST_READ_ORDER_HOOK, 'utf8');
@@ -123,7 +145,7 @@ async function assertCleanUnderReadOrder(t, order) {
     pathToFileURL(hookFile).href,
     '--test',
     '--test-reporter=spec',
-    `--test-name-pattern=${TARGET_PATTERN}`,
+    `--test-name-pattern=^${TARGET_PREFIX}`,
     TARGET_FILE,
   ];
   const child = spawn(process.execPath, args, {
@@ -132,7 +154,8 @@ async function assertCleanUnderReadOrder(t, order) {
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const endGroup = endsWithTheRun(t, child.pid, atEnd);
+  childPid = child.pid;
+  atEnd(t, endChildGroup);
 
   const chunks = { stdout: [], stderr: [] };
   child.stdout.on('data', (chunk) => chunks.stdout.push(chunk));
@@ -145,7 +168,7 @@ async function assertCleanUnderReadOrder(t, order) {
     }),
     `child node --test run of core-settings stay-on-until test (${order})`,
   );
-  endGroup();
+  endChildGroup();
 
   const stdout = Buffer.concat(chunks.stdout).toString('utf8');
   const stderr = Buffer.concat(chunks.stderr).toString('utf8');
@@ -160,7 +183,7 @@ async function assertCleanUnderReadOrder(t, order) {
   assert.doesNotMatch(combined, /PromiseRejectionHandledWarning/, `unexpected PromiseRejectionHandledWarning\n${details}`);
   assert.doesNotMatch(combined, /unhandledRejection|unhandled rejection|ERR_UNHANDLED_REJECTION/i, `unexpected unhandled rejection\n${details}`);
   assert.equal(code, 0, `expected targeted core-settings test to pass cleanly\n${details}`);
-  assert.ok(stdout.includes(TARGET_NAME), `expected targeted test name in output\n${details}`);
+  assert.ok(stdout.includes(TARGET_PREFIX), `expected targeted test prefix in output\n${details}`);
   assert.match(stdout, /^ℹ tests 1$/m, `expected exactly 1 test to run\n${details}`);
   assert.match(stdout, /^ℹ pass 1$/m, `expected 1 test to pass\n${details}`);
   assert.match(stdout, /^ℹ fail 0$/m, `expected 0 tests to fail\n${details}`);
