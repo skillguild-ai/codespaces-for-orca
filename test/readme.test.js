@@ -222,12 +222,10 @@ test('GHE.com sign-in: gh auth commands keep github.com, use <name>.ghe.com plac
   }
 });
 
-test('gh version: the minimum gh version for listing signed-in hosts matches core/gh.js', () => {
-  const ghMin = /\bgh\s+(\d+\.\d+(?:\.\d+)?)\s+or newer\b/.exec(read('core/gh.js'))?.[1];
-  assert.equal(ghMin, '2.81', 'core/gh.js states the gh 2.81 minimum');
-  const paragraphs = README.split(/\n\n+/);
+/** Minimum gh versions mentioned in these paragraphs, and the matched paragraphs (flattened). */
+function ghVersionMentions(paragraphs) {
   const found = new Set();
-  let mentionsHost = false;
+  const matched = [];
   for (const paragraph of paragraphs) {
     const flat = paragraph.replace(/\s+/g, ' ');
     const matches = [
@@ -238,14 +236,41 @@ test('gh version: the minimum gh version for listing signed-in hosts matches cor
         /(?:(?:at\s+least|>=)\s*(?:`gh`|\bgh\b)\s*(\d+\.\d+)(?:\.\d+)?|(?:(?:at\s+least|>=)\s*(\d+\.\d+)(?:\.\d+)?|(\d+\.\d+)(?:\.\d+)?(?:\+|\s+or\s+(?:newer|higher|later)))\s+(?:of\s+)?(?:`gh`|\bgh\b))/gi,
       ),
     ];
-    for (const match of matches) {
-      const version = match[1] ?? match[2] ?? match[3];
-      found.add(version);
-      if (/\bhosts?\b/i.test(flat)) mentionsHost = true;
-    }
+    if (matches.length === 0) continue;
+    matched.push(flat);
+    for (const match of matches) found.add(match[1] ?? match[2] ?? match[3]);
   }
+  return { found, matched };
+}
+
+test('gh version: the minimum gh version for listing signed-in hosts matches core/gh.js', () => {
+  const ghMin = /\bgh\s+(\d+\.\d+(?:\.\d+)?)\s+or newer\b/.exec(read('core/gh.js'))?.[1];
+  assert.equal(ghMin, '2.81', 'core/gh.js states the gh 2.81 minimum');
+  const { found, matched } = ghVersionMentions(README.split(/\n\n+/));
   assert.deepEqual([...found], [ghMin], 'README.md states the minimum gh version from core/gh.js');
-  assert.ok(mentionsHost, 'README.md ties the minimum gh version to listing/switching hosts');
+  assert.ok(matched.some((flat) => /\bhosts?\b/i.test(flat)), 'README.md ties the minimum gh version to listing/switching hosts');
+});
+
+test('gh version: the general gh bullet under What you need states the minimum for github.com Settings too', () => {
+  const ghMin = /\bgh\s+(\d+\.\d+(?:\.\d+)?)\s+or newer\b/.exec(read('core/gh.js'))?.[1];
+  assert.equal(ghMin, '2.81', 'core/gh.js states the gh 2.81 minimum');
+  const lines = section('## What you need').split('\n');
+  const start = lines.findIndex((line) => line.startsWith("- **A GitHub account**, and GitHub's command `gh`"));
+  assert.notEqual(start, -1, 'What you need has the general gh bullet');
+  const end = lines.findIndex((line, at) => at > start && /^- /.test(line));
+  const paragraphs = lines.slice(start, end === -1 ? undefined : end).join('\n').split(/\n\n+/);
+  const firstGheOnly = paragraphs.findIndex(
+    (paragraph) =>
+      /^\s*(?:For|On)\s+(?:a\s+)?(?:GitHub Enterprise|GHE\.com|`?<name>\.ghe\.com`?)/i.test(paragraph) ||
+      (/\bghe\.com\b/i.test(paragraph) && !/\bgithub\.com\b/i.test(paragraph)),
+  );
+  const general = firstGheOnly === -1 ? paragraphs : paragraphs.slice(0, firstGheOnly);
+  const { found, matched } = ghVersionMentions(general);
+  assert.deepEqual([...found], [ghMin], 'the general gh bullet states the minimum gh version before any GHE.com-only paragraph');
+  assert.ok(
+    matched.some((flat) => /\bhosts?\b|\bsettings\b/i.test(flat)),
+    'the general gh bullet ties the minimum gh version to listing hosts or panel Settings',
+  );
 });
 
 test('panel Settings GitHub host: section name matches panel.tsx, switching rules, and host display', () => {
@@ -278,9 +303,13 @@ test('panel Settings GitHub host: section name matches panel.tsx, switching rule
     'README.md explains that the status bar / bottom line shows the host when not github.com',
   );
   assert.ok(
-    hostDisplay.some((p) => /\bpanel\b|\beveryday\s+view\b/i.test(p)),
-    'README.md explains that the panel / Everyday view shows the host when not github.com',
+    hostDisplay.some((p) => /\bthe\s+panel\b/i.test(p)),
+    'README.md explains that the panel shows the host when not github.com',
   );
+});
+
+test('panel naming: README avoids the internal component name "Everyday view"', () => {
+  assert.doesNotMatch(README, /\beveryday\s+view\b/i, 'README.md does not use the internal component name "Everyday view"');
 });
 
 test('cost: documents GHE.com organization/enterprise billing, list prices without discounts, and keeps github.com billing', () => {
@@ -330,6 +359,21 @@ test('uninstall: keeps github.com cleanup links and adds host-aware GHE.com link
     const trimmed = page.replace(/[.:]+$/, '');
     assert.ok(cleanupPaths.includes(trimmed), `unexpected GHE.com cleanup path in Take it off again: ${url}`);
   }
+});
+
+test('uninstall: step 1 notes switching under Settings → GitHub host and repeating on each host', () => {
+  const lines = section('## Take it off again').split('\n');
+  const start = lines.findIndex((line) => /^1\. \*\*The Codespaces\.\*\*/.test(line));
+  assert.notEqual(start, -1, 'Take it off again has step 1: The Codespaces');
+  const end = lines.findIndex((line, at) => at > start && /^\S/.test(line));
+  const step1 = lines.slice(start, end === -1 ? undefined : end).join(' ').replace(/\s+/g, ' ');
+  const plain = step1.replaceAll('**', '');
+
+  assert.match(plain, /\b(?:more than one|multiple|several|another|other)\b[^.]*\bhosts?\b/i, 'step 1 covers using more than one GitHub host');
+  assert.match(plain, /\bswitch(?:ing|es)?\b/i, 'step 1 tells you to switch hosts');
+  assert.match(plain, /\bSettings\s*(?:→|->)\s*GitHub host\b/i, 'step 1 names Settings → GitHub host');
+  assert.match(plain, /\b(?:repeat|again)\b/i, 'step 1 tells you to repeat the step');
+  assert.match(plain, /\b(?:each|every)\b(?:\s+\w+){0,2}\s+hosts?\b/i, 'step 1 applies to each host');
 });
 
 test('not tried yet: states plainly that no real GHE.com host has been tried live', () => {
