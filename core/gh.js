@@ -393,11 +393,20 @@ function compareHosts(a, b) {
 
 const NOTHING_CHANGED = 'Nothing was changed by this.';
 
+function commandDetail(error) {
+  if (error.code !== 'command-failed') return '';
+  if (error.signal) return `gh was ended by ${error.signal}.`;
+  if (error.spawnCode) return `gh could not be started (${error.spawnCode}).`;
+  if (Number.isInteger(error.exitCode)) return `gh failed with exit code ${error.exitCode}.`;
+  return '';
+}
+
 function explain(error, what, githubHost) {
   if (!(error instanceof PluginError)) return error;
   const said = error.stderr?.trim().replace(/([^.])$/, '$1.');
+  const detail = said ? `gh said: ${said}` : commandDetail(error);
   const make = (code, next, state = NOTHING_CHANGED) =>
-    new PluginError(code, { what: said ? `${what} gh said: ${said}` : what, state, next });
+    new PluginError(code, { what: detail ? `${what} ${detail}` : what, state, next });
 
   if (error.code === 'command-missing') {
     return make('gh-missing', `Install the GitHub command line tool gh (https://cli.github.com), then run: gh auth login -h ${githubHost} -s codespace`);
