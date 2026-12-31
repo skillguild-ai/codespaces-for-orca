@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "codespaces-for-orca",
   "name": "Codespaces for Orca",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Your Orca bot makes a GitHub Codespace and gives the work to agents there. A panel shows what is on, until when, and about what it costs. Your bot asks before it makes, resizes or deletes one.",
   "repository": "https://github.com/skillguild-ai/codespaces-for-orca",
   "license": "MIT",
