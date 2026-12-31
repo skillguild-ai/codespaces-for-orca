@@ -30,7 +30,8 @@ import { atEnd, temporaryFolder } from './world.js';
 const run = promisify(execFile);
 const TEMPLATE = fileURLToPath(new URL('../../template', import.meta.url));
 const SYSTEM = '/usr/bin:/bin:/usr/sbin:/sbin';
-export const onSystem = (name) => SYSTEM.split(':').map((folder) => path.join(folder, name)).find((file) => fs.existsSync(file));
+const onSystemIn = (name, dirs = SYSTEM) => dirs.split(':').map((folder) => path.join(folder, name)).find((file) => fs.existsSync(file));
+export const onSystem = (name) => onSystemIn(name, SYSTEM);
 const quoted = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
 
 /** The name in `agent-tools`, the program, and where the maker's installer is. */
@@ -195,6 +196,91 @@ else {
 exit 0 unless @ARGV;
 exit(system(@ARGV) >> 8);
 `;
+const TIMEOUT = (ownerPid, stopped) => `#!/usr/bin/perl
+# timeout [-f|--foreground] [-k|--kill-after <duration>] [-p|--preserve-status] [-s|--signal <sig>] [-v|--verbose] <duration> <command...>
+use strict; use warnings;
+use POSIX qw(setpgid WNOHANG ENOENT);
+use Time::HiRes qw(time);
+sub parse_duration {
+  my ($raw) = @_;
+  return undef unless defined $raw && $raw =~ /^([0-9]+(?:\\.[0-9]+)?)([smhd])?$/;
+  my %mult = (s => 1, m => 60, h => 3600, d => 86400);
+  return ($1 + 0) * $mult{$2 || 's'};
+}
+sub parse_signal {
+  my ($raw) = @_;
+  return undef unless defined $raw && length($raw);
+  return int($raw) if $raw =~ /^\\d+$/;
+  $raw =~ s/^SIG//i;
+  return uc($raw);
+}
+my ($grace, $signal, $foreground, $preserve) = (undef, 'TERM', 0, 0);
+while (@ARGV) {
+  my $arg = $ARGV[0];
+  last if $arg !~ /^-/ || $arg eq '-';
+  shift @ARGV;
+  last if $arg eq '--';
+  if ($arg eq '-k' || $arg eq '--kill-after') { exit 125 unless @ARGV; $grace = parse_duration(shift @ARGV); exit 125 unless defined $grace }
+  elsif ($arg =~ /^-k(.+)$/ || $arg =~ /^--kill-after=(.+)$/) { $grace = parse_duration($1); exit 125 unless defined $grace }
+  elsif ($arg eq '-s' || $arg eq '--signal') { exit 125 unless @ARGV; $signal = parse_signal(shift @ARGV); exit 125 unless defined $signal }
+  elsif ($arg =~ /^-s(.+)$/ || $arg =~ /^--signal=(.+)$/) { $signal = parse_signal($1); exit 125 unless defined $signal }
+  elsif ($arg eq '-f' || $arg eq '--foreground') { $foreground = 1 }
+  elsif ($arg eq '-p' || $arg eq '--preserve-status') { $preserve = 1 }
+  elsif ($arg eq '-v' || $arg eq '--verbose') {}
+  else { exit 125 }
+}
+exit 125 unless @ARGV >= 2;
+my $duration = parse_duration(shift @ARGV);
+exit 125 unless defined $duration;
+my @cmd = @ARGV;
+setpgid(0, 0) unless $foreground;
+my ($alarms, $forwarded) = (0, undef);
+$SIG{ALRM} = sub { $alarms++ };
+$SIG{TERM} = sub { $forwarded = 'TERM' };
+$SIG{INT}  = sub { $forwarded = 'INT' };
+$SIG{HUP}  = sub { $forwarded = 'HUP' };
+$SIG{CHLD} = sub {};
+my $child = fork();
+exit 125 unless defined $child;
+if ($child == 0) {
+  $SIG{$_} = 'DEFAULT' for qw(ALRM TERM INT HUP CHLD);
+  exec { $cmd[0] } @cmd;
+  exit($! == ENOENT ? 127 : 126);
+}
+my $deadline = $duration > 0 ? time() + $duration : undef;
+my ($termed, $termed_at, $timed_out, $killed, $status) = (0, undef, 0, 0, 0);
+while (1) {
+  my $r = waitpid($child, WNOHANG);
+  if ($r == $child) { $status = $?; last }
+  if ($r == -1) { $status = 0; last }
+  if (!kill(0, ${ownerPid}) || -e ${quoted(stopped)}) {
+    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
+    kill('KILL', -$$);
+    exit 137;
+  }
+  if (defined $forwarded) {
+    my $sig = $forwarded; $forwarded = undef;
+    if ($foreground) { kill($sig, $child) }
+    else { local $SIG{$sig} = 'IGNORE'; kill($sig, -$$) }
+  }
+  my $now = time();
+  if (!$termed && ($alarms >= 1 || (defined $deadline && $now >= $deadline))) {
+    $termed = 1; $timed_out = 1; $termed_at = $now;
+    if ($foreground) { kill($signal, $child) }
+    else { local $SIG{$signal} = 'IGNORE'; kill($signal, -$$) }
+  } elsif ($termed && defined $grace && !$killed && ($alarms >= 2 || $now >= $termed_at + $grace)) {
+    $killed = 1;
+    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
+    kill('KILL', -$$);
+    exit 137;
+  }
+  select(undef, undef, undef, 0.01);
+}
+exit 137 if $killed;
+exit 124 if $timed_out && !$preserve;
+exit(128 + ($status & 127)) if $status & 127;
+exit($status >> 8);
+`;
 const SETSID = (said, pids, stopped) => `#!/usr/bin/perl
 # setsid [-f] <command...>
 use strict; use Fcntl qw(:DEFAULT); use POSIX ();
@@ -214,7 +300,8 @@ exec @ARGV or exit 127;
  * `callPort`: where the keeper's call goes. Without it, a free port, and curl is sent there; with
  * it, curl is the system's own with nothing in between.
  */
-export async function makeTemplatePlace(t, { callPort } = {}) {
+export async function makeTemplatePlace(t, { callPort, systemPath = SYSTEM } = {}) {
+  const sysTool = (name) => onSystemIn(name, systemPath) ?? onSystem(name);
   const root = fs.realpathSync(await temporaryFolder(t));
   const at = (...names) => path.join(root, ...names);
   const [work, bin, said, pids, stopped, leftFile, hangingFile] = [
@@ -229,7 +316,7 @@ export async function makeTemplatePlace(t, { callPort } = {}) {
   if (fs.existsSync(TEMPLATE)) fs.cpSync(TEMPLATE, copy, { recursive: true });
 
   const env = {
-    PATH: `${bin}:${SYSTEM}`,
+    PATH: `${bin}:${systemPath}`,
     HOME: at('home'),
     TMPDIR: at('tmp'),
     // The person's settings of git are in HOME, because start.sh writes there.
@@ -472,7 +559,7 @@ if [ "$maker" ]; then
   [ "$limited" ] || export http_proxy=http://127.0.0.1:${makers.port}
 fi
 ${doesFirst('curl')}
-exec ${onSystem('curl')} "\${words[@]}"
+exec ${sysTool('curl')} "\${words[@]}"
 `, { mode: 0o755 });
   }
   // When nobody tests any more, a keeper or a desktop.sh that was left over ends here.
@@ -484,7 +571,7 @@ if [ -e ${quoted(said)}/hold-sleep-"$*" ]; then
   echo "$$" >> ${quoted(said)}/held-sleep-"$*"
   while [ ! -e ${quoted(said)}/go-sleep-$$ ]; do
     if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-    ${onSystem('sleep')} 0.1
+    ${sysTool('sleep')} 0.1
   done
 fi
 [ "$*" != 60 ] || echo 60 >> ${quoted(at('said', 'sleeps'))}
@@ -493,14 +580,15 @@ case $seconds in '' | *[!0-9]*) seconds=0 ;; esac
 if [ $# = 1 ] && [ "$seconds" -gt 2 ]; then
   printf 'sleep\\t%s\\t%s\\037\\n' "$$" "$seconds" >> ${quoted(at('said', 'starts'))}
   if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-  exec ${onSystem('sleep')} "$(cat ${quoted(minute)})"
+  exec ${sysTool('sleep')} "$(cat ${quoted(minute)})"
 fi
 if dead; then kill -9 "$PPID" 2>/dev/null; exit 1; fi
-exec ${onSystem('sleep')} "$@"`);
+exec ${sysTool('sleep')} "$@"`);
   // Each call that does not give up at once can wait for another one: its process group and its words.
-  const flock = onSystem('flock') ?? write(at('said', 'flock.pl'), FLOCK, { mode: 0o755 });
+  const flock = onSystemIn('flock', systemPath) ?? write(at('said', 'flock.pl'), FLOCK, { mode: 0o755 });
   program(path.join(bin, 'flock'), `case " $* " in *' -n '* | *' --nonblock '*) ;; *) printf '%s\\t%s\\n' "$(ps -o pgid= -p $$ | tr -d ' ')" "$*" >> ${quoted(at('said', 'lock-waits'))} ;; esac
 exec ${quoted(flock)} "$@"`);
+  if (!onSystemIn('timeout', systemPath)) write(path.join(bin, 'timeout'), TIMEOUT(process.pid, stopped), { mode: 0o755 });
   write(path.join(bin, 'setsid'), SETSID(said, pids, stopped), { mode: 0o755 });
   // Once the test has set the clock, `date` tells its time, in whole seconds as the real one. What asks for the time of
   // a file or of a given moment goes to the real one.
@@ -759,7 +847,12 @@ while [ "$above" -gt 1 ]; do
   else
     words=$(ps -o args= -p "$above"); next=$(($(ps -o ppid= -p "$above")))
   fi
-  case \${words%% *} in timeout | */timeout) limit=$words; break ;; esac
+  first=\${words%% *}
+  rest=\${words#"\$first"}
+  rest=\${rest#"\${rest%%[! ]*}"}
+  second=\${rest%% *}
+  case \$first in timeout | */timeout) limit=\$words; break ;; esac
+  case \$second in */timeout) limit=\$rest; break ;; esac
   above=$next
 done
 echo "$limit" >> ${quoted(at('said', 'limits'))}
@@ -986,8 +1079,8 @@ esac`);
 }
 
 /** A Codespace whose image is built: the links are there, and no script of the template ran yet. */
-export async function makeCodespace(t) {
-  const place = await makeTemplatePlace(t);
+export async function makeCodespace(t, options = {}) {
+  const place = await makeTemplatePlace(t, options);
   await place.image();
   return place;
 }
