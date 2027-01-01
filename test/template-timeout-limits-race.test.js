@@ -206,6 +206,7 @@ BEGIN {
   require Time::HiRes;
 
   my $offset_file = $ENV{CLOCK_JUMP_OFFSET_FILE};
+  my $mono_offset_file = $ENV{CLOCK_JUMP_MONO_OFFSET_FILE};
   my $ticks_file = $ENV{CLOCK_JUMP_TICKS_FILE};
   my $freeze_file = $ENV{CLOCK_JUMP_FREEZE_FILE};
 
@@ -226,15 +227,18 @@ BEGIN {
     return defined $freeze_file && -e $freeze_file;
   };
 
-  my $read_offset = sub {
-    return 0 unless defined $offset_file && -e $offset_file;
+  my $read_pid_offset = sub {
+    my ($file) = @_;
+    return 0 unless defined $file && -e $file;
     local $!;
-    open my $fh, '<', $offset_file or return 0;
+    open my $fh, '<', $file or return 0;
     my $raw = <$fh>;
     close $fh;
     return 0 unless defined $raw && $raw =~ /^\\s*(\\d+)\\s+([+-]?\\d+(?:\\.\\d+)?)\\s*$/;
     return ($1 == $$) ? ($2 + 0) : 0;
   };
+  my $read_offset = sub { $read_pid_offset->($offset_file) };
+  my $read_mono_offset = sub { $read_pid_offset->($mono_offset_file) };
 
   my $record_tick = sub {
     my ($fn) = @_;
@@ -305,9 +309,9 @@ BEGIN {
     }
     if ($is_frozen->()) {
       $frozen_mono{$clk} = $val unless exists $frozen_mono{$clk};
-      return $frozen_mono{$clk};
+      return $frozen_mono{$clk} + $read_mono_offset->();
     }
-    return $val;
+    return $val + $read_mono_offset->();
   };
   *Time::HiRes::sleep = sub (;@) {
     $record_tick->('sleep');
@@ -338,6 +342,7 @@ BEGIN {
 function installClockJumpHook(place) {
   const libDir = place.at('said', 'perl-lib');
   const offsetFile = place.at('said', 'clock-jump-offset');
+  const monoOffsetFile = place.at('said', 'clock-jump-mono-offset');
   const ticksFile = place.at('said', 'clock-jump-ticks');
   const freezeFile = place.at('said', 'clock-jump-freeze');
   place.write(path.join(libDir, 'ClockJump.pm'), CLOCK_JUMP_PM);
@@ -353,6 +358,7 @@ function installClockJumpHook(place) {
       PERL5OPT: '-MClockJump',
       CLOCK_JUMP_TARGET: place.at('bin', 'timeout'),
       CLOCK_JUMP_OFFSET_FILE: offsetFile,
+      CLOCK_JUMP_MONO_OFFSET_FILE: monoOffsetFile,
       CLOCK_JUMP_TICKS_FILE: ticksFile,
       CLOCK_JUMP_FREEZE_FILE: freezeFile,
     },
@@ -360,7 +366,9 @@ function installClockJumpHook(place) {
     unfreezeClocks: () => fs.rmSync(freezeFile, { force: true }),
     clearTicks: () => fs.rmSync(ticksFile, { force: true }),
     clearOffset: () => fs.rmSync(offsetFile, { force: true }),
+    clearMonoOffset: () => fs.rmSync(monoOffsetFile, { force: true }),
     jumpPidBy: (pid, seconds) => place.write(offsetFile, `${pid} ${seconds}\n`),
+    advanceMonoPidBy: (pid, seconds) => place.write(monoOffsetFile, `${pid} ${seconds}\n`),
     ticksFor: (pid) => {
       const prefix = `${pid} `;
       return readTickLines().filter((line) => line.startsWith(prefix)).length;
@@ -515,6 +523,63 @@ fi`,
 
       assert.equal(result.code, 0, `expected gated command to exit 0 across +10s wall-clock jump, got ${result.code}: ${result.output}`);
       assert.equal(result.output.trim(), 'completed', `expected command output "completed", got ${JSON.stringify(result.output)}`);
+    });
+
+    // AC2 (monotonic deadline expiry): fallback bin/timeout computes its deadline and current
+    // time on the same monotonic clock — staying alive at +4s and terminating with exit 124
+    // once monotonic time advances past the 5s limit (without SIGALRM or real-time sleeps).
+    test('fallback timeout stays alive at +4s and terminates with exit 124 when monotonic time passes 5s', async (t) => {
+      const noTimeoutDir = await makeNoTimeoutDir(t);
+      const place = await makeCleanTemplatePlace(t, { systemPath: noTimeoutDir });
+      assertFallbackTimeout(place, noTimeoutDir);
+
+      const hook = installClockJumpHook(place);
+      hook.freezeClocks();
+      const reachedFile = place.at('said', 'mono-deadline-cmd-reached');
+      const cmdScript = place.at('said', 'mono-deadline-cmd.sh');
+      place.program(
+        cmdScript,
+        `echo "$$" > ${place.mark('mono-deadline-cmd-reached')}\n${place.waitsFor('release-mono-deadline-cmd')}\necho completed`,
+      );
+      atEnd(t, () => place.letGo('release-mono-deadline-cmd'));
+
+      const run = place.launch('timeout', ['-k', '1', '5', 'sh', cmdScript], { env: hook.env });
+      let settled = false;
+      run.ended.then(() => {
+        settled = true;
+      });
+
+      await waitFor(
+        () => settled || (fs.existsSync(reachedFile) && hook.ticksFor(run.pid) >= 2),
+        'gated command to start and fallback timeout to record its initial deadline and begin polling',
+      );
+      assert.equal(settled, false, 'fallback timeout must not exit before monotonic time advances');
+
+      const ticksBeforeBoundary = hook.ticksFor(run.pid);
+      hook.advanceMonoPidBy(run.pid, 4);
+      await waitFor(
+        () => settled || hook.ticksFor(run.pid) >= ticksBeforeBoundary + 5,
+        'fallback timeout to poll past +4s monotonic advance without expiring early',
+      );
+      assert.equal(settled, false, 'fallback timeout must remain running at +4s (below the 5s deadline)');
+
+      const ticksAtExpiry = hook.ticksFor(run.pid);
+      hook.advanceMonoPidBy(run.pid, 5.5);
+      await waitFor(
+        () => settled || hook.ticksFor(run.pid) >= ticksAtExpiry + 40,
+        'fallback timeout to terminate the gated command once monotonic time passes +5s',
+      );
+
+      const exitedOnExpiry = settled;
+      place.letGo('release-mono-deadline-cmd');
+      const result = await run.ended;
+
+      assert.equal(
+        exitedOnExpiry,
+        true,
+        `expected fallback timeout to terminate gated command once monotonic time reached +5.5s, but it kept polling and exited ${result.code}`,
+      );
+      assert.equal(result.code, 124, `expected monotonic deadline expiry exit code 124, got ${result.code}: ${result.output}`);
     });
 
     // AC2 (backward jump + SIGALRM): fallback bin/timeout still terminates a command on SIGALRM
