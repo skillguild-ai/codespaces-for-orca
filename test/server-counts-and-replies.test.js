@@ -48,11 +48,12 @@ async function hasCheck(place, text, repository = OTHER) {
 
 /**
  * Wraps `makeServerPlace` with synchronous `onStop` teardown (disarmed in `atEnd`) so an interrupt
- * (`SIGINT`/`SIGTERM`, even sent directly to the test process) releases all holds, kills any started server
- * and stand-in children belonging to this test's temp folder, and removes `place.world.root`.
+ * (`SIGINT`/`SIGTERM`, even sent directly to the test process) releases all gates/holds, kills only
+ * live started servers and any explicitly tracked unsettled hold, and removes `place.world.root`.
  */
 async function makeCleanServerPlace(t, options) {
   const place = await makeServerPlace(t, options);
+  const smallGitHub = path.join(place.world.root, 'small github');
   const startedServers = new Set();
   const baseServer = place.server;
   place.server = (who, serverOptions) => {
@@ -66,34 +67,84 @@ async function makeCleanServerPlace(t, options) {
     stopHooks.push(work);
   };
 
-  const killTestChildren = () => {
-    const smallGitHub = path.join(place.world.root, 'small github');
-    const pids = new Set();
+  const readCalls = () => {
     try {
-      for (const name of fs.readdirSync(smallGitHub)) {
-        if (!name.startsWith('pid-')) continue;
-        const pid = Number(fs.readFileSync(path.join(smallGitHub, name), 'utf8').trim());
-        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) pids.add(pid);
+      const raw = fs.readFileSync(path.join(smallGitHub, 'calls.jsonl'), 'utf8');
+      const parsed = [];
+      for (const line of raw.split('\n')) {
+        if (!line) continue;
+        try {
+          parsed.push(JSON.parse(line));
+        } catch {}
       }
-    } catch {}
-    try {
-      const lines = fs
-        .readFileSync(path.join(smallGitHub, 'calls.jsonl'), 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line));
-      const ended = new Set(lines.filter((line) => line.event === 'end').map((line) => line.pid));
-      for (const line of lines) {
-        if (Number.isInteger(line.pid) && line.pid > 1 && line.pid !== process.pid && !ended.has(line.pid)) {
-          pids.add(line.pid);
-        }
-      }
-    } catch {}
-    for (const pid of pids) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
+      return parsed;
+    } catch {
+      return [];
     }
+  };
+  const isValidChildPid = (pid) => Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+
+  // Explicitly tracked active holds only: armed right before starting a held call and cleared as soon as
+  // that call settles, so completed or historical PIDs are never targeted at teardown or on stop.
+  const activeHolds = new Set();
+
+  const trackGhHold = (point) => {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      place.world.release(point);
+    };
+    const hold = {
+      release,
+      activePids() {
+        let pid;
+        try {
+          pid = Number(fs.readFileSync(path.join(smallGitHub, `pid-${point}`), 'utf8').trim());
+        } catch {
+          return [];
+        }
+        if (!isValidChildPid(pid)) return [];
+        const ended = readCalls().some((line) => line.event === 'end' && line.pid === pid);
+        return ended ? [] : [pid];
+      },
+    };
+    activeHolds.add(hold);
+    atEnd(t, release);
+    const clear = () => {
+      activeHolds.delete(hold);
+    };
+    return { release, clear };
+  };
+
+  const trackLookHold = () => {
+    const startIndex = readCalls().length;
+    place.world.holdLook();
+    let testReleased = false;
+    const releaseOnStop = () => {
+      place.world.release('look');
+    };
+    const release = () => {
+      if (testReleased) return;
+      testReleased = true;
+      place.world.release('look');
+    };
+    const hold = {
+      release: releaseOnStop,
+      activePids() {
+        if (testReleased) return [];
+        if (!fs.existsSync(path.join(smallGitHub, 'reached-look'))) return [];
+        const lines = readCalls().slice(startIndex);
+        const look = lines.findLast((line) => line.event === 'look' && isValidChildPid(line.pid));
+        return look ? [look.pid] : [];
+      },
+    };
+    activeHolds.add(hold);
+    atEnd(t, release);
+    const clear = () => {
+      activeHolds.delete(hold);
+    };
+    return { release, clear };
   };
 
   const disarmStop = onStop(() => {
@@ -105,12 +156,28 @@ async function makeCleanServerPlace(t, options) {
         hook();
       } catch {}
     }
+    for (const hold of [...activeHolds]) {
+      try {
+        hold.release();
+      } catch {}
+    }
     for (const srv of startedServers) {
+      if (srv.exited()) continue;
       try {
         srv.kill().catch(() => {});
       } catch {}
     }
-    killTestChildren();
+    const pids = new Set();
+    for (const hold of [...activeHolds]) {
+      try {
+        for (const pid of hold.activePids()) pids.add(pid);
+      } catch {}
+    }
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
     try {
       fs.rmSync(place.world.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 10 });
     } catch {}
@@ -122,13 +189,14 @@ async function makeCleanServerPlace(t, options) {
     disarmStop();
   });
 
-  return Object.assign(place, { onTestStop });
+  return Object.assign(place, { onTestStop, trackGhHold, trackLookHold });
 }
 
 /**
  * Gates `ssh -G` invocations in `place`'s `bin/ssh` behind a FIFO inside the test's own temp folder.
- * Synchronously unblocks any waiting reader on `release()`, `onStop`, and `atEnd`. On interrupt, the wrapper
- * exits immediately after unblocking rather than executing `/usr/bin/ssh`.
+ * Excludes new readers by unlinking the FIFO while the keeper writer fd is still open, then wakes
+ * already-open readers before closing the keeper fd. On interrupt, the wrapper exits cleanly without
+ * calling `/usr/bin/ssh`.
  */
 function gateSshResolve(t, place) {
   const gateFifo = path.join(place.world.root, 'ssh-g-gate.fifo');
@@ -146,15 +214,14 @@ function gateSshResolve(t, place) {
     try {
       fs.writeFileSync(gateReleased, '');
     } catch {}
+    // Unlink before closing keeperFd so no concurrent shell can open the FIFO with zero writers.
+    try {
+      fs.rmSync(gateFifo, { force: true });
+    } catch {}
     if (keeperFd !== null) {
       try {
         fs.writeSync(keeperFd, '\n'.repeat(16));
       } catch {}
-    }
-  };
-  const close = () => {
-    release();
-    if (keeperFd !== null) {
       try {
         fs.closeSync(keeperFd);
       } catch {}
@@ -165,10 +232,10 @@ function gateSshResolve(t, place) {
     try {
       fs.writeFileSync(gateStopped, '');
     } catch {}
-    close();
+    release();
   };
   place.onTestStop(stop);
-  atEnd(t, close);
+  atEnd(t, release);
 
   const binSsh = path.join(place.world.root, 'bin', 'ssh');
   const realSsh = path.join(place.world.root, 'ssh');
@@ -177,9 +244,9 @@ function gateSshResolve(t, place) {
     'for word; do',
     '  if [ "$word" = -G ]; then',
     `    if [ ! -e ${shQuote(gateReleased)} ] && [ -d ${shQuote(place.world.root)} ]; then`,
-    `      : > ${shQuote(gateReached)} 2>/dev/null || true`,
+    `      { true > ${shQuote(gateReached)}; } 2>/dev/null || true`,
     `      if [ ! -e ${shQuote(gateReleased)} ] && [ -d ${shQuote(place.world.root)} ]; then`,
-    `        read _ < ${shQuote(gateFifo)} 2>/dev/null || true`,
+    `        { read _ < ${shQuote(gateFifo)}; } 2>/dev/null || true`,
     '      fi',
     '    fi',
     `    if [ -e ${shQuote(gateStopped)} ] || [ ! -d ${shQuote(place.world.root)} ]; then exit 0; fi`,
@@ -215,20 +282,24 @@ describe('Issue 49: server fixture clock isolation for connection counts and rep
     place.world.change((state) => {
       state.holdCall = { number: 1, when: 'before' };
     });
-    const releaseCall = () => place.world.release('call');
-    place.onTestStop(releaseCall);
-    atEnd(t, releaseCall);
+    const hold = place.trackGhHold('call');
 
     const secondCall = place.ranger('codespace_access', { codespace: place.ours.name, repository: OTHER, push: false });
+    let secondAnswer;
     try {
-      await place.world.reached('call', secondCall);
-      const shifted = simulateWallClockPassage(place, 45 * SECOND);
-      if (shifted) await secondCall;
+      try {
+        await place.world.reached('call', secondCall);
+        const shifted = simulateWallClockPassage(place, 45 * SECOND);
+        if (shifted) await secondCall;
+      } finally {
+        hold.release();
+      }
+      secondAnswer = await secondCall;
     } finally {
-      releaseCall();
+      hold.clear();
     }
 
-    const secondText = tells(await secondCall);
+    const secondText = tells(secondAnswer);
     assert.doesNotMatch(secondText, /\bunder way\b/i, `expected completed check, not in-progress reply:\n${secondText}`);
     assert.doesNotMatch(secondText, NOT_CHECKED, `expected completed check, not skipped check:\n${secondText}`);
     assert.equal(place.world.looks().length, 3, `expected 3 recorded connections; response was:\n${secondText}`);
@@ -287,20 +358,24 @@ describe('Issue 49: server fixture clock isolation for connection counts and rep
     place.world.change((state) => {
       state.holdCall = { number: 1, when: 'before' };
     });
-    const releaseCall = () => place.world.release('call');
-    place.onTestStop(releaseCall);
-    atEnd(t, releaseCall);
+    const hold = place.trackGhHold('call');
 
     const accessCall = place.ranger('codespace_access', { codespace: place.ours.name, repository: UNSEEN });
+    let accessAnswer;
     try {
-      await place.world.reached('call', accessCall);
-      const shifted = simulateWallClockPassage(place, 45 * SECOND);
-      if (shifted) await accessCall;
+      try {
+        await place.world.reached('call', accessCall);
+        const shifted = simulateWallClockPassage(place, 45 * SECOND);
+        if (shifted) await accessCall;
+      } finally {
+        hold.release();
+      }
+      accessAnswer = await accessCall;
     } finally {
-      releaseCall();
+      hold.clear();
     }
 
-    const text = tells(await accessCall, UNSEEN);
+    const text = tells(accessAnswer, UNSEEN);
     assert.doesNotMatch(text, /\bunder way\b/i, `expected completed check for ${UNSEEN}, not in-progress reply:\n${text}`);
     assert.equal(place.world.looks().length, 1, `expected 1 recorded connection; response was:\n${text}`);
     await hasCheck(place, text, UNSEEN);
@@ -316,19 +391,23 @@ describe('Issue 49: server fixture clock isolation for connection counts and rep
     place.world.change((state) => {
       state.holdAt = 'DELETE';
     });
-    const releaseDelete = () => place.world.release('DELETE');
-    place.onTestStop(releaseDelete);
-    atEnd(t, releaseDelete);
+    const hold = place.trackGhHold('DELETE');
 
     const yesCall = place.ranger('codespace_yes', { plan, words: WORDS });
+    let yesAnswer;
     try {
-      await place.world.reached('DELETE', yesCall);
-      simulateWallClockPassage(place, 35 * SECOND);
+      try {
+        await place.world.reached('DELETE', yesCall);
+        simulateWallClockPassage(place, 35 * SECOND);
+      } finally {
+        hold.release();
+      }
+      yesAnswer = await yesCall;
     } finally {
-      releaseDelete();
+      hold.clear();
     }
 
-    const { text } = await yesCall;
+    const { text } = yesAnswer;
     assert.doesNotMatch(text ?? '', /\bunder way\b/i, `expected SSH config diff, not in-progress reply:\n${text}`);
     assert.match(text ?? '', /\+ +Compression yes/, `expected SSH config difference in:\n${text}`);
     assert.equal(place.onGitHub(), null);
@@ -343,32 +422,30 @@ describe('Issue 49: server fixture clock isolation for connection counts and rep
   test('control: default makeServerPlace still enforces the 45-second Under way reply when simulated time advances explicitly', async (t) => {
     const place = await makeCleanServerPlace(t);
     place.world.lookSays(WORKS);
-    place.world.holdLook();
-
-    let released = false;
-    const releaseLook = () => {
-      if (released) return;
-      released = true;
-      place.world.release('look');
-    };
-    place.onTestStop(releaseLook);
-    atEnd(t, releaseLook);
+    const hold = place.trackLookHold();
 
     const call = ['ranger', 'codespace_access', { codespace: place.ours.name, repository: OTHER }, { fly: false }];
     const first = place.call(...call);
+    let secondAnswer;
     try {
-      await place.world.reached('look', first);
-      place.world.pass(45 * SECOND);
-      tells(await first, /\bunder way\b/i, 'codespace_access');
+      try {
+        await place.world.reached('look', first);
+        place.world.pass(45 * SECOND);
+        tells(await first, /\bunder way\b/i, 'codespace_access');
 
-      const second = place.call(...call);
-      releaseLook();
-      const text = tells(await place.fly(() => second));
-      assert.equal(place.world.looks().length, 1, `expected 1 recorded connection; response was:\n${text}`);
-      await hasCheck(place, text);
+        const second = place.call(...call);
+        hold.release();
+        secondAnswer = await place.fly(() => second);
+      } finally {
+        hold.release();
+      }
     } finally {
-      releaseLook();
+      hold.clear();
     }
+
+    const text = tells(secondAnswer);
+    assert.equal(place.world.looks().length, 1, `expected 1 recorded connection; response was:\n${text}`);
+    await hasCheck(place, text);
   });
 
   test('control: explicit clockRuns: true still creates a running clock whose marker advances world.now()', async (t) => {
