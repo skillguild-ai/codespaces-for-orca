@@ -258,8 +258,8 @@ while (1) {
   if ($r == $child) { $status = $?; last }
   if ($r == -1) { $status = 0; last }
   if (!kill(0, ${ownerPid}) || -e ${quoted(stopped)}) {
-    kill('KILL', $child); waitpid($child, 0);
-    kill('KILL', -$$) unless $foreground;
+    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
+    kill('KILL', -$$);
     exit 137;
   }
   if (defined $forwarded) {
@@ -274,13 +274,12 @@ while (1) {
     else { local $SIG{$signal} = 'IGNORE'; kill($signal, -$$) }
   } elsif ($termed && defined $grace && !$killed && ($alarms >= 2 || $now >= $termed_at + $grace)) {
     $killed = 1;
-    kill('KILL', $child); waitpid($child, 0);
-    kill('KILL', -$$) unless $foreground;
+    if ($foreground) { kill('KILL', $child); waitpid($child, 0); exit 137 }
+    kill('KILL', -$$);
     exit 137;
   }
   select(undef, undef, undef, 0.01);
 }
-if ($timed_out && !$foreground) { local $SIG{$signal} = 'IGNORE'; kill($signal, -$$) }
 exit 137 if $killed;
 exit 124 if $timed_out && !$preserve;
 exit(128 + ($status & 127)) if $status & 127;
