@@ -1,5 +1,14 @@
 # Change log
 
+## 0.2.1 (2026-12-31)
+
+- Show each Codespace's panel display title in host-switch refusal messages, falling back to the machine name or record ID when missing, and cover the host-switch click guard in tests (`#70`).
+- Preserve exit codes, signals, and spawn error codes in `gh` failure messages when `stderr` is empty (`#84`).
+- Reduce redundant `cksum` and sequential `ssh` work while holding `connection.lock`, keeping rollback and validation checks intact (`#83`).
+- Update dev-only dependency `tar` from `8.1.12` to `8.2.3` (`#76`), and replace test shell gates with a shell-free exec gate (`#81`).
+- Clarify README wording for the panel name, repeating uninstall step 1 on each GitHub host you used, and the `gh` 2.81+ requirement for listing hosts (`#71`).
+- Harden macOS and Linux test reliability with deterministic clock, socket, and timeout handling, cleaner teardown, and updated contributor guidelines (`#72`, `#74`, `#75`, `#79`, `#80`, `#85`, `#86`, `#87`, `#88`, `#89`).
+
 ## 0.2.0 (2026-12-31)
 
 - Support for GitHub Enterprise Cloud with data residency (`<name>.ghe.com`), one signed-in GitHub host at a time. Choose the active host in the panel under **Settings → GitHub host** (requires `gh` 2.81 or newer to list signed-in hosts). No real `<name>.ghe.com` host has been tried live yet; live validation awaits enterprise users.

@@ -1,6 +1,6 @@
 {
   "name": "codespaces-for-orca",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "An Orca plugin that lets you run your Orca work in GitHub Codespaces.",
   "license": "MIT",
