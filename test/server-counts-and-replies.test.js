@@ -46,10 +46,25 @@ async function hasCheck(place, text, repository = OTHER) {
   assert.ok(plain(text).includes(plain(check.text)), `expected check text "${check.text}" in:\n${text}`);
 }
 
+const STOP_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Cleanup-only synchronous wait used exclusively inside `onStop` teardown so held stand-ins observe
+ * `over` / `release-<point>` and finish exiting before `place.world.root` is removed. Never used to
+ * decide any test pass or fail.
+ */
+function waitBrieflyForCleanExit(isSettled, maxMs = 500, stepMs = 5) {
+  const maxTicks = Math.ceil(maxMs / stepMs);
+  for (let tick = 0; tick < maxTicks && !isSettled(); tick += 1) {
+    Atomics.wait(STOP_WAIT_ARRAY, 0, 0, stepMs);
+  }
+}
+
 /**
  * Wraps `makeServerPlace` with synchronous `onStop` teardown (disarmed in `atEnd`) so an interrupt
- * (`SIGINT`/`SIGTERM`, even sent directly to the test process) releases all gates/holds, kills only
- * live started servers and any explicitly tracked unsettled hold, and removes `place.world.root`.
+ * (`SIGINT`/`SIGTERM`, even sent directly to the test process) marks `over`, releases all gates/holds,
+ * stops only live started server handles, waits briefly for active held stand-ins to finish exiting
+ * cleanly while `place.world.root` is still on disk, and then removes `place.world.root`.
  */
 async function makeCleanServerPlace(t, options) {
   const place = await makeServerPlace(t, options);
@@ -85,10 +100,15 @@ async function makeCleanServerPlace(t, options) {
   const isValidChildPid = (pid) => Number.isInteger(pid) && pid > 1 && pid !== process.pid;
 
   // Explicitly tracked active holds only: armed right before starting a held call and cleared as soon as
-  // that call settles, so completed or historical PIDs are never targeted at teardown or on stop.
+  // that call settles. On interrupt, each active hold is released via its marker and awaited until its
+  // stand-in writes its exit marker (`calls.jsonl` `end` event for `gh`, or `look-done-*` for `ssh`)
+  // before `place.world.root` is removed.
   const activeHolds = new Set();
+  let lookHoldSeq = 0;
 
   const trackGhHold = (point) => {
+    const reachedFile = path.join(smallGitHub, `reached-${point}`);
+    const pidFile = path.join(smallGitHub, `pid-${point}`);
     let released = false;
     const release = () => {
       if (released) return;
@@ -97,16 +117,16 @@ async function makeCleanServerPlace(t, options) {
     };
     const hold = {
       release,
-      activePids() {
+      isSettled() {
+        if (!fs.existsSync(reachedFile) && !fs.existsSync(pidFile)) return true;
         let pid;
         try {
-          pid = Number(fs.readFileSync(path.join(smallGitHub, `pid-${point}`), 'utf8').trim());
+          pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
         } catch {
-          return [];
+          return true;
         }
-        if (!isValidChildPid(pid)) return [];
-        const ended = readCalls().some((line) => line.event === 'end' && line.pid === pid);
-        return ended ? [] : [pid];
+        if (!isValidChildPid(pid)) return true;
+        return readCalls().some((line) => line.event === 'end' && line.pid === pid);
       },
     };
     activeHolds.add(hold);
@@ -118,25 +138,42 @@ async function makeCleanServerPlace(t, options) {
   };
 
   const trackLookHold = () => {
-    const startIndex = readCalls().length;
+    lookHoldSeq += 1;
+    const lookDone = path.join(place.world.root, `look-done-${lookHoldSeq}`);
+    const reachedFile = path.join(smallGitHub, 'reached-look');
+    const heldFile = path.join(smallGitHub, 'held-look');
+    const binSsh = path.join(place.world.root, 'bin', 'ssh');
+    const realSsh = path.join(place.world.root, 'ssh');
+    const script = [
+      '#!/bin/sh',
+      'for word; do',
+      '  if [ "$word" = -G ]; then',
+      '    exec /usr/bin/ssh "$@"',
+      '  fi',
+      'done',
+      `${shQuote(realSsh)} "$@"`,
+      'rc=$?',
+      `{ true > ${shQuote(lookDone)}; } 2>/dev/null || true`,
+      'exit "$rc"',
+      '',
+    ].join('\n');
+    const nextBinSsh = `${binSsh}.tracked`;
+    fs.writeFileSync(nextBinSsh, script, { mode: 0o755 });
+    fs.renameSync(nextBinSsh, binSsh);
+
     place.world.holdLook();
-    let testReleased = false;
-    const releaseOnStop = () => {
-      place.world.release('look');
-    };
+    let released = false;
     const release = () => {
-      if (testReleased) return;
-      testReleased = true;
+      if (released) return;
+      released = true;
       place.world.release('look');
     };
     const hold = {
-      release: releaseOnStop,
-      activePids() {
-        if (testReleased) return [];
-        if (!fs.existsSync(path.join(smallGitHub, 'reached-look'))) return [];
-        const lines = readCalls().slice(startIndex);
-        const look = lines.findLast((line) => line.event === 'look' && isValidChildPid(line.pid));
-        return look ? [look.pid] : [];
+      release,
+      isSettled() {
+        if (fs.existsSync(lookDone)) return true;
+        if (!fs.existsSync(reachedFile) && !fs.existsSync(heldFile)) return true;
+        return false;
       },
     };
     activeHolds.add(hold);
@@ -167,17 +204,15 @@ async function makeCleanServerPlace(t, options) {
         srv.kill().catch(() => {});
       } catch {}
     }
-    const pids = new Set();
-    for (const hold of [...activeHolds]) {
-      try {
-        for (const pid of hold.activePids()) pids.add(pid);
-      } catch {}
-    }
-    for (const pid of pids) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
-    }
+    waitBrieflyForCleanExit(() =>
+      [...activeHolds].every((hold) => {
+        try {
+          return hold.isSettled();
+        } catch {
+          return true;
+        }
+      }),
+    );
     try {
       fs.rmSync(place.world.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 10 });
     } catch {}
