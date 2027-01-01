@@ -6,7 +6,7 @@
 - Preserve exit codes, signals, and spawn error codes in `gh` failure messages when `stderr` is empty (`#84`).
 - Reduce redundant `cksum` and sequential `ssh` work while holding `connection.lock`, keeping rollback and validation checks intact (`#83`).
 - Update dev-only dependency `tar` from `8.1.12` to `8.2.3` (`#76`), and replace test shell gates with a shell-free exec gate (`#81`).
-- Clarify README wording for the panel name, repeating uninstall steps on each signed-in host, and the `gh` 2.81+ requirement for listing hosts (`#71`).
+- Clarify README wording for the panel name, repeating uninstall step 1 on each GitHub host you used, and the `gh` 2.81+ requirement for listing hosts (`#71`).
 - Harden macOS and Linux test reliability with deterministic clock, socket, and timeout handling, cleaner teardown, and updated contributor guidelines (`#72`, `#74`, `#75`, `#79`, `#80`, `#85`, `#86`, `#87`, `#88`, `#89`).
 
 ## 0.2.0 (2026-12-31)
