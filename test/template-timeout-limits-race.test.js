@@ -3,7 +3,7 @@
 // `timeout` is absent.
 // Seams: `makeDesktopPlace(t, { systemPath })`, `makeTemplatePlace(t, { systemPath })`,
 // fallback `bin/timeout`, stand-in `bin/xprintidle`, and `template/desktop.sh`.
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,6 +20,27 @@ import { endsWithItsOwner } from './fixtures/stop/owner.js';
 const test = it;
 const TEARDOWN_SUBRUN = process.env.ISSUE82_TEARDOWN_SUBRUN === '1';
 const BASE_MS = Date.parse('2026-12-22T17:00:00.000Z');
+
+// Allocate one private parent directory owned exclusively by this test file before any
+// async helper runs, and route `os.tmpdir()` (via `process.env.TMPDIR`) into it. Cleanup
+// touches ONLY `PRIVATE_TMP`, never scanning or deleting sibling entries in the outer TMPDIR.
+const INITIAL_TMPDIR = process.env.TMPDIR;
+const OUTER_TMP = fs.realpathSync(os.tmpdir());
+const PRIVATE_TMP = fs.realpathSync(fs.mkdtempSync(path.join(OUTER_TMP, 'orca-issue82-')));
+process.env.TMPDIR = PRIVATE_TMP;
+
+const removePrivateTmp = () => fs.rmSync(PRIVATE_TMP, { recursive: true, force: true, maxRetries: 20 });
+let disarmPrivateTmpOnStop = onStop(removePrivateTmp);
+
+/** Moves `PRIVATE_TMP` removal to the tail of `onStop` (FIFO) so it always runs after process teardown. */
+function deferPrivateTmpRemovalOnStop() {
+  disarmPrivateTmpOnStop();
+  disarmPrivateTmpOnStop = onStop(removePrivateTmp);
+}
+
+process.on('exit', () => {
+  if (fs.existsSync(PRIVATE_TMP)) removePrivateTmp();
+});
 
 /** Finds the first entry named `name` along a PATH string, or null. */
 function findOnPath(pathEnv, name) {
@@ -50,106 +71,30 @@ function currentPgid() {
   return Number(execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).trim());
 }
 
-/** Registers synchronous directory removal on SIGTERM/SIGINT; caller disarms after removal completes. */
-function armDirRemovalOnStop(dir) {
-  return onStop(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 }));
+/** Creates a desktop place inside `PRIVATE_TMP` and keeps `PRIVATE_TMP` removal after its process teardown on stop. */
+async function makeCleanDesktopPlace(t, options) {
+  const place = await makeDesktopPlace(t, options);
+  deferPrivateTmpRemovalOnStop();
+  return place;
 }
 
-const claimedWorkspaceRoots = new Set();
-let baselineWorkspaceRoots = null;
-let activeWorkspaceWatchers = 0;
-let disarmUnclaimedCleanup = null;
-
-/** Lists current `codespaces-for-orca-*` workspace roots in real `os.tmpdir()`, excluding `run.js` notes dirs. */
-function listWorkspaceRoots() {
-  const tmpDir = fs.realpathSync(os.tmpdir());
-  let entries;
-  try {
-    entries = fs.readdirSync(tmpDir);
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((name) => name.startsWith('codespaces-for-orca-') && !name.startsWith('codespaces-for-orca-notes-'))
-    .map((name) => path.join(tmpDir, name));
+/** Creates a template place inside `PRIVATE_TMP` and keeps `PRIVATE_TMP` removal after its process teardown on stop. */
+async function makeCleanTemplatePlace(t, options) {
+  const place = await makeTemplatePlace(t, options);
+  deferPrivateTmpRemovalOnStop();
+  return place;
 }
 
 /**
- * Watches for unclaimed `codespaces-for-orca-*` workspace directories created while an async
- * helper (such as `makeDesktopPlace`, `makeTemplatePlace`, or `startRun`) is in flight so
- * `SIGTERM`/`SIGINT` mid-initialization leaves zero orphaned directories, while already-claimed
- * roots are left to their own post-process-teardown `onStop` handlers.
- */
-function watchUnclaimedWorkspaceRoots() {
-  if (activeWorkspaceWatchers === 0) {
-    baselineWorkspaceRoots = new Set(listWorkspaceRoots());
-    disarmUnclaimedCleanup = onStop(() => {
-      for (const dir of listWorkspaceRoots()) {
-        if (baselineWorkspaceRoots.has(dir) || claimedWorkspaceRoots.has(dir)) continue;
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20 });
-      }
-    });
-  }
-  activeWorkspaceWatchers += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeWorkspaceWatchers -= 1;
-    if (activeWorkspaceWatchers === 0) {
-      disarmUnclaimedCleanup?.();
-      disarmUnclaimedCleanup = null;
-      baselineWorkspaceRoots = null;
-    }
-  };
-}
-
-/**
- * Runs a place factory (`makeDesktopPlace` or `makeTemplatePlace`) and keeps its workspace root
- * armed for synchronous `onStop` removal until AFTER `temporaryFolder(t)` has removed it in `atEnd`.
- */
-async function makeCleanPlace(t, factory, options) {
-  let root = null;
-  let disarm = null;
-  // Registered before `factory` so LIFO `atEnd` disarms only after `place.stop()` and `temporaryFolder(t)` finish.
-  atEnd(t, () => {
-    disarm?.();
-    if (root !== null) claimedWorkspaceRoots.delete(root);
-  });
-  const releaseWatch = watchUnclaimedWorkspaceRoots();
-  try {
-    const place = await factory(t, options);
-    root = place.root;
-    claimedWorkspaceRoots.add(root);
-    disarm = armDirRemovalOnStop(root);
-    return place;
-  } finally {
-    releaseWatch();
-  }
-}
-
-/** Creates a desktop place whose workspace root is also removed synchronously on SIGTERM/SIGINT. */
-function makeCleanDesktopPlace(t, options) {
-  return makeCleanPlace(t, makeDesktopPlace, options);
-}
-
-/** Creates a template place whose workspace root is also removed synchronously on SIGTERM/SIGINT. */
-function makeCleanTemplatePlace(t, options) {
-  return makeCleanPlace(t, makeTemplatePlace, options);
-}
-
-/**
- * Creates a temporary system directory symlinking tools from `dirs` EXCEPT `timeout`,
- * registering synchronous cleanup on `SIGTERM`/`SIGINT` interruption (`onStop`) and
- * non-blocking cleanup on normal test end (`atEnd`). Symlinks are created asynchronously
- * so the event loop stays responsive to `SIGTERM`/`SIGINT`.
+ * Creates a temporary system directory inside `PRIVATE_TMP` symlinking tools from `dirs`
+ * EXCEPT `timeout`. Symlinks are created asynchronously so the event loop stays responsive
+ * to `SIGTERM`/`SIGINT`, and normal test end removes the directory asynchronously (`atEnd`).
+ * On `SIGTERM`/`SIGINT`, `PRIVATE_TMP` removal cleans it synchronously after process teardown.
  */
 async function makeNoTimeoutDir(t, dirs = ['/usr/bin', '/bin', '/usr/sbin', '/sbin']) {
   const dir = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'orca-no-timeout-')));
-  const disarm = armDirRemovalOnStop(dir);
   atEnd(t, async () => {
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 20 });
-    disarm();
   });
 
   const toLink = [];
@@ -229,25 +174,27 @@ BEGIN {
 
   my $read_pid_offset = sub {
     my ($file) = @_;
-    return 0 unless defined $file && -e $file;
+    return (0, 0) unless defined $file && -e $file;
     local $!;
-    open my $fh, '<', $file or return 0;
+    open my $fh, '<', $file or return (0, 0);
     my $raw = <$fh>;
     close $fh;
-    return 0 unless defined $raw && $raw =~ /^\\s*(\\d+)\\s+([+-]?\\d+(?:\\.\\d+)?)\\s*$/;
-    return ($1 == $$) ? ($2 + 0) : 0;
+    return (0, 0) unless defined $raw && $raw =~ /^\\s*(\\d+)\\s+(\\d+)\\s+([+-]?\\d+(?:\\.\\d+)?)\\s*$/;
+    return ($1 == $$) ? ($2 + 0, $3 + 0) : (0, 0);
   };
-  my $read_offset = sub { $read_pid_offset->($offset_file) };
-  my $read_mono_offset = sub { $read_pid_offset->($mono_offset_file) };
 
-  my $record_tick = sub {
+  my $observe = sub {
     my ($fn) = @_;
-    return unless defined $ticks_file;
-    local $!;
-    if (sysopen(my $fh, $ticks_file, Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT(), 0600)) {
-      syswrite($fh, "$$ $fn\\n");
-      close $fh;
+    my ($wall_gen, $wall_off) = $read_pid_offset->($offset_file);
+    my ($mono_gen, $mono_off) = $read_pid_offset->($mono_offset_file);
+    if (defined $ticks_file) {
+      local $!;
+      if (sysopen(my $fh, $ticks_file, Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT(), 0600)) {
+        syswrite($fh, "$$ $fn $wall_gen $mono_gen\\n");
+        close $fh;
+      }
     }
+    return ($wall_off, $mono_off);
   };
 
   my $orig_time = \\&Time::HiRes::time;
@@ -275,54 +222,53 @@ BEGIN {
   no warnings 'redefine', 'prototype';
   *Time::HiRes::time = sub () {
     my $val = $orig_time->();
-    $record_tick->('time');
+    my ($wall_off) = $observe->('time');
     if ($is_frozen->()) {
       $frozen_wall = $val unless defined $frozen_wall;
-      return $frozen_wall + $read_offset->();
+      return $frozen_wall + $wall_off;
     }
-    return $val + $read_offset->();
+    return $val + $wall_off;
   };
   *Time::HiRes::gettimeofday = sub () {
-    my $off = $read_offset->();
-    $record_tick->('gettimeofday');
+    my ($wall_off) = $observe->('gettimeofday');
     if ($is_frozen->()) {
       $frozen_wall = $orig_time->() unless defined $frozen_wall;
-      my $t = $frozen_wall + $off;
+      my $t = $frozen_wall + $wall_off;
       return wantarray ? $split_time->($t) : $t;
     }
     if (wantarray) {
       my ($s, $us) = $orig_gettimeofday->();
-      return $split_time->($s + $us / 1_000_000 + $off);
+      return $split_time->($s + $us / 1_000_000 + $wall_off);
     }
-    return scalar($orig_gettimeofday->()) + $off;
+    return scalar($orig_gettimeofday->()) + $wall_off;
   };
   *Time::HiRes::clock_gettime = sub (;$) {
     my $clk = @_ ? $_[0] : Time::HiRes::CLOCK_REALTIME();
     my $val = @_ ? $orig_clock_gettime->($clk) : $orig_clock_gettime->();
-    $record_tick->("clock_gettime:$clk");
+    my ($wall_off, $mono_off) = $observe->("clock_gettime:$clk");
     if ($realtime{$clk}) {
       if ($is_frozen->()) {
         $frozen_wall = $val unless defined $frozen_wall;
-        return $frozen_wall + $read_offset->();
+        return $frozen_wall + $wall_off;
       }
-      return $val + $read_offset->();
+      return $val + $wall_off;
     }
     if ($is_frozen->()) {
       $frozen_mono{$clk} = $val unless exists $frozen_mono{$clk};
-      return $frozen_mono{$clk} + $read_mono_offset->();
+      return $frozen_mono{$clk} + $mono_off;
     }
-    return $val + $read_mono_offset->();
+    return $val + $mono_off;
   };
   *Time::HiRes::sleep = sub (;@) {
-    $record_tick->('sleep');
+    $observe->('sleep');
     return $orig_sleep->(@_);
   };
   *Time::HiRes::usleep = sub ($) {
-    $record_tick->('usleep');
+    $observe->('usleep');
     return $orig_usleep->(@_);
   };
   *Time::HiRes::nanosleep = sub ($) {
-    $record_tick->('nanosleep');
+    $observe->('nanosleep');
     return $orig_nanosleep->(@_);
   };
 }
@@ -335,9 +281,9 @@ BEGIN {
  * fallback `bin/timeout`. While frozen (`freezeClocks()`), monotonic (`clock_gettime`
  * non-realtime) and wall-clock baselines are held steady so real elapsed time or OS
  * scheduling delays cannot trip the 5-second deadline while a gate is held. PID-scoped
- * offsets (`jumpPidBy`) apply only to wall-clock functions (`Time::HiRes::time`,
- * `gettimeofday`, and `CLOCK_REALTIME`), leaving monotonic clocks untouched, while poll
- * ticks are recorded across all `Time::HiRes` clock/sleep functions.
+ * wall offsets (`jumpPidBy`) and monotonic offsets (`advanceMonoPidBy`) are written
+ * atomically with monotonically increasing generation tags, and every recorded tick logs
+ * the observed `(wallGen, monoGen)` pair so callers synchronize strictly on post-write polls.
  */
 function installClockJumpHook(place) {
   const libDir = place.at('said', 'perl-lib');
@@ -346,6 +292,9 @@ function installClockJumpHook(place) {
   const ticksFile = place.at('said', 'clock-jump-ticks');
   const freezeFile = place.at('said', 'clock-jump-freeze');
   place.write(path.join(libDir, 'ClockJump.pm'), CLOCK_JUMP_PM);
+
+  let nextWallGen = 0;
+  let nextMonoGen = 0;
 
   const readTickLines = () => {
     if (!fs.existsSync(ticksFile)) return [];
@@ -367,11 +316,26 @@ function installClockJumpHook(place) {
     clearTicks: () => fs.rmSync(ticksFile, { force: true }),
     clearOffset: () => fs.rmSync(offsetFile, { force: true }),
     clearMonoOffset: () => fs.rmSync(monoOffsetFile, { force: true }),
-    jumpPidBy: (pid, seconds) => place.write(offsetFile, `${pid} ${seconds}\n`),
-    advanceMonoPidBy: (pid, seconds) => place.write(monoOffsetFile, `${pid} ${seconds}\n`),
-    ticksFor: (pid) => {
-      const prefix = `${pid} `;
-      return readTickLines().filter((line) => line.startsWith(prefix)).length;
+    jumpPidBy: (pid, seconds) => {
+      nextWallGen += 1;
+      place.write(offsetFile, `${pid} ${nextWallGen} ${seconds}\n`);
+      return nextWallGen;
+    },
+    advanceMonoPidBy: (pid, seconds) => {
+      nextMonoGen += 1;
+      place.write(monoOffsetFile, `${pid} ${nextMonoGen} ${seconds}\n`);
+      return nextMonoGen;
+    },
+    ticksFor: (pid, { wallGen, monoGen } = {}) => {
+      let count = 0;
+      for (const line of readTickLines()) {
+        const parts = line.split(' ');
+        if (Number(parts[0]) !== pid) continue;
+        if (wallGen !== undefined && Number(parts[2]) !== wallGen) continue;
+        if (monoGen !== undefined && Number(parts[3]) !== monoGen) continue;
+        count += 1;
+      }
+      return count;
     },
     latestPid: () => {
       const lines = readTickLines();
@@ -413,6 +377,13 @@ if (TEARDOWN_SUBRUN) {
   });
 } else {
   describe('issue #82: fallback timeout monotonic clock and xprintidle non-negative clamping', { concurrency: 3 }, () => {
+    after(async () => {
+      await fs.promises.rm(PRIVATE_TMP, { recursive: true, force: true, maxRetries: 20 });
+      disarmPrivateTmpOnStop();
+      if (INITIAL_TMPDIR === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = INITIAL_TMPDIR;
+    });
+
     // AC1: End-to-end desktop.sh + fallback bin/timeout under a +10s forward CLOCK_REALTIME jump
     // during the first timed-out xprintidle check still records all 3 xprintidle timeout limits.
     test('desktop.sh under fallback timeout records all 3 xprintidle limits when Time::HiRes::time() jumps +10s during the first check', async (t) => {
@@ -457,11 +428,10 @@ fi`,
         return true;
       }, 'first timed-out xprintidle check to enter gate after fallback timeout recorded its initial deadline');
 
-      const ticksAtJump = hook.ticksFor(timeoutPid);
-      hook.jumpPidBy(timeoutPid, 10);
+      const wallGen = hook.jumpPidBy(timeoutPid, 10);
 
       await waitFor(
-        () => !isAlive(timeoutPid) || hook.ticksFor(timeoutPid) >= ticksAtJump + 5,
+        () => !isAlive(timeoutPid) || hook.ticksFor(timeoutPid, { wallGen }) >= 5,
         `fallback timeout (${timeoutPid}) to either exit prematurely on the +10s jump or keep polling past it`,
       );
 
@@ -510,11 +480,10 @@ fi`,
       );
       assert.equal(settled, false, 'fallback timeout must not exit before the clock jump is injected');
 
-      const ticksAtJump = hook.ticksFor(run.pid);
-      hook.jumpPidBy(run.pid, 10);
+      const wallGen = hook.jumpPidBy(run.pid, 10);
 
       await waitFor(
-        () => settled || hook.ticksFor(run.pid) >= ticksAtJump + 5,
+        () => settled || hook.ticksFor(run.pid, { wallGen }) >= 5,
         'fallback timeout to complete poll iterations past the +10s jump or exit prematurely',
       );
 
@@ -555,18 +524,16 @@ fi`,
       );
       assert.equal(settled, false, 'fallback timeout must not exit before monotonic time advances');
 
-      const ticksBeforeBoundary = hook.ticksFor(run.pid);
-      hook.advanceMonoPidBy(run.pid, 4);
+      const gen4 = hook.advanceMonoPidBy(run.pid, 4);
       await waitFor(
-        () => settled || hook.ticksFor(run.pid) >= ticksBeforeBoundary + 5,
+        () => settled || hook.ticksFor(run.pid, { monoGen: gen4 }) >= 5,
         'fallback timeout to poll past +4s monotonic advance without expiring early',
       );
       assert.equal(settled, false, 'fallback timeout must remain running at +4s (below the 5s deadline)');
 
-      const ticksAtExpiry = hook.ticksFor(run.pid);
-      hook.advanceMonoPidBy(run.pid, 5.5);
+      const gen55 = hook.advanceMonoPidBy(run.pid, 5.5);
       await waitFor(
-        () => settled || hook.ticksFor(run.pid) >= ticksAtExpiry + 40,
+        () => settled || hook.ticksFor(run.pid, { monoGen: gen55 }) >= 40,
         'fallback timeout to terminate the gated command once monotonic time passes +5s',
       );
 
@@ -611,11 +578,10 @@ fi`,
       );
       assert.equal(settled, false, 'fallback timeout must not exit before SIGALRM');
 
-      const ticksAtJump = hook.ticksFor(run.pid);
-      hook.jumpPidBy(run.pid, -60);
+      const wallGen = hook.jumpPidBy(run.pid, -60);
 
       await waitFor(
-        () => settled || hook.ticksFor(run.pid) >= ticksAtJump + 3,
+        () => settled || hook.ticksFor(run.pid, { wallGen }) >= 3,
         'fallback timeout to poll past the -60s backward wall-clock jump',
       );
 
@@ -725,38 +691,23 @@ fi`,
     });
 
     // AC5: interrupting a desktop run with noTimeoutDir via SIGTERM (143) or SIGINT (130)
-    // leaves zero surviving processes, removes noTimeoutDir and place.root synchronously,
-    // and leaves the isolated TMPDIR completely empty.
+    // leaves zero surviving processes, removes all sub-run directories synchronously, and
+    // preserves unrelated sibling directories in the shared outer TMPDIR.
     for (const [signal, expectedCode] of [
       ['SIGTERM', 128 + os.constants.signals.SIGTERM],
       ['SIGINT', 128 + os.constants.signals.SIGINT],
     ]) {
-      test(`stopping a desktop run with noTimeoutDir via ${signal} exits ${expectedCode}, leaves zero surviving processes, and leaves isolated TMPDIR empty`, async (t) => {
-        const isolatedTmp = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'orca-issue82-tmp-')));
-        let disarmIsolatedTmp = armDirRemovalOnStop(isolatedTmp);
-        let marksDir = null;
-        let disarmMarks = null;
-        // Registered before `startRun` so LIFO `atEnd` disarms `onStop` only after `startRun`
-        // stops the sub-run and `temporaryFolder(t)` / `rm` remove the directories.
+      test(`stopping a desktop run with noTimeoutDir via ${signal} exits ${expectedCode}, leaves zero surviving processes, and removes only its own dirs while preserving siblings`, async (t) => {
+        const isolatedTmp = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'orca-issue82-subrun-tmp-')));
         atEnd(t, async () => {
           await fs.promises.rm(isolatedTmp, { recursive: true, force: true, maxRetries: 20 });
-          disarmIsolatedTmp?.();
-          disarmMarks?.();
-          if (marksDir !== null) claimedWorkspaceRoots.delete(marksDir);
         });
-
-        const releaseWatch = watchUnclaimedWorkspaceRoots();
-        atEnd(t, releaseWatch);
 
         const run = await startRun(t, '../../template-timeout-limits-race.test.js', {
           ISSUE82_TEARDOWN_SUBRUN: '1',
           TMPDIR: isolatedTmp,
         });
-        disarmIsolatedTmp();
-        disarmIsolatedTmp = armDirRemovalOnStop(isolatedTmp);
-        marksDir = run.marks;
-        claimedWorkspaceRoots.add(marksDir);
-        disarmMarks = armDirRemovalOnStop(marksDir);
+        deferPrivateTmpRemovalOnStop();
 
         const ready = await run.marked('ready');
         const guards = [
@@ -768,6 +719,7 @@ fi`,
         endsAlone(t, ready.desktopPid);
         for (const pid of ready.pids) endsAlone(t, pid);
         for (const guard of guards) endsAlone(t, guard);
+        deferPrivateTmpRemovalOnStop();
         atEnd(t, async () => {
           fs.rmSync(ready.noTimeoutDir, { recursive: true, force: true, maxRetries: 20 });
           fs.rmSync(ready.root, { recursive: true, force: true, maxRetries: 20 });
@@ -781,6 +733,13 @@ fi`,
             'sub-run desktop processes and guards to be cleaned up',
           );
         });
+
+        // Create an unrelated sibling workspace directory in the shared outer TMPDIR after the
+        // sub-run is active, proving interruption cleanup never crosses workspace boundaries.
+        const siblingDir = path.join(isolatedTmp, 'codespaces-for-orca-other-run');
+        const siblingMarker = path.join(siblingDir, 'keep.txt');
+        fs.mkdirSync(siblingDir);
+        fs.writeFileSync(siblingMarker, 'sibling-intact\n');
 
         assert.equal(fs.existsSync(ready.noTimeoutDir), true, `noTimeoutDir (${ready.noTimeoutDir}) must exist before ${signal}`);
         assert.equal(fs.existsSync(ready.root), true, `place root (${ready.root}) must exist before ${signal}`);
@@ -808,10 +767,20 @@ fi`,
           false,
           `place root (${ready.root}) must be removed synchronously on ${signal}`,
         );
+        assert.equal(
+          fs.existsSync(siblingDir),
+          true,
+          `sibling directory (${siblingDir}) must remain intact after ${signal}`,
+        );
+        assert.equal(
+          fs.readFileSync(siblingMarker, 'utf8'),
+          'sibling-intact\n',
+          `sibling marker file (${siblingMarker}) must remain intact after ${signal}`,
+        );
         assert.deepEqual(
           fs.readdirSync(isolatedTmp),
-          [],
-          `isolated TMPDIR (${isolatedTmp}) must be completely empty after ${signal}`,
+          ['codespaces-for-orca-other-run'],
+          `isolated TMPDIR (${isolatedTmp}) must contain only the unrelated sibling directory after ${signal}`,
         );
 
         await until(
